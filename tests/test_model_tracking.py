@@ -1119,3 +1119,11 @@ def test_gap_stage_and_planned_stop_comparison():
         view = gap_display(trade, {'狀態': '監控中斷', '時間': '2026-12-03 ' + clock})
         assert view['缺口偵測階段'] == stage and view['缺口前價'] is None
     assert performance([trade])[2].iloc[0]['停損淨額差異'] == -400
+
+
+def test_local_volume_waiting_signal_counts_without_verified_win():
+    from model_tracking import performance
+    row = {'交易ID': 'new', '狀態': '等待進場', '條件快照': {'近5分放量替代': True}}
+    group = performance([row])[1].iloc[0]
+    assert group['已發布訊號數'] == 1 and group['有效交易數'] == 0
+    assert group['勝率(%)'] is None

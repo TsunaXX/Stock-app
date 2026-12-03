@@ -900,6 +900,20 @@ def performance(records, state=None):
                     '合併參考損益': state['equity'] + reference_pnl})
     groups = [{**g, '勝率(%)':g['獲勝']/g['有效交易數']*100} for g in state['groups'].values()]
 
+    # Count published executions too, including candidates still waiting for a fill.
+    volume_counts = {}
+    for record in records:
+        flag = record.get('條件快照', {}).get('近5分放量替代')
+        if isinstance(flag, bool):
+            verdict = '符合' if flag else '未符合'
+            volume_counts[verdict] = volume_counts.get(verdict, 0) + 1
+    for verdict, total in volume_counts.items():
+        group = next((g for g in groups if g.get('進場條件') == '近5分放量替代' and g['判定'] == verdict), None)
+        if group is None:
+            group = {'進場條件': '近5分放量替代', '判定': verdict, '有效交易數': 0, '獲勝': 0,
+                     '累積模擬損益': 0, '勝率(%)': None}
+            groups.append(group)
+        group['已發布訊號數'] = total
     return metrics, pd.DataFrame(groups), data
 
 
