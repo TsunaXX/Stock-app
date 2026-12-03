@@ -249,7 +249,7 @@ global.Utilities={DigestAlgorithm:{SHA_256:'sha256'},Charset:{UTF_8:'utf8'},comp
 const merged=mergeModelTrades_(rows,rows);
 validateModelExecutions_(merged,rows);
 assert.equal(merged.length,2);
-assert(rows.every(r=>r['同步確認']));
+assert(merged.every(r=>r['同步確認']));
 assert.throws(()=>validateModelExecutions_(merged,[{...rows[0],'計畫發布時間':rows[1]['計畫發布時間']}]),/計畫或執行 ID 無效/);
 assert.throws(()=>validateModelExecutions_(merged,[{...rows[0],'交易執行ID':rows[1]['交易ID']}]),/計畫或執行 ID 無效/);
 '''
