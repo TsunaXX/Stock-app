@@ -301,6 +301,32 @@ def trade_display(record):
     return row
 
 
+def gap_display(record, item):
+    recovery = str(item.get('原因', '')).startswith('恢復追蹤')
+    if not recovery and (item.get('狀態') not in ('監控中斷', '資料不足') or '暖機' in str(item.get('原因', ''))):
+        return {}
+    if not record.get('資料缺口'):
+        return {}
+    detected = stamp(item.get('時間'))
+    entry, exit_time = stamp(record.get('進場時間')), stamp(record.get('結案時間'))
+    if detected is None:
+        stage = '時間待確認'
+    elif exit_time is not None and detected > exit_time:
+        stage = '出場後'
+    elif entry is None or detected < entry:
+        stage = '進場前'
+    elif detected == entry or detected == exit_time:
+        stage = '成交同時，先後待確認'
+    else:
+        stage = '持倉中'
+    evidence = item.get('缺漏證據')
+    evidence = evidence if isinstance(evidence, dict) else {}
+    evidence = {**evidence, **(item.get('缺口行情') or {})}
+    return {'缺口偵測階段': ('恢復時：' if recovery else '') + stage, '缺口前行情時間': evidence.get('前次來源時間'),
+            '缺口後行情時間': evidence.get('目前來源時間'), '缺口前價': evidence.get('前次成交價'),
+            '缺口後價': evidence.get('目前成交價')}
+
+
 def event_message(record, item):
     """Explain an archived event without changing its original reason or identity."""
     reason = item.get('原因') or ''
@@ -313,9 +339,11 @@ def event_message(record, item):
     return reason[:240] + '…（完整內容見原原因）' if len(reason) > 240 else reason
 
 
-def event(record, state, ts, reason='', evidence=None):
+def event(record, state, ts, reason='', evidence=None, *, quote_context=None):
     if state == '訊號失效':
         reason, category = invalidation_detail(record, reason)
+    if state in ('監控中斷', '資料不足') and record.get('資料缺口') and record.get('最近有效成交時間'):
+        quote_context = {'前次來源時間': record['最近有效成交時間'], '前次成交價': record.get('最近有效成交價'), **(quote_context or {})}
     record['狀態'] = state
     record['來源時間'] = ts
     record['異常原因'] = reason
@@ -348,6 +376,8 @@ def event(record, state, ts, reason='', evidence=None):
             item.update({'起始時間': ts, '結束時間': ts, '次數': 1})
         if evidence:
             item['缺漏證據'] = evidence
+        if quote_context:
+            item['缺口行情'] = quote_context
         events.append(item)
         record['事件數'] = event_count(record)
 
@@ -661,10 +691,12 @@ def advance(record, quote):
         if volume_delta is not None:
             evidence.update(前次累計成交量=previous_total, 目前累計成交量=current_total,
                             單筆成交量=tick_volume, 累計量差額=volume_delta)
-        event(row, '監控中斷', text, reason, evidence)
+        event(row, '監控中斷', text, reason, evidence, quote_context={'目前來源時間': text, '目前成交價': price})
     if row['狀態'] in ('監控中斷', '資料不足'):
         event(row, '模擬持倉' if row.get('模擬進場價') is not None else '等待進場', text,
-              '恢復追蹤；缺口仍保留並排除有效績效' if row.get('資料缺口') else '串流成交證據已就緒')
+              '恢復追蹤；缺口仍保留並排除有效績效' if row.get('資料缺口') else '串流成交證據已就緒',
+              quote_context={'目前來源時間': text, '目前成交價': price} if row.get('資料缺口') else None)
+    row['最近有效成交時間'], row['最近有效成交價'] = text, price
     if row['策略'] == '當沖' and row['交易日'] != quote.get('交易日'):
         row['資料缺口'] = bool(row.get('模擬進場價') is not None or row.get('資料缺口'))
         event(row, '訊號失效', text, '當沖交易日已結束；缺少收盤成交證據時不估算損益')
@@ -800,6 +832,9 @@ def advance(record, quote):
 
 def performance(records, state=None):
     data = pd.DataFrame([trade_display(row) for row in records])
+    if {'停損淨損益', '模擬損益', '出場原因'}.issubset(data.columns):
+        difference = pd.to_numeric(data['模擬損益'], errors='coerce') - pd.to_numeric(data['停損淨損益'], errors='coerce')
+        data['停損淨額差異'] = difference.where(data['出場原因'].eq('停損'))
     closed = [r for r in records if r.get('狀態') == '已平倉' and not r.get('資料缺口')
               and (r.get('識別版本') != 2 or r.get('同步確認'))
               and number(r.get('模擬損益')) is not None]
@@ -960,12 +995,13 @@ def excel_report(records):
     for name, frame in [('總覽', pd.DataFrame([metrics])), ('參考績效', pd.DataFrame(reference_performance_rows(metrics))),
                         ('缺口參考交易', reference), ('策略與指標', groups), ('歷史明細', data)]:
         write(name, list(frame.columns), frame.itertuples(index=False, name=None))
-    event_columns = list(dict.fromkeys(['交易ID', '商品', '進場次數', '顯示訊息'] + [key for row in records for event in row.get('事件', []) for key in event]))
+    event_columns = list(dict.fromkeys(['交易ID', '商品', '進場次數', '顯示訊息', '缺口偵測階段', '缺口前行情時間', '缺口後行情時間', '缺口前價', '缺口後價'] + [key for row in records for event in row.get('事件', []) for key in event]))
     write('事件', event_columns, (tuple(row['交易ID'] if key == '交易ID' else
                                 str(row.get('代碼','')) + ' ' + str(row.get('名稱','')) if key == '商品' else
                                 row.get('進場次數', 1) if key == '進場次數' else
                                 event_message(row, event) if key == '顯示訊息' else event.get(key) for key in event_columns)
-                                for row in records for event in row.get('事件', [])))
+                                for row in records for item in row.get('事件', [])
+                                for event in [{**item, **gap_display(row, item)}]))
     if any(row.get('原始計畫ID') for row in records):
         _, plans = plan_performance(light)
         write('原始計畫', list(plans.columns), plans.itertuples(index=False, name=None))

@@ -1108,3 +1108,14 @@ def test_company_backup_can_retry_busy_write_before_readback():
         assert ns['_save_remote_scope']('https://example.test', 'company_events', payload) == (True, payload)
     assert post.call_count == 2
     assert post.call_args_list[0].kwargs['json'] == post.call_args_list[1].kwargs['json']
+
+
+def test_gap_stage_and_planned_stop_comparison():
+    from model_tracking import gap_display, performance
+    trade = {'交易ID': 'test', '資料缺口': True, '狀態': '已平倉', '出場原因': '停損',
+             '進場時間': '2026-12-03 09:10', '結案時間': '2026-12-03 09:25',
+             '停損淨損益': -1000, '模擬損益': -1400}
+    for clock, stage in [('09:05', '進場前'), ('09:20', '持倉中'), ('09:26', '出場後')]:
+        view = gap_display(trade, {'狀態': '監控中斷', '時間': '2026-12-03 ' + clock})
+        assert view['缺口偵測階段'] == stage and view['缺口前價'] is None
+    assert performance([trade])[2].iloc[0]['停損淨額差異'] == -400
