@@ -4050,3 +4050,27 @@ def test_stock_daytrade_rejects_first_vwap_cross_without_two_completed_bars(dire
     assert outcome['eligible'] is expected
     if not expected:
         assert '兩根完成的 1 分 K' in outcome['rule']
+
+
+def test_stock_local_volume_uses_same_five_completed_minutes():
+    ns = load_app_symbols('calculate_daytrade_metrics', 'calculate_daytrade_filter_result',
+                          '_is_opening_micro_window', '_safe_number', '_as_float', '_stream_datetime')
+    ns.update(vwap_guard=lambda *args: {'ready': True}, get_tick_size=lambda price: .1,
+              move_tick=lambda price, steps: price + .1 * steps, fmt_price=str)
+    frames = []
+    for day, volume, opening in [('2026-12-01', 10, 500), ('2026-12-02', 30, 500), ('2026-12-03', 30, 10)]:
+        index = pd.DatetimeIndex([day + ' 09:00', *pd.date_range(day + ' 10:25', periods=6, freq='min')])
+        frames.append(pd.DataFrame({'High': [100]+[103]*6, 'Low': 98, 'Close': 102,
+                                    'Volume': [opening]+[volume]*5+[10000]}, index=index))
+    bars = pd.concat(frames)
+    now = pd.Timestamp('2026-12-03 10:30:05', tz='Asia/Taipei')
+    snap = SimpleNamespace(close=102, avg_price=100, updated_at=now, total_volume=160)
+    def metrics(data):
+        return ns['calculate_daytrade_metrics'](data, snap, now_tw=now)
+    row = metrics(bars)
+    assert row['_daytrade_recent_volume_ratio'] == 1.5 and row['_daytrade_volume_ratio'] < 1
+    evaluate = ns['calculate_daytrade_filter_result']
+    assert '近5分放量' in evaluate(row, '多頭')['rule']
+    assert not evaluate({**row, '_daytrade_recent_volume_ratio': 1.49}, '多頭')['eligible']
+    assert not evaluate({**row, '_daytrade_confirmation': ''}, '多頭')['eligible']
+    assert metrics(bars.drop(pd.Timestamp('2026-12-02 10:27')))['_daytrade_recent_volume_ratio'] is None
