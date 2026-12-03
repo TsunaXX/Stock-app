@@ -20366,6 +20366,14 @@ def calculate_daytrade_metrics(intraday_df, live_snapshot=None, now_tw=None, int
     return {
         '_daytrade_recent_volume_ratio': recent_ratio,
         '_daytrade_confirmation': confirmation,
+        '_daytrade_completed_first': float(completed['Close'].iloc[0]) if recent else None,
+        '_daytrade_completed_second': float(completed['Close'].iloc[-1]) if recent else None,
+        '_daytrade_completed_high': float(completed['High'].max()) if recent else None,
+        '_daytrade_completed_low': float(completed['Low'].min()) if recent else None,
+        '_daytrade_open_confirmed': latest_day.date() == current.date() and (
+            (not data.empty and bool((data.index.normalize() == latest_day)[data.index.time == dt_time(9)].any()))
+            or (live_snapshot is not None and (_safe_number(getattr(live_snapshot, 'open', None)) or 0) > 0)
+        ),
         '_daytrade_vwap': round(vwap, 2),
         '_daytrade_or_high': round(opening_high, 2),
         '_daytrade_or_low': round(opening_low, 2),
@@ -20381,7 +20389,146 @@ def calculate_daytrade_metrics(intraday_df, live_snapshot=None, now_tw=None, int
         ).items()},
     }
 
-def calculate_daytrade_filter_result(row, direction, attention_counts=None, disposition_codes=None, market_lists_updated=False, block_attention=True):
+STOCK_PATTERN_RULES = {
+    'range_days': 5, 'range_min_atr': 0.65, 'range_max_atr': 1.8,
+    'range_touch_atr': 0.25, 'range_outlier_atr': 0.75,
+    'extension_atr': 1.25, 'impulse_atr': 1.0,
+    'pullback_distance_atr': 0.85, 'stop_buffer_atr': 0.2,
+    'minimum_risk_atr': 0.45, 'gap_atr': 0.65,
+    'minimum_gap_pct': 0.02, 'target_r': 1.5, 'minimum_rr': 1.3,
+    'maximum_chase_r': 0.25,
+}
+
+
+def stock_daily_pattern(history, atr):
+    """Calculate reusable range geometry once from completed daily candles."""
+    settings = STOCK_PATTERN_RULES
+    if not atr or atr <= 0 or len(history) < settings['range_days']:
+        return {}
+    recent = history.tail(settings['range_days'])
+    highs, lows = sorted(recent['High']), sorted(recent['Low'])
+    low, high = float(lows[1]), float(highs[-2])
+    width = high - low
+    if (settings['range_min_atr'] * atr <= width <= settings['range_max_atr'] * atr
+            and high - low > 0 and lows[1] - lows[0] <= settings['range_outlier_atr'] * atr
+            and highs[-1] - highs[-2] <= settings['range_outlier_atr'] * atr
+            and sum(value <= low + settings['range_touch_atr'] * atr for value in lows) >= 2
+            and sum(value >= high - settings['range_touch_atr'] * atr for value in highs) >= 2
+            and recent['Close'].between(low, high).all()):
+        return {'low': low, 'high': high}
+    return {}
+
+
+def stock_pattern_plan(row, direction, opening_price=None, *, reference=False, costs=None):
+    """Rank stable daily setups. A regular open can override them for the session."""
+    settings = STOCK_PATTERN_RULES
+    close, atr, high, low, ma5, ma20 = map(_safe_number, (
+        row.get('_strategy_close'), row.get('_risk_atr14'), row.get('_plan_prev_high'),
+        row.get('_plan_prev_low'), row.get('_ma5'), row.get('_risk_ma20'),
+    ))
+    if direction not in ('多頭', '空頭') or None in (close, atr, high, low, ma5, ma20):
+        return None
+    if min(close, atr, low, ma5, ma20) <= 0 or high <= low:
+        return None
+    side = 1 if direction == '多頭' else -1
+    offset = max(get_tick_size(close), atr * settings['stop_buffer_atr'])
+    tick = get_tick_size(close)
+    boundary = high if side > 0 else low
+    limit_up, limit_down = calculate_limits(close) if reference else (
+        _safe_number(row.get('_交易日漲停價')) or _safe_number(row.get('當日漲停價')),
+        _safe_number(row.get('_交易日跌停價')) or _safe_number(row.get('當日跌停價')),
+    )
+    if limit_up is None or limit_down is None or not 0 < limit_down < limit_up:
+        return None
+    prices = [ma5, ma20, high, low]
+    if isinstance(row.get('_points'), list):
+        prices += [value for point in row['_points'] if isinstance(point, dict)
+                   and (value := _safe_number(point.get('val'))) is not None and value > 0]
+    setups = []
+    opening = _safe_number(opening_price)
+    gap = (opening - close) if opening is not None and limit_down <= opening <= limit_up else 0
+    gap_detected = abs(gap) >= max(atr * settings['gap_atr'], close * settings['minimum_gap_pct'])
+    if gap_detected:
+        if side * gap < 0:
+            setups.append(('跳空應對型', '缺口回補', close, close - side * max(offset, atr * settings['minimum_risk_atr']), 5))
+        elif side * (opening - boundary) >= tick:
+            setups.append(('跳空應對型', '跳空回測', boundary, boundary - side * offset, 5))
+        else:
+            edge = (_safe_number(row.get('_daytrade_or_high' if side > 0 else '_daytrade_or_low'))
+                    if not reference else None)
+            anchor = max(boundary, edge) if side > 0 and edge else min(boundary, edge) if edge else boundary
+            setups.append(('跳空應對型', '跳空延續', anchor, anchor - side * atr, 5))
+    else:
+        pattern = row.get('_stock_daily_pattern')
+        if isinstance(pattern, dict) and 'high' in pattern and 'low' in pattern:
+            edge = pattern['high'] if side > 0 else pattern['low']
+            setups.append(('整理區間突破型', '區間', edge, edge - side * offset, 3))
+        change = _safe_number(row.get('_strategy_change_rate'), 0) * close / 100
+        stretched = abs(close - ma20) >= atr * settings['extension_atr'] or abs(change) >= atr * settings['impulse_atr']
+        if stretched:
+            supports = [value for value in prices if tick <= side * (close - value) <= settings['pullback_distance_atr'] * atr]
+            if supports:
+                anchor = max(supports) if side > 0 else min(supports)
+                setups.append(('回測支撐／壓力型', '回測', anchor, anchor - side * offset, 4))
+        setups.append(('趨勢突破型', '突破', boundary, None, 1 if stretched else 2))
+
+    candidates = []
+    for kind, label, anchor, stop, fit in setups:
+        entry = move_tick(anchor, side)
+        # Stops stay beyond the structure and retain a volatility allowance.
+        if stop is None:
+            stop = entry - side * atr
+        elif side * (entry - stop) < atr * settings['minimum_risk_atr']:
+            stop = entry - side * atr * settings['minimum_risk_atr']
+        stop = round_to_tick(stop)
+        if not (limit_down <= min(entry, stop) < max(entry, stop) <= limit_up):
+            continue
+        risk = abs(entry - stop)
+        target = entry + side * risk * settings['target_r']
+        if kind != '趨勢突破型':
+            barriers = [value for value in prices if side * (value - entry) >= get_tick_size(entry)]
+            if barriers:
+                barrier = min(barriers) if side > 0 else max(barriers)
+                target = min(target, barrier) if side > 0 else max(target, barrier)
+        target = round_to_tick(max(limit_down, min(limit_up, target)))
+        rr = side * (target - entry) / risk
+        if rr + 1e-9 < settings['minimum_rr']:
+            continue
+        if costs is not None and check_plan_execution({**row, '收盤價': entry}, True, direction,
+                                                     entry, stop, target, costs).get('未建立原因'):
+            continue
+        # Fit dominates. Comparable setups prefer less distance and more usable room.
+        distance = abs(entry - (opening if gap_detected else close)) / atr
+        candidates.append((fit + min(rr, settings['target_r']) / 10 - min(distance, 3) / 10,
+                           {'kind': kind, 'label': label, 'anchor': anchor,
+                            'entry': entry, 'stop': stop, 'target': target}))
+    return max(candidates, key=lambda candidate: candidate[0])[1] if candidates else (
+        {'kind': '跳空應對型', 'label': '跳空觀察'} if gap_detected else {}
+    )
+
+
+def stock_pattern_confirmation(row, setup, direction):
+    close, first, second, high, low = map(_safe_number, (
+        row.get('_daytrade_close'), row.get('_daytrade_completed_first'), row.get('_daytrade_completed_second'),
+        row.get('_daytrade_completed_high'), row.get('_daytrade_completed_low'),
+    ))
+    if None in (close, first, second, high, low) or 'entry' not in setup:
+        return False
+    if row.get('_daytrade_phase') != '開盤區間完成':
+        return False
+    side = 1 if direction == '多頭' else -1
+    entry, stop = setup['entry'], setup['stop']
+    adverse = low if side > 0 else high
+    if side * (adverse - stop) <= 0 or side * (close - entry) < 0:
+        return False
+    if setup['label'] in ('回測', '跳空回測'):
+        return side * (adverse - setup['anchor']) <= 0 and side * (second - entry) >= 0 and side * (second - first) > 0
+    if setup['label'] == '缺口回補':
+        return side * (first - setup['anchor']) >= 0 and side * (second - entry) >= 0
+    return side * (first - setup['anchor']) >= 0 and side * (second - entry) >= 0
+
+
+def calculate_daytrade_filter_result(row, direction, attention_counts=None, disposition_codes=None, market_lists_updated=False, block_attention=True, *, costs=None):
     """建立當沖用的盤中預覽；分數代表條件一致性，並非交易指令。"""
     attention_counts = attention_counts or {}
     disposition_codes = set(disposition_codes or [])
@@ -20415,6 +20562,17 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
     if ma20_slope is not None and ((is_long and ma20_slope > 0) or (not is_long and ma20_slope < 0)):
         daily_trend_score += 5
 
+    setup = None
+    if isinstance(row.get('_stock_daily_pattern'), dict) and direction in ('多頭', '空頭'):
+        setup = stock_pattern_plan(row, direction, open_price if row.get('_daytrade_open_confirmed') == True else None,
+                                   costs=costs)
+    breakout_high, breakout_low = opening_high, opening_low
+    if setup and setup.get('kind') == '趨勢突破型':
+        if is_long:
+            breakout_high = max(opening_high, setup['anchor'])
+        else:
+            breakout_low = min(opening_low, setup['anchor'])
+
     vwap_aligned = close > vwap if is_long else close < vwap
     vwap_score = 25 if vwap_aligned else 0
     if is_opening_micro:
@@ -20422,11 +20580,15 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
         close_position = (close - opening_low) / range_width
         open_aligned = open_price is not None and (close > open_price if is_long else close < open_price)
         near_live_edge = close_position >= 0.70 if is_long else close_position <= 0.30
-        range_broken = bool(open_aligned and near_live_edge)
+        daily_edge_ok = (close >= breakout_high if is_long else close <= breakout_low) if setup else True
+        range_broken = bool(open_aligned and near_live_edge and daily_edge_ok)
         range_score = 12 if range_broken else (6 if open_aligned else 0)
     else:
         # Preview one tick before the fixed range breaks; entry still requires the breakout.
-        range_broken = close >= move_tick(opening_high, -1) if is_long else close <= move_tick(opening_low, 1)
+        range_broken = close >= move_tick(breakout_high, -1) if is_long else close <= move_tick(breakout_low, 1)
+        range_score = 15 if range_broken else 0
+    if setup is not None and (not setup or setup.get('kind') != '趨勢突破型'):
+        range_broken = stock_pattern_confirmation(row, setup, direction)
         range_score = 15 if range_broken else 0
     recent_ratio = _as_float(row.get('_daytrade_recent_volume_ratio'))
     local_breakout = (not is_opening_micro and volume_ratio is not None and volume_ratio < 1
@@ -20475,12 +20637,17 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
         eligible = False
     direction_text = '站上' if is_long else '跌破'
     range_text = ('目前開盤高檔' if is_long else '目前開盤低檔') if is_opening_micro else ('開盤區間高' if is_long else '開盤區間低')
+    if setup and setup.get('kind') == '趨勢突破型':
+        range_text = '昨高及開盤區間上緣' if is_long else '昨低及開盤區間下緣'
     if risk_blocked:
         rule = '不交易：處置／注意風險'
     elif guard_reason:
         rule = f'觀察：{guard_reason}'
     elif not vwap_aligned:
         rule = f'觀察：價格需{direction_text} VWAP'
+    elif not range_broken and setup is not None and (not setup or setup.get('kind') != '趨勢突破型'):
+        rule = (f"觀察：{setup['label']}，等待兩根完整 1 分 K 確認"
+                if setup.get('entry') else '觀察：跳空或日 K 型態的剩餘風報空間不足')
     elif not range_broken:
         rule = (
             f'觀察：需維持 VWAP 並接近{range_text}'
@@ -20496,15 +20663,22 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
         rule = (
             f'觸發：開盤動能{direction_text} VWAP＋接近{range_text}'
             if is_opening_micro else (f'觸發：{direction_text} VWAP＋{direction_text}{range_text}'
-                  if (close > opening_high if is_long else close < opening_low)
+                  if (close > breakout_high if is_long else close < breakout_low)
                   else f'觀察：接近{range_text}，等待突破價成交')
         )
 
+    if setup and setup.get('entry') and setup['kind'] != '趨勢突破型':
+        eligible = eligible and (local_breakout or (volume_ratio is not None and volume_ratio >= minimum_volume_ratio))
+        if eligible:
+            rule = '觸發：' + setup['label'] + '，兩根完整 1 分 K 同向確認'
+        elif range_broken and volume_ratio is None and not local_breakout and rule.startswith('觸發'):
+            rule = '觀察：等待盤中量能確認'
     if eligible and local_breakout:
         rule += f'｜近5分放量 {recent_ratio:.2f}倍'
     data_source = str(row.get('_daytrade_source', '—'))
     return {
-        'score': score, 'rule': rule, 'eligible': eligible,
+        'score': score, 'rule': rule, 'eligible': eligible, 'stock_setup': setup,
+        'breakout_high': breakout_high, 'breakout_low': breakout_low,
         'vwap_status': (
             '偏多：站上 VWAP' if close > vwap
             else ('偏空：跌破 VWAP' if close < vwap else '中性：貼近 VWAP')
@@ -20547,7 +20721,8 @@ def build_trade_plan(row, direction, is_daytrade_mode, filter_result, costs=None
     maximum_chase_r = 0.25
     if not filter_result.get('eligible'):
         return {
-            'summary': '—',
+            'summary': ('觀望｜' + filter_result['rule'].removeprefix('觀察：')
+                        if is_daytrade_mode and filter_result.get('stock_setup') is not None else '—'),
             'detail': f"未通過條件，不預判點位（{filter_result.get('rule', '資料不足')}）",
             'valid': False, 'reward_risk': None,
         }
@@ -20665,16 +20840,23 @@ def build_trade_plan(row, direction, is_daytrade_mode, filter_result, costs=None
             }
 
         current_price = _as_float(row.get('_daytrade_close'))
+        setup = filter_result.get('stock_setup')
+        if setup and setup['kind'] != '趨勢突破型':
+            plan = _format_plan(setup['entry'], setup['stop'], setup['target'], filter_result['rule'], current_price)
+            if plan['valid']:
+                plan['summary'] = setup['label'] + '｜' + plan['summary']
+            return plan
 
         if is_long:
-            if limit_up is not None and opening_high >= limit_up:
+            breakout = filter_result.get('breakout_high', opening_high)
+            if limit_up is not None and breakout >= limit_up:
                 return {
                     'summary': '⛔ 不追價｜已到漲停，無可用突破價',
                     'detail': '開盤區間高點已達當日漲停，無法再建立合法的向上突破進場價。',
                     'valid': False, 'reward_risk': None,
                     'blocking_reason': '已到漲停',
                 }
-            entry = _round(move_tick(opening_high, 1))
+            entry = _round(move_tick(breakout, 1))
             stop = _round(max(vwap, opening_low))
             if stop >= entry:
                 stop = _round(move_tick(entry, -2))
@@ -20685,14 +20867,15 @@ def build_trade_plan(row, direction, is_daytrade_mode, filter_result, costs=None
             )
             return _format_plan(entry, stop, target, trigger, current_price)
 
-        if limit_down is not None and opening_low <= limit_down:
+        breakout = filter_result.get('breakout_low', opening_low)
+        if limit_down is not None and breakout <= limit_down:
             return {
                 'summary': '⛔ 不追價｜已到跌停，無可用跌破價',
                 'detail': '開盤區間低點已達當日跌停，無法再建立合法的向下跌破進場價。',
                 'valid': False, 'reward_risk': None,
                 'blocking_reason': '已到跌停',
             }
-        entry = _round(move_tick(opening_low, -1))
+        entry = _round(move_tick(breakout, -1))
         stop = _round(min(vwap, opening_high))
         if stop <= entry:
             stop = _round(move_tick(entry, 2))
@@ -21392,6 +21575,7 @@ def fetch_stock_data_raw(
         "_risk_atr14": risk_atr14, "_risk_ma20": risk_ma20, "_risk_ma20_slope": risk_ma20_slope,
         "_risk_close_position": risk_close_position, "_risk_prev_high": risk_prev_high, "_risk_prev_low": risk_prev_low,
         "_plan_prev_high": plan_prev_high, "_plan_prev_low": plan_prev_low,
+        "_stock_daily_pattern": stock_daily_pattern(hist_strat, risk_atr14),
         "_quote_bid": live_quote_bid, "_quote_ask": live_quote_ask, "_quote_time": live_quote_time,
         "_stock_history_source": source_used,
         "_data_as_of": live_quote_time or pd.Timestamp(hist.index[-1]).strftime('%Y/%m/%d'),
@@ -22074,11 +22258,13 @@ def held_model_quotes(positions, state, api, stock, day, now, cursors):
 
 def model_tracking_config(room, stock, direction_choice='自動'):
     cost_settings = load_model_tracking_costs()
+    stock_mode = st.session_state.get('indep_strategy_mode' if room == 'stock_independent' else 'risk_filter_strategy_mode', '當沖')
     tracking_config = {'risk': json.loads(json.dumps(_json_safe(st.session_state.get('risk_filter_market_data', {})))),
                        'extension': st.session_state.get('risk_filter_max_extension', 2),
                        'min_score': st.session_state.get('risk_filter_min_score', 75),
                        'block_attention': st.session_state.get('risk_filter_block_attention', True),
-                       'rules_version': get_model_rules_version(stock),
+                       'rules_version': (MODEL_VERSION + '-exec2-d56dd57cbb' if stock and stock_mode == '波段'
+                                         else get_model_rules_version(stock)),
                        'market_bias': st.session_state.get('strategy_market_environment', {}).get('bias', '未取得'),
                        'costs': normalize_costs(cost_settings),
                        'fee_schedule': {**CATHAY_FEE_DEFAULTS, **cost_settings}}
@@ -22197,10 +22383,14 @@ def background_intraday_rows(room, rows, visible_codes=None, strategy_mode='當�
 @st.cache_resource
 def get_model_rules_version(stock):
     functions = (determine_stock_direction, calculate_risk_filter_result, calculate_daytrade_filter_result,
-                 build_trade_plan, calculate_entry_confidence) if stock else (
+                 build_trade_plan, calculate_entry_confidence, stock_daily_pattern, stock_pattern_plan,
+                 stock_pattern_confirmation) if stock else (
                      calculate_futures_strategy_levels, enrich_futures_strategy_rows, calculate_entry_confidence)
     functions += (model_tracking_samples, strategy_execution_terms, check_plan_execution, entry_economics, executable_entry_band)
-    fingerprint = data_version([PROTECTION_POLICY, *[inspect.getsource(f) for f in functions]])[:10]
+    fingerprint = data_version([PROTECTION_POLICY, *([STOCK_PATTERN_RULES] if stock else []), *[inspect.getsource(f) for f in functions]])[:10]
+    # The shared sample adapter changed only for stock patterns. Retain the published futures version.
+    if not stock and fingerprint == '578502e861':
+        fingerprint = '8cd2e45492'
     return MODEL_VERSION + '-exec2-' + fingerprint
 
 
@@ -22273,7 +22463,7 @@ def opening_reference_plans(db, market, keys, mode, since, before):
     return result
 
 
-def stock_opening_reference(row, expected_day, direction_choice):
+def stock_opening_reference(row, expected_day, direction_choice, trial_price=None, costs=None, risk=None):
     """Use the same completed daily candle as the strategy note."""
     close = _safe_number(row.get('_strategy_close'))
     if str(row.get('_data_stale')) == 'True' or str(row.get('_strategy_data_as_of')) != expected_day or not close:
@@ -22287,6 +22477,21 @@ def stock_opening_reference(row, expected_day, direction_choice):
     if any((_safe_number(row.get(key)) or 0) <= 0
            for key in ('_risk_atr14', '_plan_prev_high', '_plan_prev_low')):
         return '—', '⚪ 日 K 點位不足'
+    if isinstance(row.get('_stock_daily_pattern'), dict) or (trial_price is not None and '_stock_daily_pattern' in row):
+        if risk and (not risk['eligible'] and (risk.get('extension') is None or not risk['rule'].startswith('排除：乖離'))):
+            return '觀望｜' + risk['rule'], '⚪ 開盤參考'
+        if direction not in ('多頭', '空頭'):
+            return '觀望｜日 K 方向待確認', '⚪ 開盤參考'
+        setup = stock_pattern_plan(daily_row, direction, trial_price, reference=True, costs=costs)
+        if not setup or 'entry' not in setup:
+            message = '跳空觀察｜等待開盤確認' if setup else '觀望｜型態或風報比不足'
+            return message, '⚪ 開盤參考'
+        entry, stop, target = (setup[key] for key in ('entry', 'stop', 'target'))
+        activation = round_to_tick(entry + entry - stop)
+        protect = f'保啟≈{fmt_price(activation)}' if min(entry, target) < activation < max(entry, target) else '保 —'
+        side = '多' if direction == '多頭' else '空'
+        return (f"{side}·{setup['label']}｜進 {fmt_price(entry)}｜停 {fmt_price(stop)}｜目 {fmt_price(target)}｜{protect}",
+                '⚪ 跳空參考，等待開盤確認' if setup['kind'] == '跳空應對型' else '⚪ 開盤參考')
     plan = build_trade_plan(daily_row, direction, False, {'eligible': True})
     if not plan['valid']:
         return '—', '⚪ 日 K 點位不足'
@@ -22302,7 +22507,7 @@ def stock_opening_reference(row, expected_day, direction_choice):
     return f'進 {fmt_price(entry)}｜停 {fmt_price(stop)}｜目 {fmt_price(target)}｜{protect}', '⚪ 開盤參考'
 
 
-def apply_opening_reference(rows, stock, mode, direction_choice='系統自動'):
+def apply_opening_reference(rows, stock, mode, direction_choice='系統自動', *, room=None, trials=None):
     """Project saved levels after the live plan has already been sent to the tracker."""
     key_column, plan_column = ('代號', '進出場預判') if stock else ('契約鍵', '進出場點位')
     if rows.empty or plan_column not in rows:
@@ -22312,13 +22517,55 @@ def apply_opening_reference(rows, stock, mode, direction_choice='系統自動'):
         if model_market_open({'市場': '股票'}, now):
             return
         expected_day = latest_completed_stock_trading_date(now).strftime('%Y/%m/%d')
+        config = None
+        observations = {}
+        if mode == '當沖' and room is not None:
+            config, _ = model_tracking_config(room, True, direction_choice)
         for index, row in rows.iterrows():
             if '已進場' in str(row.get(plan_column)):
                 continue
-            summary, status = stock_opening_reference(row, expected_day, direction_choice)
+            reference_row = row
+            risk = None
+            if mode != '當沖':
+                reference_row = row.drop(labels=['_stock_daily_pattern'], errors='ignore')
+            elif config is not None:
+                risk_data = config.get('risk', {})
+                daily_row = {**row, '收盤價': row.get('_strategy_close'), '漲跌幅': row.get('_strategy_change_rate')}
+                side = determine_stock_direction(daily_row, direction_choice=direction_choice)['direction']
+                risk = calculate_risk_filter_result(
+                    daily_row, side, config['extension'], risk_data.get('attention'), risk_data.get('disposition'),
+                    market_risk_checked_for_row(row, risk_data, st.session_state.get('sj_api')),
+                    config['block_attention'], disposition_tomorrow_codes=risk_data.get('disposition_tomorrow'))
+            if config is None:
+                summary, status = stock_opening_reference(reference_row, expected_day, direction_choice)
+            else:
+                summary, status = stock_opening_reference(reference_row, expected_day, direction_choice,
+                                                          (trials or {}).get(str(row.get('代號'))), config['costs'], risk)
             rows.at[index, plan_column] = summary
             if '訊號狀態' in rows:
                 rows.at[index, '訊號狀態'] = status
+            if config is not None and isinstance(row.get('_stock_daily_pattern'), dict):
+                kind = ('跳空應對型' if '跳空' in status or summary.startswith('跳空') else
+                        '回測支撐／壓力型' if '·回測｜' in summary else
+                        '整理區間突破型' if '·區間｜' in summary else
+                        '趨勢突破型' if '·突破｜' in summary else '未建立')
+                code = str(row.get('代號'))
+                valid = None not in parse_trade_plan_numbers(summary).values()
+                observations['股票|' + code] = {
+                    '休市': True, '有效': False, '交易日': now.date().isoformat(),
+                    '策略': '當沖', '策略版本': config['rules_version'], '計畫來源': '股期戰略室',
+                    '計畫類型': '股票當沖', '來源時間': now.isoformat(),
+                    '候選診斷': {'名稱': str(row.get('名稱', code)), '商品鍵': code, '方向': side,
+                                 '策略類型': kind, '評估階段': '盤前參考', '候選': valid,
+                                 '計畫可執行性': '通過' if valid else '未通過',
+                                 '未建立原因': '' if valid else summary}}
+        if observations and dt_time(8, 30) <= now.time() < dt_time(9) and not is_market_closed_func(now.date()):
+            key = f'_{room}_opening_pattern_observations'
+            signature = [(symbol, value['交易日'], value['策略版本'], value['候選診斷']) for symbol, value in observations.items()]
+            if st.session_state.get(key) != signature:
+                tracker = get_model_tracker(get_app_secret('gsheet_api_url') or '')
+                if tracker.submit([], observations):
+                    st.session_state[key] = signature
         return
     market = '期貨'
     pending = [(index, str(row[key_column])) for index, row in rows.iterrows()
@@ -22411,7 +22658,10 @@ def apply_model_protection(rows, stock, mode, room=None):
             count = int(record.get('進場次數') or 1)
             suffix = (str(count) + '次') if count > 1 else ''
             side = '多' if record.get('方向') in ('多頭', '偏多') else '空'
-            fresh_plan = record.get('狀態') == '已平倉' and valid_candidate
+            fresh_plan = record.get('狀態') in ('已平倉', '訊號失效') and valid_candidate
+            pattern_label = record.get('策略情境')
+            if stock and pattern_label:
+                side += '·' + pattern_label
             if not fresh_plan:
                 label = state.replace('（停利）','(利)').replace('（停損）','(損)').replace('（保利）','(保)').replace('（收盤）','(收)')
                 if not entered and record.get('狀態') != '訊號失效' and row.get('_預判僅追蹤') == True:
@@ -22462,7 +22712,10 @@ def apply_model_protection(rows, stock, mode, room=None):
             levels = parse_trade_plan_numbers(candidate)
             direction = row.get('_系統方向') if stock else row.get('方向')
             side = '多' if direction in ('多頭','偏多') else ('空' if direction in ('空頭','偏空') else '')
-            rows.at[index, plan_column] = f"{side + '·' if side else ''}待進場｜進 {fmt_price(levels['entry'])}｜停 {fmt_price(levels['stop'])}｜保 —｜目 {fmt_price(levels['target'])}"
+            pattern_label = next((label for label in ('回測', '區間', '跳空延續', '跳空回測', '缺口回補')
+                                  if re.search(r'(?:^|｜)' + re.escape(label) + r'｜', probe)), '突破') if stock and mode == '當沖' else ''
+            title = '·'.join(part for part in (side, pattern_label, '待進場') if part)
+            rows.at[index, plan_column] = f"{title}｜進 {fmt_price(levels['entry'])}｜停 {fmt_price(levels['stop'])}｜保 —｜目 {fmt_price(levels['target'])}"
     st.session_state[state_key] = {'day':day.date().isoformat(), 'states':states}
     if changes and st.session_state.get('stock_strategy_notify' if stock else 'futures_strategy_notify', True):
         suffix = f'（另 {len(changes)-3} 檔）' if len(changes) > 3 else ''
@@ -22714,6 +22967,7 @@ def model_tracking_samples(rows, stock, mode, direction_choice, config, seconds,
         quote['暖機等待'] = not ticks and signal_valid
         quote['成交證據'] = ticks
         quotes[market + '|' + key] = quote
+        setup_fields = {}
         if stock:
             if '進出場預判' in row and not (recalculate or reentry_policy):
                 levels = parse_trade_plan_numbers(row.get('進出場預判'))
@@ -22727,7 +22981,9 @@ def model_tracking_samples(rows, stock, mode, direction_choice, config, seconds,
                 args = (row, direction, config.get('extension', 2), risk.get('attention', {}),
                         risk.get('disposition', []), market_risk_checked_for_row(row, risk, api), config.get('block_attention', True))
                 daily = calculate_risk_filter_result(*args, disposition_tomorrow_codes=risk.get('disposition_tomorrow', []))
-                result = calculate_daytrade_filter_result(row, direction, *args[3:]) if mode == '當沖' else daily
+                result = (calculate_daytrade_filter_result(row, direction, *args[3:], costs=config.get('costs', DEFAULT_COSTS))
+                          if mode == '當沖' and isinstance(row.get('_stock_daily_pattern'), dict) else
+                          calculate_daytrade_filter_result(row, direction, *args[3:]) if mode == '當沖' else daily)
                 if mode == '當沖' and not daily['eligible']:
                     result['eligible'] = False
                     result['rule'] = '盤前門檻未通過（' + daily['rule'] + '）'
@@ -22737,6 +22993,12 @@ def model_tracking_samples(rows, stock, mode, direction_choice, config, seconds,
                 eligible = bool(plan.get('valid'))
                 levels = parse_trade_plan_numbers(plan['summary'])
                 rule = result['rule']
+                if mode == '當沖' and isinstance(row.get('_stock_daily_pattern'), dict):
+                    chosen = result.get('stock_setup') or {}
+                    kind = chosen.get('kind') or ('趨勢突破型' if plan.get('valid') else '未建立')
+                    label = chosen.get('label', '突破')
+                    setup_fields = {'策略類型': kind, '策略情境': label,
+                                    '進場型態識別': f"{label}|{chosen.get('anchor')}" if label != '突破' else '突破'}
             tick, multiplier, tax_rate = get_tick_size(price) if price else None, 1, None
             indicators = {k: _safe_number(row.get(v)) for k,v in {'VWAP':'_daytrade_vwap', '均線':'_ma5', '動能斜率':'_risk_ma20_slope', 'ATR':'_risk_atr14', '量能':'_daytrade_volume_ratio'}.items()}
         else:
@@ -22765,8 +23027,11 @@ def model_tracking_samples(rows, stock, mode, direction_choice, config, seconds,
         if execution_policy:
             quote['候選診斷'] = {**quality, '名稱':str(row.get('名稱', key)), '商品鍵':key,
                                '方向':direction, '未建立原因':reason, '候選':bool(quality or None not in levels.values()),
-                               '計畫可執行性':quality.get('計畫可執行性', '未通過' if reason else '通過')}
+                               '計畫可執行性':quality.get('計畫可執行性', '未通過' if reason else '通過'), **setup_fields}
         quote['進場品質許可'] = bool(eligible and None not in levels.values() and (not execution_policy or (signal_valid and not quote['休市'])))
+        quote.update(setup_fields)
+        if setup_fields:
+            quote['進場型態版本'] = config.get('rules_version', MODEL_VERSION)
         quote['進場品質方向'] = direction
         quote['進場品質時間'] = quote['來源時間']
         quote.update({'策略版本': config.get('rules_version', MODEL_VERSION), '計畫來源': '股期戰略室',
@@ -22793,7 +23058,7 @@ def model_tracking_samples(rows, stock, mode, direction_choice, config, seconds,
                         '條件快照':dict(quote['條件快照']),
                         '跳動點':tick, '乘數':multiplier,
                         '期交稅率':tax_rate, '成本設定':costs, '進場品質檢查': True, '保利規則': PROTECTION_POLICY,
-                        '市場環境':config.get('market_bias', '未取得'), **quality,
+                        '市場環境':config.get('market_bias', '未取得'), **quality, **setup_fields,
                         **({'失效重觸規則':'executable-reset-v1'} if execution_policy and mode == '當沖' else {})})
         if execution_policy:
             quote['候選計畫'] = signals[-1]
@@ -22813,7 +23078,8 @@ def record_model_table(room, rows, stock, mode, direction_choice='自動'):
         return
     if not check_shioaji_connection(api):
         return
-    seed = rows[rows[plan_column].map(lambda text: None not in parse_trade_plan_numbers(text).values())].copy()
+    seed = (rows if stock and mode == '當沖' else
+            rows[rows[plan_column].map(lambda text: None not in parse_trade_plan_numbers(text).values())]).copy()
     if seed.empty:
         if worker is not None:
             worker.remove(job_room)
@@ -23023,7 +23289,7 @@ def _model_history_overview(frame):
             str(code or '') + ((' ' + str(name)) if name else '')
             for code, name in zip(codes.fillna(''), names.fillna(''))
         ]
-    first = ['交易日', '商品', '計畫來源', '計畫類型', '方向', '交易狀態', '狀態說明', '績效分類', '狀態', '進場次數', '原始RR', '淨RR', '計畫可執行性', '新訊號觸發狀態', '模擬進場價', '模擬出場價', '保利價', '保利淨額', '保利狀態', '出場原因', '停損價', '停損淨損益', '交易成本', '模擬損益', '停損淨額差異', '資料缺口', '策略版本', '最後進場等待原因', '訊號失效原因', '未進場分類', '事件數']
+    first = ['交易日', '商品', '計畫來源', '計畫類型', '策略類型', '策略情境', '方向', '交易狀態', '狀態說明', '績效分類', '狀態', '進場次數', '原始RR', '淨RR', '計畫可執行性', '新訊號觸發狀態', '模擬進場價', '模擬出場價', '保利價', '保利淨額', '保利狀態', '出場原因', '停損價', '停損淨損益', '交易成本', '模擬損益', '停損淨額差異', '資料缺口', '策略版本', '最後進場等待原因', '訊號失效原因', '未進場分類', '事件數']
     columns = [column for column in first if column in result.columns and (column != '狀態' or '交易狀態' not in result.columns)]
     return result[columns], result[columns + [column for column in result.columns if column not in columns]]
 
@@ -23387,6 +23653,18 @@ def render_model_tracking_room():
                        and (direction == '全部' or direction in r.get('方向',''))
                        and (version == '全部' or version.endswith('|' + str(r.get('策略版本'))))
                        and (not query or query in (str(r.get('商品鍵',''))+str(r.get('名稱',''))).casefold())]
+        pattern_diagnostics = [row for row in diagnostics if row.get('策略類型')]
+        if pattern_diagnostics:
+            diagnostic_types = pd.DataFrame(pattern_diagnostics)
+            diagnostic_types['評估階段'] = diagnostic_types['評估階段'].fillna('盤中') if '評估階段' in diagnostic_types else '盤中'
+            diagnostic_types['有效預判'] = diagnostic_types['計畫可執行性'].eq('通過')
+            pattern_summary = (diagnostic_types.groupby(['評估階段', '策略版本', '策略類型'], dropna=False)
+                               .agg(評估數=('有效預判', 'size'), 有效預判數=('有效預判', 'sum')).reset_index())
+            pattern_summary['有效預判率(%)'] = pattern_summary['有效預判數'] / pattern_summary['評估數'] * 100
+            with st.expander('股票策略型態與有效預判'):
+                st.caption('每階段、版本、商品與型態按日計入最後一次評估。盤前參考不計入成交績效。')
+                st.dataframe(_model_display_frame(pattern_summary), hide_index=True, width='stretch')
+        diagnostics = [row for row in diagnostics if row.get('評估階段') != '盤前參考']
         with st.expander('候選與未進場診斷', expanded=not records):
             st.caption('本伺服器從新版啟用後開始累計，候選／阻擋次數按狀態變更計數；不回推舊行情。正式交易仍使用共用儲存及原勝率條件。')
             totals = {'候選計畫數':sum(r.get('候選計畫數',0) for r in diagnostics),
@@ -25122,7 +25400,7 @@ def stock_close_display_rows(rows, quotes):
     return display
 
 
-def render_stock_auction_prices(rows, room):
+def render_stock_auction_prices(rows, room, mode=None, direction_choice='系統自動'):
     now = datetime.now(pytz.timezone('Asia/Taipei'))
     if rows.empty:
         return rows
@@ -25134,7 +25412,10 @@ def render_stock_auction_prices(rows, room):
     saved = saved_stock_closing_quotes(day) if day is not None else {}
     official = {code: quote for code, quote in saved.items() if quote.get('source') != 'shioaji'}
     if is_market_closed_func(now.date()):
-        return stock_close_display_rows(rows, saved) if saved else rows
+        display = stock_close_display_rows(rows, saved) if saved else rows.copy()
+        if mode:
+            apply_opening_reference(display, True, mode, direction_choice, room=room)
+        return display
     api = st.session_state.get('sj_api')
     trial = clock < dt_time(9) and bool(st.session_state.get(f'{room}_auto_timer_seconds'))
     streamed = {}
@@ -25172,8 +25453,12 @@ def render_stock_auction_prices(rows, room):
         st.caption(message)
         quotes = {**streamed, **official}
     else:
-        return rows
-    return stock_close_display_rows(rows, quotes) if quotes else rows
+        quotes = {}
+    display = stock_close_display_rows(rows, quotes) if quotes else rows.copy()
+    if mode:
+        apply_opening_reference(display, True, mode, direction_choice, room=room,
+                                trials={code: item['price'] for code, item in streamed.items()} if trial else None)
+    return display
 
 
 @st.fragment(run_every=60)
@@ -26204,7 +26489,7 @@ if tab1.open and stock_strategy_tab.open:
                         row_direction = direction_info['direction']
                         result = calculate_daytrade_filter_result(
                             row, row_direction, attention_counts, disposition_codes,
-                            market_lists_updated, risk_block_attention
+                            market_lists_updated, risk_block_attention, costs=load_model_tracking_costs()
                         ) if is_daytrade_mode else calculate_risk_filter_result(
                             row, row_direction, risk_max_extension, attention_counts, disposition_codes,
                             market_lists_updated, risk_block_attention,
@@ -26306,7 +26591,6 @@ if tab1.open and stock_strategy_tab.open:
                     input_cols = stock_strategy_display_columns(False, False, False)
                 record_model_table('stock', df_display, True, strategy_mode, st.session_state.get('risk_filter_direction', '系統自動'))
                 apply_model_protection(df_display, True, strategy_mode)
-                apply_opening_reference(df_display, True, strategy_mode, st.session_state.get('risk_filter_direction', '系統自動'))
                 for col in input_cols:
                     if col not in df_display.columns: df_display[col] = None
 
@@ -26338,7 +26622,7 @@ if tab1.open and stock_strategy_tab.open:
                     fallback = df_display['_stock_history_source'].isin(('twstock', 'yahoo_fin', 'yfinance')).sum()
                     if fallback:
                         st.caption(f'{fallback} 檔的分析日 K 未由永豐取得，採備援歷史資料。')
-                table_display = render_stock_auction_prices(df_display, 'stock')
+                table_display = render_stock_auction_prices(df_display, 'stock', strategy_mode, st.session_state.get('risk_filter_direction', '系統自動'))
                 styled_df = table_display[input_cols].style.apply(
                     style_tab1_df, axis=1, source_frame=table_display.copy(),
                 )
@@ -26869,7 +27153,7 @@ if tab1.open and stock_strategy_tab.open:
                                 row_direction = direction_info['direction']
                                 result = calculate_daytrade_filter_result(
                                     row, row_direction, indep_attention_counts, indep_disposition_codes,
-                                    indep_market_lists_updated, indep_block_attention
+                                    indep_market_lists_updated, indep_block_attention, costs=load_model_tracking_costs()
                                 ) if indep_is_daytrade else calculate_risk_filter_result(
                                     row, row_direction, indep_max_extension, indep_attention_counts, indep_disposition_codes,
                                     indep_market_lists_updated, indep_block_attention,
@@ -26968,7 +27252,6 @@ if tab1.open and stock_strategy_tab.open:
 
                         record_model_table('stock_independent', df_indep, True, indep_strategy_mode, indep_direction)
                         apply_model_protection(df_indep, True, indep_strategy_mode, 'stock_independent')
-                        apply_opening_reference(df_indep, True, indep_strategy_mode, indep_direction)
                         cols_to_fmt = ["當日漲停價", "當日跌停價", "成交價價差", "5日線價差"]
                         for c in cols_to_fmt:
                             if c in df_indep.columns: df_indep[c] = df_indep[c].apply(fmt_price)
@@ -26993,7 +27276,7 @@ if tab1.open and stock_strategy_tab.open:
                             if col != "信心分":
                                 df_indep[col] = df_indep[col].map(_blank_display_text)
 
-                        df_indep = render_stock_auction_prices(df_indep, 'stock_independent')
+                        df_indep = render_stock_auction_prices(df_indep, 'stock_independent', indep_strategy_mode, indep_direction)
                         # 套用與主表格完全一致的顏色邏輯
                         styled_indep = df_indep[input_cols].style.apply(
                             lambda row: style_tab1_df(row, df_indep), axis=1,
