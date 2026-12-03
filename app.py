@@ -22714,7 +22714,8 @@ def apply_model_protection(rows, stock, mode, room=None):
             direction = row.get('_系統方向') if stock else row.get('方向')
             side = '多' if direction in ('多頭','偏多') else ('空' if direction in ('空頭','偏空') else '')
             pattern_label = next((label for label in ('回測', '區間', '跳空延續', '跳空回測', '缺口回補')
-                                  if re.search(r'(?:^|｜)' + re.escape(label) + r'｜', probe)), '突破') if stock and mode == '當沖' else ''
+                                  if re.search(r'(?:^|｜)' + re.escape(label) + r'｜', probe)),
+                                 '突破' if isinstance(row.get('_stock_daily_pattern'), dict) else '') if stock and mode == '當沖' else ''
             title = '·'.join(part for part in (side, pattern_label, '待進場') if part)
             rows.at[index, plan_column] = f"{title}｜進 {fmt_price(levels['entry'])}｜停 {fmt_price(levels['stop'])}｜保 —｜目 {fmt_price(levels['target'])}"
     st.session_state[state_key] = {'day':day.date().isoformat(), 'states':states}
