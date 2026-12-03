@@ -516,6 +516,7 @@ function validateModelExecutions_(merged, incoming) {
     const fields = {};
     ['市場','商品鍵','策略','策略版本','方向','到期時間'].forEach(function(k) {fields[k] = row[k] || '';});
     fields['計畫來源'] = row['計畫來源']; fields['計畫類型'] = row['計畫類型'];
+    if (row['短波鎖定'] && row['計畫發布時間']) fields['計畫發布時間'] = row['計畫發布時間'];
     fields['交易日'] = row['策略'] === '當沖' ? row['交易日'] : '';
     fields['選擇權腿'] = (row['選擇權腿'] || []).slice().sort(function(a,b) {return String(a['代碼']).localeCompare(String(b['代碼'])) || a['買賣']-b['買賣'];});
     if (row['失效重觸規則'] === 'executable-reset-v1' && row['重新觸發來源ID']) fields['重新觸發來源ID'] = row['重新觸發來源ID'];

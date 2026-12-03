@@ -231,6 +231,32 @@ assert.throws(()=>validateModelExecutions_(rows,[{...rows[1],'原始計畫ID':'0
     assert result.returncode == 0, result.stderr
 
 
+def test_apps_script_accepts_short_wave_publication_ids_and_rejects_modified_time():
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('Node required for real Apps Script validation')
+    draft = signal(市場='期貨', 商品鍵='TMFL6|短波5分K', 代碼='TMFL6', 名稱='微台',
+                   計畫來源='指數操作計畫', 計畫類型='短波5分K',
+                   策略版本='V1.2-test-短波鎖定1', 短波鎖定=True)
+    rows = [new_trade({**draft, '計畫發布時間': time}) for time in
+            ('2026-10-12T10:00:00.000001+08:00', '2026-10-12T10:00:00.000002+08:00')]
+    assert len({row['原始計畫ID'] for row in rows}) == 2
+    assert len({row['交易ID'] for row in rows}) == 2
+
+    script = '''const assert=require('node:assert/strict'),crypto=require('node:crypto');
+global.Utilities={DigestAlgorithm:{SHA_256:'sha256'},Charset:{UTF_8:'utf8'},computeDigest:(a,t)=>Array.from(crypto.createHash(a).update(t).digest())};
+''' + Path('google_apps_script.gs').read_text(encoding='utf-8') + '\nconst rows=' + json.dumps(rows, ensure_ascii=False) + ''';
+const merged=mergeModelTrades_(rows,rows);
+validateModelExecutions_(merged,rows);
+assert.equal(merged.length,2);
+assert(rows.every(r=>r['同步確認']));
+assert.throws(()=>validateModelExecutions_(merged,[{...rows[0],'計畫發布時間':rows[1]['計畫發布時間']}]),/計畫或執行 ID 無效/);
+assert.throws(()=>validateModelExecutions_(merged,[{...rows[0],'交易執行ID':rows[1]['交易ID']}]),/計畫或執行 ID 無效/);
+'''
+    result = subprocess.run([node], input=script, text=True, encoding='utf-8', capture_output=True)
+    assert result.returncode == 0, result.stderr
+
+
 def test_archive_roundtrip_partial_write_and_stale_writer_keep_all_evidence(tmp_path):
     node = shutil.which('node')
     if not node:
