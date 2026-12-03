@@ -8204,9 +8204,16 @@ def prepare_short_wave_spec(specs, active, snapshot, cursors, enabled):
         return None
     previous = cursors.get('_short_wave_direction', {})
     if previous.get('contract') == contract and previous.get('day') == snapshot.get('short_wave_trading_day'):
-        if previous.get('direction') != direction and not short_wave_reversal(wave, price, direction):
-            snapshot['short_wave_permission'] = '等待有效反向突破'
-            return None
+        if previous.get('direction') != direction:
+            if not short_wave_reversal(wave, price, direction):
+                snapshot['short_wave_permission'] = '等待有效反向突破'
+                return None
+        elif not previous.get('reset', False) and previous.get('entry') is not None:
+            sign = 1 if direction == '偏多' else -1
+            if sign * (price - previous['entry']) >= 0:
+                snapshot['short_wave_permission'] = '等待原訊號解除，再評估同向計畫'
+                return None
+            previous['reset'] = True
     snapshot['short_wave_permission'] = ''
     return {**draft, '策略版本': draft['策略版本'] + '-短波鎖定1', '短波鎖定': True, '短波管理': True}
 
@@ -8322,7 +8329,7 @@ def index_operation_snapshot(seed_data, seconds):
         specs = index_operation_model_specs(snapshot, quantity, profile, costs, version)
         snapshot['model_specs'] = specs
         snapshot['short_wave_lifecycle'] = True
-        if recording.is_set() or cursors.get('_short_wave_direction'):
+        if recording.is_set() or cursors.get('_short_wave_monitor'):
             record_operation_models('指數操作計畫', specs if recording.is_set() else [], api, seconds,
                                     tracker=tracker, cursors=cursors, short_context=snapshot, record_enabled=recording.is_set())
         return snapshot, int(snapshot['fresh'])
@@ -8440,8 +8447,8 @@ def render_short_wave_status(summary, snapshot, current):
                 reason = entry_quality_reason(current, price)
         if reason or not fresh:
             st.caption(reason or '等待最新串流')
-    elif permission:
-        st.caption(permission)
+    else:
+        st.caption(permission or '觀察點位｜待發布短波模型計畫')
     st.caption(f"今日模型｜確認進場 {summary.get('confirmed', 0)}｜有效交易 {summary.get('valid', 0)}｜持倉 {summary.get('open', 0)}｜缺口 {summary.get('gaps', 0)}")
     if summary.get('recent'):
         with st.expander('最近三筆短波模型交易'):
@@ -22899,7 +22906,7 @@ def get_operation_model_version(source):
         functions += (recommend_txo_strategy, evaluate_txo_directional_quality, option_fills, option_tick, advance_model_trade)
     fingerprint = data_version([source, PROTECTION_POLICY, *[inspect.getsource(f) for f in functions]])[:10]
     # Scoped short-wave changes in shared helpers must not relabel the other plans.
-    fingerprint = {'828dfb0c2a': 'f4602a7d65', 'cb1afd2161': '33dcbbae72'}.get(fingerprint, fingerprint)
+    fingerprint = {'828dfb0c2a': 'f4602a7d65', '5bcb8f8018': '33dcbbae72'}.get(fingerprint, fingerprint)
     return MODEL_VERSION + '-plan-' + fingerprint
 
 
@@ -23058,7 +23065,16 @@ def record_operation_models(source, specs, api, seconds, tracker=None, cursors=N
     cursors = st.session_state.setdefault('_operation_model_cursors', {}) if cursors is None else cursors
     if short_context is not None:
         short_context['short_wave_trading_day'] = day
+        previous = cursors.get('_short_wave_direction', {})
+        contract = (short_context.get('live_snapshot') or {}).get('contract_code')
+        if contract and record_enabled and (previous.get('day'), previous.get('contract')) != (day, contract):
+            recent = tracker.short_wave_summary(contract + '|短波5分K', day).get('current')
+            cursors['_short_wave_direction'] = {
+                'day': day, 'contract': contract, 'direction': recent['方向'] if recent else short_context.get('short_wave_direction'),
+                'entry': recent.get('進場價') if recent else None,
+            }
         selected = prepare_short_wave_spec(specs, active, short_context, cursors, record_enabled)
+        cursors['_short_wave_monitor'] = bool(selected or any(row.get('計畫類型') == '短波5分K' for row in active))
         specs = [spec for spec in specs if spec['計畫類型'] != '短波5分K']
         if selected:
             specs.append(selected)
@@ -23102,7 +23118,8 @@ def record_operation_models(source, specs, api, seconds, tracker=None, cursors=N
         if tracker.submit(signals, quotes):
             for signal in signals:
                 if signal.get('短波鎖定'):
-                    cursors['_short_wave_direction'] = {'contract': signal['代碼'], 'direction': signal['方向'], 'day': day}
+                    cursors['_short_wave_direction'] = {'contract': signal['代碼'], 'direction': signal['方向'],
+                                                       'day': day, 'entry': signal['進場價']}
             for spec in specs:
                 quote = quotes.get('期貨|' + spec['商品鍵'], {})
                 if quote.get('序號') is not None:

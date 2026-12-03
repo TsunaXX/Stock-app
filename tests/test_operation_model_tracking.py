@@ -621,3 +621,21 @@ def test_short_wave_operability_uses_observed_checkpoints_and_leaves_gaps_unknow
     short_wave_observe(row, {**allowed, '有效': False}, pd.Timestamp(NOW + timedelta(seconds=6)), None)
     assert row['手動進場檢查'] == {'3': '仍有效', '5': '仍有效', '10': '待確認'}
     assert '提醒後有效秒數' not in row
+
+
+def test_short_wave_same_direction_requires_signal_reset(tmp_path):
+    tracker, state, evaluate = lifecycle_adapter(tmp_path)
+    tick(state, 'TMFJ6', 41253, 0)
+    evaluate(0)
+    tick(state, 'TMFJ6', 41254, 1)
+    evaluate(1, price=41254)
+    tick(state, 'TMFJ6', 41335, 2)
+    evaluate(2, price=41335)
+    assert tracker.records()[0]['狀態'] == '已平倉'
+    tick(state, 'TMFJ6', 41255, 3)
+    assert '等待原訊號解除' in evaluate(3, price=41255)['short_wave_permission']
+    assert len(tracker.records()) == 1
+    tick(state, 'TMFJ6', 41253, 4)
+    evaluate(4)
+    assert len(tracker.records()) == 2
+    assert len({row['原始計畫ID'] for row in tracker.records()}) == 2

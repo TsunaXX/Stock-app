@@ -814,7 +814,8 @@ def advance(record, quote):
             row['觸發進場點位'] = price
             fill = sum(leg['買賣'] * fills[leg['代碼']] for leg in option_legs)
         if row.get('短波鎖定'):
-            if short_wave_permission_reason(row, quote, price):
+            if (quote.get('短波許可計畫ID') != row.get('原始計畫ID')
+                    or seq is None or not stream):
                 waiting(row, text, '策略未放行', '等待同一筆短波計畫的有效許可')
                 return row
             row.update({'提醒觸發時間': text, '提醒觸發價': price,
