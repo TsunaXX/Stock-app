@@ -1,6 +1,6 @@
 # Stock-app 專案狀態
 
-最後來源核對：2026-12-03（Asia/Taipei）。功能發布與執行版本各自以 GitHub 和 Streamlit 實際狀態為準。
+最後來源核對：2026-12-04（Asia/Taipei）。功能發布與執行版本各自以 GitHub 和 Streamlit 實際狀態為準。
 
 | 欄位 | 已核對內容 |
 | --- | --- |
@@ -15,7 +15,7 @@
 
 ## 當前結果
 
-- 2026-12-04 微台短波 V1.2 待同步紀錄的 ID 包含計畫發布時間，舊 Apps Script 驗證漏算而拒收。Web App 驗證改用與 Python 相同的欄位，保留原始交易 ID 及既有歷史。以同方向、同點位但不同發布時間的短波計畫回歸驗證，並檢查異動時間或執行 ID 仍會被拒收。正式 Web App 更新與原待同步紀錄回讀待核對。
+- 2026-12-04 [PR #128](https://github.com/TsunaXX/Stock-app/pull/128) 補齊 Apps Script 驗證微台短波 V1.2 時漏算的計畫發布時間，保留原始交易 ID 與既有歷史。不同發布時間的計畫均可驗證，異動時間或執行 ID 仍被拒收。功能基準 e51d1e8，main 合併 3d5e6f3。[Python 3.12／3.14 CI](https://github.com/TsunaXX/Stock-app/actions/runs/47152504407) 各 715 項通過。正式 Apps Script Web App 沿用原部署，00:43 更新到第 18 版。正式模型頁先顯示原錯誤，下一輪於 00:44:44（Asia/Taipei）顯示「已回讀驗證」。
 
 - [PR #127](https://github.com/TsunaXX/Stock-app/pull/127) 微台短波 5 分 K 發布後鎖定方向與整數進／停／目；逐筆觸發與模型共用計畫識別。以五分 K ATR 的 0.2 倍、EMA5 及前根結構確認反轉，3／5／10 秒手動許可統計獨立呈現。本機定向回歸 115 項通過；[Python 3.12／3.14 CI](https://github.com/TsunaXX/Stock-app/actions/runs/47111756117) 各 714 項通過。合成逐筆每筆約 0.159 → 0.203 ms，實際長時間頁面效能待驗收。正式站已拉取合併版；模型頁仍顯示 Google Sheet 忙碌及待同步，待回讀後核對執行版本與盤中逐筆觸發。
 
