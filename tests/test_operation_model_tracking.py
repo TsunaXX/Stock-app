@@ -639,3 +639,15 @@ def test_short_wave_same_direction_requires_signal_reset(tmp_path):
     evaluate(4)
     assert len(tracker.records()) == 2
     assert len({row['原始計畫ID'] for row in tracker.records()}) == 2
+
+
+def test_short_wave_operability_export_keeps_original_event_and_plan_sheets(tmp_path):
+    from openpyxl import load_workbook
+    tracker, state, evaluate = lifecycle_adapter(tmp_path)
+    tick(state, 'TMFJ6', 41253, 0)
+    evaluate(0)
+    tick(state, 'TMFJ6', 41254, 1)
+    evaluate(1, price=41254)
+    book = load_workbook(io.BytesIO(excel_report(tracker.records())), read_only=True)
+    assert {'短波可操作性', '事件', '原始計畫'}.issubset(book.sheetnames)
+    assert len(list(book['事件'].values)) > 1

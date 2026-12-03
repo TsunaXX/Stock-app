@@ -1131,9 +1131,9 @@ def excel_report(records):
         if sheet is None:
             book.create_sheet(name).append(columns)
     operability, termination = short_wave_operability(light)
-    for name, records in [('短波可操作性', [operability] if operability else []), ('短波失效原因', termination)]:
-        if records:
-            frame = pd.DataFrame(records)
+    for name, report_rows in [('短波可操作性', [operability] if operability else []), ('短波失效原因', termination)]:
+        if report_rows:
+            frame = pd.DataFrame(report_rows)
             write(name, list(frame.columns), frame.itertuples(index=False, name=None))
     reference = data.loc[data['績效分類'] == '缺口參考'] if '績效分類' in data else pd.DataFrame(columns=['交易ID','績效分類','模擬損益'])
     for name, frame in [('總覽', pd.DataFrame([metrics])), ('參考績效', pd.DataFrame(reference_performance_rows(metrics))),
