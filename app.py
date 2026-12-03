@@ -46,7 +46,7 @@ from market_automation import (
     macro_results, merge_company_sections, merge_macro_results, vwap_guard,
 )
 
-from model_tracking import ModelTracker, DEFAULT_COSTS, VERSION as MODEL_VERSION, PROTECTION_POLICY, performance, plan_performance, excel_report, trade_display, event_message, normalize_costs, option_fills, option_tick, entry_economics, entry_quality_reason, executable_entry_band, advance as advance_model_trade
+from model_tracking import ModelTracker, DEFAULT_COSTS, VERSION as MODEL_VERSION, PROTECTION_POLICY, performance, plan_performance, excel_report, trade_display, event_message, gap_display, normalize_costs, option_fills, option_tick, entry_economics, entry_quality_reason, executable_entry_band, advance as advance_model_trade
 
 logger = logging.getLogger(__name__)
 
@@ -22993,13 +22993,14 @@ def _model_history_overview(frame):
             str(code or '') + ((' ' + str(name)) if name else '')
             for code, name in zip(codes.fillna(''), names.fillna(''))
         ]
-    first = ['交易日', '商品', '計畫來源', '計畫類型', '方向', '交易狀態', '狀態說明', '績效分類', '狀態', '進場次數', '原始RR', '淨RR', '計畫可執行性', '新訊號觸發狀態', '模擬進場價', '模擬出場價', '保利價', '保利淨額', '保利狀態', '出場原因', '模擬損益', '策略版本', '最後進場等待原因', '訊號失效原因', '未進場分類', '事件數']
+    first = ['交易日', '商品', '計畫來源', '計畫類型', '方向', '交易狀態', '狀態說明', '績效分類', '狀態', '進場次數', '原始RR', '淨RR', '計畫可執行性', '新訊號觸發狀態', '模擬進場價', '模擬出場價', '保利價', '保利淨額', '保利狀態', '出場原因', '停損價', '停損淨損益', '交易成本', '模擬損益', '停損淨額差異', '資料缺口', '策略版本', '最後進場等待原因', '訊號失效原因', '未進場分類', '事件數']
     columns = [column for column in first if column in result.columns and (column != '狀態' or '交易狀態' not in result.columns)]
     return result[columns], result[columns + [column for column in result.columns if column not in columns]]
 
 
 def _model_column_config(frame):
     descriptions = {
+        '停損淨額差異': '實際模擬淨損益減原訂停損淨損益；負數代表比計畫多虧，兩者均含成本。',
         '保利價': '股期／指數達 1R 後的移動保護價；含雙邊費用與出場滑價，只往獲利方向移動。',
         '保利淨額': '選擇權以實際各腿權利金計算的淨損益保護下限（元），不是指數點位。',
         '保利狀態': '未啟動、保利中、保利出場或資料待確認。',
@@ -23420,7 +23421,7 @@ def render_model_tracking_room():
                         st.dataframe(_model_display_frame(evidence), hide_index=True, width='stretch',
                                      column_config=_model_column_config(evidence))
                     parents = {row['交易ID']:row for row in view.to_dict('records')}
-                    event_rows = [{**item, '商品': str(parents[item['交易ID']].get('代碼','')) + ' ' + str(parents[item['交易ID']].get('名稱','')),
+                    event_rows = [{**item, **gap_display(parents[item['交易ID']], item), '商品': str(parents[item['交易ID']].get('代碼','')) + ' ' + str(parents[item['交易ID']].get('名稱','')),
                                    '進場次數':parents[item['交易ID']].get('進場次數',1), '顯示訊息':event_message(parents[item['交易ID']],item)}
                                   for item in tracker.events(view['交易ID'])]
                     if not tracker.events_ready(view['交易ID']):
