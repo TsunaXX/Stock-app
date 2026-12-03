@@ -21708,7 +21708,7 @@ def refresh_risk_metrics_for_codes(stock_data, futures_set, saved_notes_dict, na
                 sj_logged_in, sj_api, include_live_quote=False,
             )
             if result:
-                columns = (*RISK_METRIC_COLUMNS, '_strategy_close', '_strategy_change_rate',
+                columns = (*RISK_METRIC_COLUMNS, '_strategy_close', '_strategy_change_rate', '_stock_daily_pattern',
                            '_strategy_data_as_of', '_points', '_ma5', '_auto_note', '戰略備註',
                            '當日漲停價', '當日跌停價', '_漲跌停基準', '_data_stale')
                 return code, {column: result.get(column) for column in columns}
