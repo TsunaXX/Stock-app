@@ -22263,7 +22263,7 @@ def model_tracking_config(room, stock, direction_choice='自動'):
                        'extension': st.session_state.get('risk_filter_max_extension', 2),
                        'min_score': st.session_state.get('risk_filter_min_score', 75),
                        'block_attention': st.session_state.get('risk_filter_block_attention', True),
-                       'rules_version': (MODEL_VERSION + '-exec2-d56dd57cbb' if stock and stock_mode == '波段'
+                       'rules_version': (MODEL_VERSION + '-exec2-d56dd57cbb' if stock and stock_mode in ('波段', '隔日／波段')
                                          else get_model_rules_version(stock)),
                        'market_bias': st.session_state.get('strategy_market_environment', {}).get('bias', '未取得'),
                        'costs': normalize_costs(cost_settings),
@@ -26268,7 +26268,7 @@ if tab1.open and stock_strategy_tab.open:
                         stock_signal_help = (
                             f'日 K 策略指標：{risk_ready_count} / {len(df_display)} 檔可計算；資料不足時，先按「重抓日 K 並計算策略指標」。'
                             f'\n\n當沖盤中指標：{daytrade_ready_count} / {len(df_display)} 檔可計算；09:00–09:15 使用快照＋1 分 K，'
-                            '09:15 後固定開盤區間、接近一檔即預告突破價；背景準備分 K，後續以串流與快取更新。'
+                            '09:15 後以完成分 K、VWAP 和量能確認突破、回測、區間或跳空；盤前試撮只供參考。'
                             f'\n\n上市／上櫃注意與處置名單更新：{risk_updated}。'
                         )
                         if st.session_state.get('risk_filter_direction') in ('多頭', '空頭'):
@@ -26280,7 +26280,7 @@ if tab1.open and stock_strategy_tab.open:
                             strategy_mode = st.radio(
                                 "策略模式", ["當沖", "隔日／波段"], horizontal=True,
                                 key="risk_filter_strategy_mode",
-                                help="隔日／波段維持原有規則；09:00–09:15 採即時串流＋1 分 K，之後採 5 分 K、VWAP 與完整開盤區間，不會自動下單。"
+                                help="股票當沖結合完整日 K 型態、1 分 K、VWAP、量能及開盤區間。盤前預判為參考。"
                             )
                             is_daytrade_mode = strategy_mode == "當沖"
                             risk_direction = st.radio(
@@ -26997,7 +26997,7 @@ if tab1.open and stock_strategy_tab.open:
                             replace_stock_data=True,
                         )
                 if indep_strategy_mode == "當沖":
-                    st.caption("VWAP 判讀：偏多＝站上 VWAP（紅色）；偏空＝跌破 VWAP（綠色）。09:00–09:15 使用快照＋1 分 K，之後使用 5 分 K。")
+                    st.caption("VWAP 判讀：偏多＝站上 VWAP（紅色）；偏空＝跌破 VWAP（綠色）。09:00–09:15 使用快照＋1 分 K，盤中以完成的 1 分 K 確認型態。")
             col_q1, col_q2 = st.columns([5, 1.5])
             with col_q1:
                 indep_selection = render_stock_quick_search('independent')
