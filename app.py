@@ -20234,7 +20234,7 @@ RISK_METRIC_COLUMNS = [
 # 當沖資料由手動更新或主表串流回填，不增加歷史行情輪詢。
 DAYTRADE_METRIC_COLUMNS = [
     '_daytrade_vwap', '_daytrade_or_high', '_daytrade_or_low',
-    '_daytrade_volume_ratio', '_daytrade_close', '_daytrade_data_time'
+    '_daytrade_volume_ratio', '_daytrade_recent_volume_ratio', '_daytrade_close', '_daytrade_data_time'
 ]
 DAYTRADE_REQUIRED_COLUMNS = [
     '_daytrade_vwap', '_daytrade_or_high', '_daytrade_or_low', '_daytrade_close'
@@ -20326,13 +20326,32 @@ def calculate_daytrade_metrics(intraday_df, live_snapshot=None, now_tw=None, int
 
     # 以最近三個交易日相同的盤中截止時間比較累積量，避免直接拿全天量誤判。
     daily_volume_to_cutoff = []
+    recent_volumes = {}
+    minute = pd.Timestamp(datetime.combine(current.date(), cutoff_time)).floor('min')
+    compare_local = (phase == '開盤區間完成' and latest_day.date() == current.date()
+                     and dt_time(9, 15) <= minute.time() <= dt_time(13, 30)
+                     and 0 <= (current.replace(tzinfo=None) - minute).total_seconds() < 120)
+    days = data.index.normalize() if not data.empty else []
+    comparison_days = days.unique()[-3:] if compare_local and len(days) else []
     if not data.empty:
-        for trading_day, frame in data.groupby(data.index.normalize()):
+        for trading_day, frame in data.groupby(days):
+            if trading_day in comparison_days:
+                end = pd.Timestamp(datetime.combine(trading_day.date(), minute.time()))
+                if frame.index.tz is not None:
+                    end = end.tz_localize(frame.index.tz)
+                window = frame.loc[(frame.index >= end - timedelta(minutes=5)) & (frame.index < end), 'Volume']
+                if len(window) == 5 and window.index.equals(pd.date_range(end=end - timedelta(minutes=1), periods=5, freq='min')) and (window >= 0).all():
+                    recent_volumes[trading_day] = float(window.sum())
+
             if trading_day == latest_day:
                 continue
             comparable = frame[frame.index.time <= cutoff_time]
             if not comparable.empty:
                 daily_volume_to_cutoff.append(float(comparable['Volume'].sum()))
+    previous = [recent_volumes.get(day) for day in comparison_days if day < latest_day]
+    recent_ratio = None
+    if latest_day in recent_volumes and len(previous) == 2 and all(v is not None and v > 0 for v in previous):
+        recent_ratio = recent_volumes[latest_day] / np.mean(previous)
     average_prior_volume = np.mean(daily_volume_to_cutoff[-2:]) if daily_volume_to_cutoff else np.nan
     volume_ratio = float(current_volume / average_prior_volume) if average_prior_volume and average_prior_volume > 0 else None
 
@@ -20344,6 +20363,7 @@ def calculate_daytrade_metrics(intraday_df, live_snapshot=None, now_tw=None, int
     confirmation = ('多頭' if recent and (completed['Close'] > vwap).all()
                     else '空頭' if recent and (completed['Close'] < vwap).all() else '')
     return {
+        '_daytrade_recent_volume_ratio': recent_ratio,
         '_daytrade_confirmation': confirmation,
         '_daytrade_vwap': round(vwap, 2),
         '_daytrade_or_high': round(opening_high, 2),
@@ -20407,7 +20427,12 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
         # Preview one tick before the fixed range breaks; entry still requires the breakout.
         range_broken = close >= move_tick(opening_high, -1) if is_long else close <= move_tick(opening_low, 1)
         range_score = 15 if range_broken else 0
-    if volume_ratio is None:
+    recent_ratio = _as_float(row.get('_daytrade_recent_volume_ratio'))
+    local_breakout = (not is_opening_micro and volume_ratio is not None and volume_ratio < 1
+                      and recent_ratio is not None and recent_ratio >= 1.5)
+    if local_breakout:
+        volume_score = 12
+    elif volume_ratio is None:
         volume_score = 8
     elif volume_ratio >= 1.5:
         volume_score = 20
@@ -20437,7 +20462,7 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
     minimum_volume_ratio = 0.8 if is_opening_micro else 1.0
     eligible = (
         not risk_blocked and vwap_aligned and range_broken and not opening_volume_unconfirmed
-        and (volume_ratio is None or volume_ratio >= minimum_volume_ratio)
+        and (volume_ratio is None or volume_ratio >= minimum_volume_ratio or local_breakout)
     )
     guard_value = row.get('_daytrade_guard_reason')
     guard_reason = guard_value if isinstance(guard_value, str) else ''
@@ -20462,7 +20487,7 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
         )
     elif opening_volume_unconfirmed:
         rule = '觀察：早盤逆五日線，等待同時段量比達 1 倍'
-    elif volume_ratio is not None and volume_ratio < minimum_volume_ratio:
+    elif volume_ratio is not None and volume_ratio < minimum_volume_ratio and not local_breakout:
         rule = '觀察：量能未達近期同時段平均'
     elif confirmation_missing:
         rule = f'觀察：等待最近兩根完成的 1 分 K 收盤{direction_text} VWAP'
@@ -20474,6 +20499,8 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
                   else f'觀察：接近{range_text}，等待突破價成交')
         )
 
+    if eligible and local_breakout:
+        rule += f'｜近5分放量 {recent_ratio:.2f}倍'
     data_source = str(row.get('_daytrade_source', '—'))
     return {
         'score': score, 'rule': rule, 'eligible': eligible,
@@ -22747,6 +22774,9 @@ def model_tracking_samples(rows, stock, mode, direction_choice, config, seconds,
                       '指標快照': indicators, '市場環境': config.get('market_bias', '未取得'), '觸發條件': rule,
                       '條件快照': {name + '同向': (price > value if direction in ('多頭', '偏多') else price < value)
                                    for name, value in indicators.items() if price is not None and value is not None and name in ('VWAP', '均線')}})
+        if stock and mode == '當沖':
+            indicators['近5分量比'] = _safe_number(row.get('_daytrade_recent_volume_ratio'))
+            quote['條件快照']['近5分放量替代'] = '｜近5分放量' in rule
         if quote['休市'] or price is None or not signal_valid or not eligible or direction not in ('多頭','空頭','偏多','偏空') or None in levels.values():
             continue
         entry, stop, target = levels['entry'], levels['stop'], levels['target']
@@ -22759,8 +22789,7 @@ def model_tracking_samples(rows, stock, mode, direction_choice, config, seconds,
                         '方向':direction, '訊號價':price, '來源時間':quote['來源時間'] if valid else source.isoformat(),
                         '進場價':entry, '停損價':stop, '目標價':target, '觸發條件':rule,
                         '訊號狀態':state, '指標快照':indicators,
-                        '條件快照':{name + '同向': (price > value if long else price < value)
-                                    for name,value in indicators.items() if value is not None and name in ('VWAP','均線')},
+                        '條件快照':dict(quote['條件快照']),
                         '跳動點':tick, '乘數':multiplier,
                         '期交稅率':tax_rate, '成本設定':costs, '進場品質檢查': True, '保利規則': PROTECTION_POLICY,
                         '市場環境':config.get('market_bias', '未取得'), **quality,
@@ -26718,9 +26747,6 @@ if tab1.open and stock_strategy_tab.open:
                     f_set = st.session_state.futures_list
                     notes_copy = dict(st.session_state.get('saved_notes', {}))
                     indep_now_tw = datetime.now(pytz.timezone('Asia/Taipei'))
-                    indep_opening_micro = _is_opening_micro_window(indep_now_tw)
-                    indep_intraday_interval = '1m' if indep_opening_micro else '5m'
-                    indep_interval_label = '1 分 K' if indep_opening_micro else '5 分 K'
                     indep_codes = [item.split(' ', 1)[0] for item in indep_selection]
                     indep_snapshot_map = (
                         fetch_stock_snapshot_map(sj_api_obj, indep_codes)
@@ -26740,12 +26766,12 @@ if tab1.open and stock_strategy_tab.open:
                             if result and risk_preview_enabled and indep_strategy_mode == "當沖" and sj_logged and sj_api_obj is not None:
                                 time.sleep(API_REQUEST_GAP_SECONDS)
                                 intraday_df = fetch_shioaji_data(
-                                    sj_api_obj, q_code, interval=indep_intraday_interval, lookback_days=3
+                                    sj_api_obj, q_code, interval='1m', lookback_days=5
                                 )
                                 snapshot = indep_snapshot_map.get(q_code)
                                 daytrade_metrics = calculate_daytrade_metrics(
                                     intraday_df, live_snapshot=snapshot, now_tw=indep_now_tw,
-                                    interval_label=indep_interval_label,
+                                    interval_label='1 分 K',
                                 )
                                 if daytrade_metrics:
                                     result.update(daytrade_metrics)
