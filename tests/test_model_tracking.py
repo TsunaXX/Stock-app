@@ -366,7 +366,7 @@ import streamlit as st
 import pandas as pd, numpy as np, json, pytz, threading, time, html
 from decimal import Decimal, ROUND_HALF_UP
 from datetime import date,datetime,timedelta
-from model_tracking import ModelTracker,DEFAULT_COSTS,VERSION as MODEL_VERSION,performance,plan_performance,excel_report,event_message,normalize_costs
+from model_tracking import ModelTracker,DEFAULT_COSTS,VERSION as MODEL_VERSION,performance,plan_performance,short_wave_operability,excel_report,event_message,normalize_costs
 class ModelFixtureDatetime(datetime):
     @classmethod
     def now(cls, tz=None):

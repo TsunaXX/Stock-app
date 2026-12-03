@@ -44,7 +44,7 @@ def harness():
         builds.append(1)
         return {'direction':'偏多', 'latest':20100., 'atr':100., 'trigger':'原策略',
                 'entry_level':20000., 'invalidation':19900., 'target':20500.}
-    def record(source, specs, api, seconds, *, tracker, cursors):
+    def record(source, specs, api, seconds, *, tracker, cursors, **kwargs):
         assert tracker is not None
         records.append((source, [dict(spec) for spec in specs if spec]))
         cursors['kept'] = True

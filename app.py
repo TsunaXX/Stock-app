@@ -46,7 +46,7 @@ from market_automation import (
     macro_results, merge_company_sections, merge_macro_results, vwap_guard,
 )
 
-from model_tracking import ModelTracker, DEFAULT_COSTS, VERSION as MODEL_VERSION, PROTECTION_POLICY, performance, plan_performance, excel_report, trade_display, event_message, gap_display, normalize_costs, option_fills, option_tick, entry_economics, entry_quality_reason, executable_entry_band, advance as advance_model_trade
+from model_tracking import ModelTracker, plan_id as model_plan_id, DEFAULT_COSTS, VERSION as MODEL_VERSION, PROTECTION_POLICY, performance, plan_performance, short_wave_operability, excel_report, trade_display, event_message, gap_display, normalize_costs, option_fills, option_tick, entry_economics, entry_quality_reason, executable_entry_band, advance as advance_model_trade
 
 logger = logging.getLogger(__name__)
 
@@ -5543,6 +5543,8 @@ def calculate_short_wave_plan(api, direction, precise=False):
             'rr': (abs(target - entry) / abs(entry - stop)) if entry != stop else None,
             'trigger': trigger, 'momentum_ready': momentum_ready,
             'ema_fast': ema_fast, 'ema_slow': ema_slow, 'volume_ratio': volume_ratio,
+            **({'atr': atr, 'previous_high': float(previous_bar['High']),
+                'previous_low': float(previous_bar['Low'])} if precise else {}),
         }
     except Exception:
         return None
@@ -8155,6 +8157,67 @@ def index_operation_model_specs(snapshot, quantity, profile, cost_settings=None,
     return specs
 
 
+SHORT_WAVE_REVERSAL_ATR = .2
+
+
+def short_wave_reversal(wave, price, direction):
+    if not wave or price is None or direction not in ('偏多', '偏空'):
+        return False
+    atr, ema, high, low = (_safe_number(wave.get(key)) for key in ('atr', 'ema_fast', 'previous_high', 'previous_low'))
+    if None in (atr, ema, high, low) or not atr or atr < 0:
+        return False
+    buffer = atr * SHORT_WAVE_REVERSAL_ATR
+    return price >= max(high, ema + buffer) if direction == '偏多' else price <= min(low, ema - buffer)
+
+
+def prepare_short_wave_spec(specs, active, snapshot, cursors, enabled):
+    """Resolve one plan from the existing ledger; only a new cycle can publish new levels."""
+    draft = next((spec for spec in specs if spec['計畫類型'] == '短波5分K'), None)
+    wave = snapshot.get('short_wave')
+    contract = (snapshot.get('live_snapshot') or {}).get('contract_code')
+    candidates = [row for row in active if row['計畫類型'] == '短波5分K' and row.get('代碼') == contract]
+    current = max(candidates, key=lambda row: (row.get('模擬進場價') is not None,
+                  str(row.get('計畫發布時間') or row.get('建立時間', '')))) if candidates else None
+    direction = snapshot.get('short_wave_direction')
+    price = _safe_number(snapshot.get('live_price'))
+    available = bool(snapshot.get('fresh') and wave and contract and price is not None)
+    if current:
+        allowed = bool(enabled and available and direction == current['方向'] and current.get('短波鎖定'))
+        cancelled = ''
+        if not enabled:
+            cancelled = '已暫停記錄新交易'
+        elif not available:
+            cancelled = '最新行情或短波條件失效'
+        elif not current.get('短波鎖定') and current.get('模擬進場價') is None:
+            cancelled = '策略升版，舊待進場計畫已取消'
+        elif direction != current['方向'] and short_wave_reversal(wave, price, direction):
+            cancelled = '反向突破 EMA5 與前根五分 K'
+        status = cancelled or ('等待方向重新確認' if not allowed else '')
+        snapshot['short_wave_permission'] = status
+        return {**current, '新訊號': False, '進場許可': allowed, '短波管理': True,
+                '短波撤銷原因': cancelled, '短波暫停': not enabled}
+    if not enabled:
+        snapshot['short_wave_permission'] = '記錄新交易已暫停'
+        return None
+    if draft is None or not available or not draft.get('進場許可'):
+        snapshot['short_wave_permission'] = (draft or {}).get('未建立原因') or '等待有效短波條件'
+        return None
+    previous = cursors.get('_short_wave_direction', {})
+    if previous.get('contract') == contract and previous.get('day') == snapshot.get('short_wave_trading_day'):
+        if previous.get('direction') != direction:
+            if not short_wave_reversal(wave, price, direction):
+                snapshot['short_wave_permission'] = '等待有效反向突破'
+                return None
+        elif not previous.get('reset', False) and previous.get('entry') is not None:
+            sign = 1 if direction == '偏多' else -1
+            if sign * (price - previous['entry']) >= 0:
+                snapshot['short_wave_permission'] = '等待原訊號解除，再評估同向計畫'
+                return None
+            previous['reset'] = True
+    snapshot['short_wave_permission'] = ''
+    return {**draft, '策略版本': draft['策略版本'] + '-短波鎖定1', '短波鎖定': True, '短波管理': True}
+
+
 def refresh_index_background_history(api, seed_data):
     """Slow daily refresh uses the existing shared bounded pool, never the table timer."""
     shared, lock = get_shared_market_data_cache()
@@ -8210,10 +8273,10 @@ def index_operation_snapshot(seed_data, seconds):
                  for item in seed_data]
     recording = st.session_state.setdefault('_index_model_recording', threading.Event())
     costs, version = load_model_tracking_costs(), get_operation_model_version('指數操作計畫')
-    tracker = get_model_tracker(get_app_secret('gsheet_api_url') or '') if recording.is_set() else None
+    tracker = get_model_tracker(get_app_secret('gsheet_api_url') or '')
     worker = get_intraday_background()
     signature = data_version([id(api), seconds, profile, quantity, costs, version, tracker is not None,
-                              st.session_state.get('_index_refresh_generation', 0)])
+                              st.session_state.get('_index_refresh_generation', 0), recording.is_set()])
     scope = f'index_{id(worker)}_{signature[:10]}'
     state = {'include_hourly': True}
     cursors = st.session_state.setdefault('_index_operation_cursors', {})
@@ -8251,20 +8314,24 @@ def index_operation_snapshot(seed_data, seconds):
             specs = [{**spec, '新訊號': False, '進場許可': False}
                      for spec in previous.get('model_specs', []) if spec]
             if tracker is not None and recording.is_set():
-                record_operation_models('指數操作計畫', specs, api, seconds, tracker=tracker, cursors=cursors)
+                record_operation_models('指數操作計畫', specs, api, seconds, tracker=tracker, cursors=cursors,
+                                        short_context={**previous, 'fresh': False})
             raise RuntimeError('index history refresh failed')
         snapshot = calculate_operation_snapshot(seed_data, api, profile, state, background=True)
         state['initialized'] = bool(snapshot.get('plan'))
         if not snapshot.get('plan'):
             if tracker is not None and recording.is_set():
-                record_operation_models('指數操作計畫', [], api, seconds, tracker=tracker, cursors=cursors)
+                record_operation_models('指數操作計畫', [], api, seconds, tracker=tracker, cursors=cursors,
+                                        short_context={**previous, 'fresh': False})
             if previous.get('plan'):
                 raise RuntimeError('index plan unavailable')
             return snapshot, 0
         specs = index_operation_model_specs(snapshot, quantity, profile, costs, version)
         snapshot['model_specs'] = specs
-        if tracker is not None and recording.is_set():
-            record_operation_models('指數操作計畫', specs, api, seconds, tracker=tracker, cursors=cursors)
+        snapshot['short_wave_lifecycle'] = True
+        if recording.is_set() or cursors.get('_short_wave_monitor'):
+            record_operation_models('指數操作計畫', specs if recording.is_set() else [], api, seconds,
+                                    tracker=tracker, cursors=cursors, short_context=snapshot, record_enabled=recording.is_set())
         return snapshot, int(snapshot['fresh'])
     stream = _stream_state(api)
     def ready():
@@ -8311,8 +8378,86 @@ def index_operation_snapshot(seed_data, seconds):
         snapshot['trade_state'].update(can_enter=False, permission='等待最新串流', color='#ffc107',
                                       reason='行情尚未更新；保留原點位，等待最新串流後再判斷進場。')
         if snapshot.get('short_wave'):
+            if snapshot.get('short_wave_lifecycle'):
+                snapshot['short_wave_permission'] = '等待最新串流'
             snapshot['short_wave'].update(momentum_ready=False, tracking_ready=False)
     return snapshot
+
+
+def render_short_wave_status(summary, snapshot, current):
+    """Use persisted plan conditions and transitions. The preview never generates an alert."""
+    permission = snapshot.get('short_wave_permission') or ''
+    notices = st.session_state.setdefault('_short_wave_notices', {})
+    fresh = snapshot.get('fresh')
+    now = datetime.now(pytz.timezone('Asia/Taipei')).replace(tzinfo=None)
+    for row in reversed(summary.get('recent_events', [])):
+        identity = row.get('原始計畫ID')
+        if not identity or not row.get('短波鎖定'):
+            continue
+        name = f"{row['代碼']} 微台 短波5分K｜{'多' if row['方向'] == '偏多' else '空'}"
+        messages = []
+        if row.get('提醒觸發時間') and row.get('提醒觸發價') is not None:
+            messages.append(('提醒', row['提醒觸發時間'],
+                             f"{name}｜可進場 {row['進場價']:,.0f} 點（觸發 {row['提醒觸發價']:,.0f} 點）"))
+        if row.get('模擬進場價') is not None:
+            messages.append(('進場', row.get('進場時間'),
+                             f"{name}｜模型已記錄進場 {row['模擬進場價']:,.0f} 點"))
+        if row.get('狀態') == '訊號失效':
+            messages.append(('取消', row.get('訊號失效時間'),
+                             f"{name}｜取消進場（{row.get('訊號失效原因') or '計畫已失效'}）"))
+        if row.get('狀態') == '已平倉':
+            messages.append(('出場', row.get('結案時間'),
+                             f"{name}｜模型已出場（{row.get('出場原因', '已結案')}）"))
+        for event, raw_time, message in messages:
+            observed = parse_strategy_data_time(raw_time)
+            if observed is None or not 0 <= (now - observed.to_pydatetime()).total_seconds() <= 15:
+                continue
+            key = identity + '|' + event
+            if key not in notices:
+                notices[key] = True
+                if event != '提醒' or (fresh and row.get('狀態') == '模擬持倉'
+                                      and not permission and not row.get('進場許可終止時間')
+                                      and _safe_number(snapshot.get('live_price')) is not None
+                                      and not entry_quality_reason(row, snapshot['live_price'])):
+                    st.toast(message + f"｜計畫 {identity[:10]}", icon='🔔')
+    while len(notices) > 128:
+        notices.pop(next(iter(notices)))
+    if current and current.get('短波鎖定'):
+        identity = current['原始計畫ID'][:10]
+        price = _safe_number(snapshot.get('live_price'))
+        distance = f"｜即時 {price:,.0f} 點｜距進場 {price - current['進場價']:+,.0f} 點" if price is not None else ''
+        side = '多' if current['方向'] == '偏多' else '空'
+        reason = current.get('訊號失效原因') if current.get('狀態') == '訊號失效' else permission
+        state, detail = ('待進場', '')
+        if current.get('模擬進場價') is not None and current.get('狀態') != '已平倉':
+            state = '模型已記錄進場'
+            if current.get('資料缺口'):
+                detail = '｜行情缺口待確認'
+        elif current.get('狀態') == '已平倉':
+            state = '模型已出場'
+            detail = f"（{current.get('出場原因', '已結案')}）"
+        elif current.get('狀態') == '訊號失效':
+            state = '取消進場'
+        st.caption(f"{current['代碼']} 微台 短波5分K｜{side}｜{state} {current['進場價']:,.0f} 點{detail}｜計畫 {identity}{distance}")
+        if current.get('提醒觸發價') is not None:
+            display = '已結束' if current.get('進場許可終止時間') or not fresh else '已觸發'
+            st.caption(f"手動進場提醒（{display}）｜原點位 {current['進場價']:,.0f}｜觸發價 {current['提醒觸發價']:,.0f} 點")
+        if current.get('模擬進場價') is None and price is not None and not reason and fresh:
+            if (price - current['進場價']) * (1 if current['方向'] == '偏多' else -1) >= 0:
+                reason = entry_quality_reason(current, price)
+        if reason or not fresh:
+            st.caption(reason or '等待最新串流')
+    else:
+        st.caption(permission or '觀察點位｜待發布短波模型計畫')
+    st.caption(f"今日模型｜確認進場 {summary.get('confirmed', 0)}｜有效交易 {summary.get('valid', 0)}｜持倉 {summary.get('open', 0)}｜缺口 {summary.get('gaps', 0)}")
+    if summary.get('recent'):
+        with st.expander('最近三筆短波模型交易'):
+            st.dataframe(pd.DataFrame([{
+                '計畫': (row.get('原始計畫ID') or '')[:10], '方向': row['方向'],
+                '進場時間': row.get('進場時間'), '模擬進場': row.get('模擬進場價'),
+                '模擬出場': row.get('模擬出場價'), '狀態': row.get('出場原因') or row['狀態'],
+                '缺口': bool(row.get('資料缺口')),
+            } for row in summary['recent']]), hide_index=True, width='stretch')
 
 
 def render_index_entry_alert(snapshot, protection):
@@ -8327,6 +8472,8 @@ def render_index_entry_alert(snapshot, protection):
         if not spec:
             continue
         kind, direction = spec['計畫類型'], spec['方向']
+        if snapshot.get('short_wave_lifecycle') and kind == '短波5分K':
+            continue
         name = f"{spec['代碼']} 微台 {kind}｜{'多' if direction == '偏多' else '空'}"
         row = protection.get(spec['商品鍵']) or {}
         if row.get('模擬進場價') is not None and row.get('狀態') != '已平倉':
@@ -8356,7 +8503,7 @@ def render_index_entry_alert(snapshot, protection):
             continue
         entered = parse_strategy_data_time(row.get('進場時間'))
         trade_id, kind = row.get('交易ID'), row.get('計畫類型')
-        if not trade_id or not kind or entered is None or not 0 <= (now_tw - entered.to_pydatetime()).total_seconds() <= 15:
+        if (snapshot.get('short_wave_lifecycle') and kind == '短波5分K') or not trade_id or not kind or entered is None or not 0 <= (now_tw - entered.to_pydatetime()).total_seconds() <= 15:
             continue
         fill = _safe_number(row.get('模擬進場價'))
         if fill is None:
@@ -8429,23 +8576,38 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
         )
         kinds = ('短波5分K', '日線／15分K')
         model_keys = [f"{live_snapshot['contract_code']}|{kind}" for kind in kinds] if live_snapshot else []
-        protection = read_operation_protection('指數操作計畫', model_keys)
+        lifecycle = snapshot.get('short_wave_lifecycle')
+        short_summary = {}
+        if lifecycle and model_keys and st.session_state.get('sj_logged_in', False):
+            tracker = get_model_tracker(get_app_secret('gsheet_api_url') or '')
+            day = snapshot.get('short_wave_trading_day') or get_futures_trading_date(
+                datetime.now(pytz.timezone('Asia/Taipei'))).date().isoformat()
+            identity = (id(tracker), tracker.revision, model_keys[0], day)
+            cached = st.session_state.get('_short_wave_panel', {})
+            if cached.get('identity') != identity:
+                cached = {'identity': identity, 'summary': tracker.short_wave_summary(model_keys[0], day) if day else {}}
+                st.session_state['_short_wave_panel'] = cached
+            short_summary = cached['summary']
+        protection = read_operation_protection('指數操作計畫', model_keys[1:] if lifecycle else model_keys)
         render_index_entry_alert(snapshot, protection)
-        short_model, main_model = (protection.get(key) for key in model_keys) if model_keys else (None, None)
+        short_model = short_summary.get('current') if lifecycle else protection.get(model_keys[0]) if model_keys else None
+        main_model = protection.get(model_keys[1]) if model_keys else None
         short_protection = index_plan_protection_card(short_model)
         recorded_short = short_model and short_model.get('狀態') in ('等待進場', '模擬持倉', '監控中斷', '資料不足')
         held_short = recorded_short and short_model.get('模擬進場價') is not None
-        recorded_short = recorded_short and (held_short or short_model.get('方向') == short_wave_direction)
-        if short_wave and recorded_short:
+        recorded_short = recorded_short and (lifecycle or held_short or short_model.get('方向') == short_wave_direction)
+        if (recorded_short and short_wave) or (lifecycle and short_model):
             short_wave_direction = short_model['方向']
             is_long = short_wave_direction == '偏多'
             entry = (math.ceil if is_long else math.floor)(short_model['進場價'])
             stop = (math.floor if is_long else math.ceil)(short_model['停損價'])
             target = (math.ceil if is_long else math.floor)(short_model['目標價'])
             risk, reward = abs(entry - stop), abs(target - entry)
-            short_wave = {**short_wave, 'entry': entry, 'stop': stop, 'target': target, 'risk': risk,
+            short_wave = {**(short_wave or {}), 'entry': entry, 'stop': stop, 'target': target, 'risk': risk,
                           'reward': reward, 'rr': reward / risk if risk else None,
-                          'trigger': '沿用已記錄的進場、停損與目標，依微台逐筆成交更新。'}
+                          'ema_fast': (short_wave or {}).get('ema_fast') or short_model.get('指標快照', {}).get('EMA5') or entry,
+                          'volume_ratio': (short_wave or {}).get('volume_ratio'),
+                          'trigger': '沿用已發布的進場、停損與目標，依微台逐筆成交更新。'}
         if short_wave_direction == '偏多':
             short_recommendation, short_color = '短多觀察', '#ff4b4b'
         elif short_wave_direction == '偏空':
@@ -8456,9 +8618,15 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
             f"#### ⚡ 短波當沖（5 分 K） <span style='font-size:15px;color:{short_color};font-weight:700'>　{short_recommendation}</span>",
             unsafe_allow_html=True,
         )
-        st.caption('短波沿用已成交的模擬計畫。' if held_short else f"{short_direction_note}。以微台 5 分 K 的 EMA5 與前根收盤設定觸發點。")
+        st.caption('沿用已發布的短波計畫。' if recorded_short and lifecycle else '短波沿用已成交的模擬計畫。' if held_short else f"{short_direction_note}。以微台 5 分 K 的 EMA5 與前根收盤設定觸發點。")
+        if lifecycle:
+            render_short_wave_status(short_summary, snapshot, short_model)
         if short_wave:
-            short_rr_color = '#40c4ff' if (short_wave['rr'] or 0) >= 1.25 else '#ffc107'
+            cost_plan = short_model if short_model and (lifecycle or recorded_short) else next((item for item in snapshot.get('model_specs', [])
+                                                                if item['計畫類型'] == '短波5分K'), None)
+            net_rr = entry_economics(cost_plan, cost_plan['進場價']).get('淨RR') if cost_plan else None
+            short_rr = net_rr if lifecycle else short_wave['rr']
+            short_rr_color = '#40c4ff' if (short_rr or 0) >= 1 else '#ffc107'
             render_index_plan_metric_cards([
                 {
                     'label': '短波進場點', 'label_color': '#40c4ff',
@@ -8476,10 +8644,10 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
                     'color': short_color,
                 },
                 {
-                    'label': '短波風報比', 'label_color': '#40c4ff',
+                    'label': '短波淨風報比' if lifecycle else '短波風報比', 'label_color': '#40c4ff',
                     'value': (
-                        f"1 : {_format_compact_number(short_wave['rr'], 2)}"
-                        if short_wave['rr'] is not None else "—"
+                        f"1 : {_format_compact_number(short_rr, 2)}"
+                        if short_rr is not None else "—"
                     ),
                     'color': short_rr_color,
                 },
@@ -8489,6 +8657,8 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
                 momentum_label = '已記錄模擬進場'
             elif recorded_short and short_model.get('最後進場等待原因'):
                 momentum_label = short_model['最後進場等待原因']
+            elif lifecycle:
+                momentum_label = snapshot.get('short_wave_permission') or ('等待微台觸價' if recorded_short else '觀察點位，待發布計畫')
             else:
                 reason = next((spec.get('未建立原因') for spec in snapshot.get('model_specs', [])
                                if spec and spec.get('計畫類型') == '短波5分K'), '')
@@ -22734,7 +22904,10 @@ def get_operation_model_version(source):
         functions += (index_operation_model_specs,)
     if source == '選擇權操作計畫':
         functions += (recommend_txo_strategy, evaluate_txo_directional_quality, option_fills, option_tick, advance_model_trade)
-    return MODEL_VERSION + '-plan-' + data_version([source, PROTECTION_POLICY, *[inspect.getsource(f) for f in functions]])[:10]
+    fingerprint = data_version([source, PROTECTION_POLICY, *[inspect.getsource(f) for f in functions]])[:10]
+    # Scoped short-wave changes in shared helpers must not relabel the other plans.
+    fingerprint = {'828dfb0c2a': 'f4602a7d65', '5bcb8f8018': '33dcbbae72'}.get(fingerprint, fingerprint)
+    return MODEL_VERSION + '-plan-' + fingerprint
 
 
 def operation_model_spec(source, kind, live, direction, entry, stop, target, allowed,
@@ -22808,6 +22981,14 @@ def operation_model_samples(specs, api, seconds, now_value=None, after=None):
         else:
             cursor = None
         permission_time = observed[-1]['來源時間'] if observed else None
+        managed = spec.get('短波管理')
+        if managed and observed and spec.get('串流識別') and observed[-1].get('串流識別') != spec['串流識別']:
+            spec = {**spec, '短波撤銷原因': '行情串流已中斷或重建', '進場許可': False}
+        locked_id = spec.get('原始計畫ID')
+        new_short = managed and not locked_id and permission_time and spec.get('新訊號', True)
+        if new_short:
+            spec = {**spec, '計畫發布時間': now.isoformat()}
+            locked_id = model_plan_id({**spec, '交易日': day})
         evidence, positions = [], {leg['代碼']: 0 for leg in spec.get('選擇權腿', [])}
         for tick in observed:
             tick = dict(tick)
@@ -22815,6 +22996,16 @@ def operation_model_samples(specs, api, seconds, now_value=None, after=None):
             tick['進場許可'] = cursor['allowed'] if previous_permission else spec['進場許可']
             tick['許可方向'] = cursor['direction'] if previous_permission else spec['方向']
             tick['進場許可時間'] = cursor['time'] if previous_permission else permission_time
+            if managed:
+                if new_short:
+                    tick['進場許可時間'] = spec['計畫發布時間']
+                tick['短波許可計畫ID'] = cursor.get('short_id') if previous_permission else locked_id
+                tick['短波撤銷原因'] = '' if previous_permission else spec.get('短波撤銷原因')
+                if spec.get('短波暫停'):
+                    tick['暫停記錄新交易'] = True
+                    tick['進場許可'] = False
+                    tick['短波許可計畫ID'] = locked_id
+                    tick['短波撤銷原因'] = spec.get('短波撤銷原因')
             premiums = {}
             for code in positions:
                 leg_ticks = ticks[code]
@@ -22846,25 +23037,56 @@ def operation_model_samples(specs, api, seconds, now_value=None, after=None):
                  '來源時間': last.get('來源時間', source_time), '休市': not model_market_open(spec, now),
                  '進場許可': spec['進場許可'], '許可方向': spec['方向'], '進場許可時間': last.get('來源時間'), '收盤確認': valid and (
                      dt_time(13, 45) <= source.time() < dt_time(15) or dt_time(5) <= source.time() < dt_time(8, 45))}
-        quote['暖機等待'] = signal_valid and not valid
+        if managed:
+            quote['短波管理'] = True
+            quote['短波許可計畫ID'] = locked_id
+            quote['短波撤銷原因'] = spec.get('短波撤銷原因')
+            if new_short:
+                quote['進場許可時間'] = spec['計畫發布時間']
+            if not valid:
+                # Use a current observation timestamp for permission withdrawal, without creating a market tick.
+                quote.update({'成交證據': [], '來源時間': now.isoformat(), '進場許可': False,
+                              '短波撤銷原因': quote['短波撤銷原因'] or '行情過期或連線中斷'})
+        quote['暖機等待'] = signal_valid and not valid and not managed
         quotes['期貨|' + spec['商品鍵']] = quote
-        if signal_valid and spec.get('新訊號', True) and not quote['休市'] and (not spec.get('到期時間') or source < pd.Timestamp(spec['到期時間'])):
-            signals.append({**spec, '交易日': day, '來源時間': source_time, '訊號價': last.get('價格', spec.get('觀察價格'))})
+        if signal_valid and (not managed or (valid and spec.get('計畫發布時間'))) and spec.get('新訊號', True) and not quote['休市'] and (not spec.get('到期時間') or source < pd.Timestamp(spec['到期時間'])):
+            signals.append({**spec, '交易日': day, '來源時間': spec['計畫發布時間'] if new_short else source_time,
+                            '訊號價': last.get('價格', spec.get('觀察價格'))})
     return signals, quotes
 
 
-def record_operation_models(source, specs, api, seconds, tracker=None, cursors=None):
+def record_operation_models(source, specs, api, seconds, tracker=None, cursors=None, *, short_context=None, record_enabled=True):
     if api is None or (tracker is None and not st.session_state.get('sj_logged_in', False)):
         return
     tracker = get_model_tracker(get_app_secret('gsheet_api_url') or '') if tracker is None else tracker
     day = get_futures_trading_date(datetime.now(pytz.timezone('Asia/Taipei'))).date().isoformat()
     specs = [dict(spec) for spec in specs if spec]
     active = tracker.active_plans(source, day)
+    cursors = st.session_state.setdefault('_operation_model_cursors', {}) if cursors is None else cursors
+    if short_context is not None:
+        short_context['short_wave_trading_day'] = day
+        previous = cursors.get('_short_wave_direction', {})
+        contract = (short_context.get('live_snapshot') or {}).get('contract_code')
+        if contract and record_enabled and (previous.get('day'), previous.get('contract')) != (day, contract):
+            recent = tracker.short_wave_summary(contract + '|短波5分K', day).get('current')
+            cursors['_short_wave_direction'] = {
+                'day': day, 'contract': contract, 'direction': recent['方向'] if recent else short_context.get('short_wave_direction'),
+                'entry': recent.get('進場價') if recent else None,
+            }
+        selected = prepare_short_wave_spec(specs, active, short_context, cursors, record_enabled)
+        cursors['_short_wave_monitor'] = bool(selected or any(row.get('計畫類型') == '短波5分K' for row in active))
+        specs = [spec for spec in specs if spec['計畫類型'] != '短波5分K']
+        if selected:
+            specs.append(selected)
+        # Contract roll/disconnect must keep monitoring the old lane, without carrying its entry permission.
+        active = [{**row, '短波管理': True, '短波撤銷原因': '行情失效或微台契約已切換'}
+                  if row.get('計畫類型') == '短波5分K' else row for row in active
+                  if record_enabled or row.get('計畫類型') == '短波5分K']
     for index, spec in enumerate(specs):
         previous = next((row for row in active if row.get('商品鍵') == spec.get('商品鍵')
                          and row.get('計畫類型') == spec.get('計畫類型')
                          and row.get('方向') == spec.get('方向')), None)
-        if previous:
+        if previous and not spec.get('短波管理'):
             specs[index]['策略版本'] = previous['策略版本']
             specs[index]['成本設定'] = previous['成本設定']
             specs[index]['保利規則'] = previous.get('保利規則')
@@ -22882,7 +23104,6 @@ def record_operation_models(source, specs, api, seconds, tracker=None, cursors=N
             if contract is not None and str(contract.code) == code:
                 contracts.append(contract)
         sync_strategy_stream_scope(api, contracts, 'options_models')
-    cursors = st.session_state.setdefault('_operation_model_cursors', {}) if cursors is None else cursors
     signals, quotes = operation_model_samples(specs, api, seconds, after=cursors)
     if (since := cursors.get('_record_from')):
         # Keep buffered ticks for continuity without admitting entries during the pause.
@@ -22895,6 +23116,10 @@ def record_operation_models(source, specs, api, seconds, tracker=None, cursors=N
         ]} for key, quote in quotes.items() if datetime.fromisoformat(quote['來源時間']) >= resumed_at}
     if signals or quotes:
         if tracker.submit(signals, quotes):
+            for signal in signals:
+                if signal.get('短波鎖定'):
+                    cursors['_short_wave_direction'] = {'contract': signal['代碼'], 'direction': signal['方向'],
+                                                       'day': day, 'entry': signal['進場價']}
             for spec in specs:
                 quote = quotes.get('期貨|' + spec['商品鍵'], {})
                 if quote.get('序號') is not None:
@@ -22902,6 +23127,9 @@ def record_operation_models(source, specs, api, seconds, tracker=None, cursors=N
                     stream = quote['串流識別'].rsplit(':', 1)[0] if spec.get('選擇權腿') else quote['串流識別']
                     cursors[spec['商品鍵']] = {'stream': stream, 'sequence': quote['序號'],
                                             'time': quote['來源時間'], 'allowed': spec['進場許可'], 'direction': spec['方向']}
+                    if spec.get('短波管理'):
+                        cursors[spec['商品鍵']].update(short_id=quote.get('短波許可計畫ID'),
+                                                          time=quote.get('進場許可時間') or quote['來源時間'])
 def read_operation_protection(source, keys):
     if not keys or not st.session_state.get('sj_logged_in', False):
         return {}
@@ -23622,6 +23850,15 @@ def render_model_tracking_room():
                    and (plan_source == '全部' or row.get('計畫來源', '股期戰略室') == plan_source)
                    and (not query or query in ''.join(str(row.get(key, '') or '') for key in ('代碼', '名稱', '商品鍵')).replace(' ', '').casefold())]
         metrics, groups, frame = cached_model_performance(json.dumps(records, ensure_ascii=False), str((period, market, mode, direction, version, code, plan_source)))
+        short_metrics, short_reasons = short_wave_operability(records)
+        if short_metrics:
+            with st.expander('微台短波手動可操作性'):
+                st.caption('按逐筆行情的連續有效許可計算。3／5／10 秒資料缺口列待確認，與正式勝率分開。')
+                table = pd.DataFrame([short_metrics])
+                st.dataframe(_model_display_frame(table), hide_index=True, width='stretch',
+                             column_config=_model_column_config(table))
+                if short_reasons:
+                    st.dataframe(pd.DataFrame(short_reasons), hide_index=True, width='stretch')
         with st.container(border=True):
             st.markdown("<div style='color:#67e8f9;font-size:1rem;font-weight:750'>📊 完整驗證績效（每次進場獨立計算）</div>", unsafe_allow_html=True)
             st.caption('追蹤執行紀錄包含尚未成交與二次以上執行；原始計畫數另列。只有證據完整且已同步確認的結案交易納入正式績效。')

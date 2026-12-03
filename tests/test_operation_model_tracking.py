@@ -517,3 +517,137 @@ def test_index_entry_alert_distinguishes_live_permission_from_model_fill_and_ded
     render(snapshot, held)
     render(snapshot, held)
     assert len(toasts) == 2 and '已進場' in toasts[-1] and '模擬' in toasts[-1]
+
+
+def lifecycle_adapter(tmp_path):
+    from model_tracking import plan_id
+    ns, state = adapter()
+    clock = [0]
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            value = NOW + timedelta(seconds=clock[0])
+            return value.astimezone(tz) if tz else value.replace(tzinfo=None)
+    helpers = load_app_symbols('prepare_short_wave_spec', 'short_wave_reversal', 'SHORT_WAVE_REVERSAL_ATR',
+                               '_safe_number')
+    ns.update(helpers, datetime=Clock, model_plan_id=plan_id)
+    tracker = ModelTracker(tmp_path / 'short.sqlite', start=False)
+    tracker.submit = lambda signals, quotes: (tracker.process(signals, quotes), True)[1]
+    cursor = {}
+    def evaluate(second, direction='偏多', price=41253, enabled=True, rr_ready=True):
+        clock[0] = second
+        draft = spec(ns, direction=direction, kind='短波5分K')
+        draft.update(策略版本='V1.2-plan-short-test', 進場價=41254 if direction == '偏多' else 41230,
+                     停損價=41220 if direction == '偏多' else 41256,
+                     目標價=41334 if direction == '偏多' else 41150, 進場許可=rr_ready)
+        snapshot = {'fresh': True, 'live_snapshot': {'contract_code': 'TMFJ6'}, 'live_price': price,
+                    'short_wave_direction': direction,
+                    'short_wave': {'atr': 50., 'ema_fast': 41251., 'previous_high': 41272., 'previous_low': 41231.}}
+        ns['record_operation_models']('指數操作計畫', [draft], object(), 1, tracker=tracker,
+                                      cursors=cursor, short_context=snapshot, record_enabled=enabled)
+        return snapshot
+    return tracker, state, evaluate
+
+
+def test_short_wave_freezes_pending_direction_and_cancels_only_confirmed_reversal(tmp_path):
+    tracker, state, evaluate = lifecycle_adapter(tmp_path)
+    tick(state, 'TMFJ6', 41253, 0)
+    evaluate(0)
+    before = tracker.records()[0]
+    assert before['狀態'] == '等待進場' and before['進場價'] == 41254
+    tick(state, 'TMFJ6', 41245, 1)
+    assert '等待' in evaluate(1, '偏空', 41245)['short_wave_permission']
+    after = tracker.records()[0]
+    assert after['原始計畫ID'] == before['原始計畫ID'] and after['方向'] == '偏多'
+    tick(state, 'TMFJ6', 41230, 2)
+    evaluate(2, '偏空', 41230)
+    assert tracker.records()[0]['狀態'] == '訊號失效'
+    assert '反向突破' in tracker.records()[0]['訊號失效原因']
+    tick(state, 'TMFJ6', 41230, 3)
+    evaluate(3, '偏空', 41230)
+    rows = tracker.records()
+    assert len(rows) == 2 and {row['方向'] for row in rows} == {'偏多', '偏空'}
+    assert len({row['原始計畫ID'] for row in rows}) == 2
+
+
+def test_short_wave_tracks_buffered_touch_and_exit_and_uses_one_id(tmp_path):
+    from model_tracking import short_wave_operability
+    tracker, state, evaluate = lifecycle_adapter(tmp_path)
+    tick(state, 'TMFJ6', 41254, 0)
+    evaluate(.5, price=41254)
+    assert tracker.records()[0]['狀態'] == '等待進場'  # A pre-publication tick cannot enter.
+    tick(state, 'TMFJ6', 41254, 1)
+    tick(state, 'TMFJ6', 41245, 2)
+    tick(state, 'TMFJ6', 41219, 3)
+    evaluate(3, '偏空', 41219)
+    row = tracker.records()[0]
+    assert row['出場原因'] == '停損' and row['提醒觸發價'] == 41254
+    assert row['提醒觸發時間'] == row['進場時間']
+    assert row['發布至提醒秒數'] == .5 and row['提醒後有效秒數'] == 1.
+    assert row['手動進場檢查'] == {'3': '失效', '5': '失效', '10': '失效'}
+    summary = tracker.short_wave_summary('TMFJ6|短波5分K', NOW.date().isoformat())
+    assert summary['recent'][0]['原始計畫ID'] == row['原始計畫ID']
+    assert summary['confirmed'] == summary['valid'] == 1 and not summary['open']
+    metrics, reasons = short_wave_operability([row])
+    assert metrics['提醒與進場對應率(%)'] == 100 and metrics['3秒有效率(%)'] == 0 and reasons
+
+
+def test_short_wave_chase_pause_and_reconnect_do_not_create_reminders(tmp_path):
+    tracker, state, evaluate = lifecycle_adapter(tmp_path)
+    tick(state, 'TMFJ6', 41253, 0)
+    evaluate(0)
+    tick(state, 'TMFJ6', 41275, 1)
+    evaluate(1, price=41275)
+    assert not tracker.records()[0].get('提醒觸發時間')
+    tick(state, 'TMFJ6', 41254, 2)
+    evaluate(2, price=41254, enabled=False)
+    assert tracker.records()[0]['狀態'] == '訊號失效'
+    assert not tracker.records()[0].get('模擬進場價')
+    tick(state, 'TMFJ6', 41253, 3)
+    evaluate(3)
+    tick(state, 'TMFJ6', 41254, 4, epoch='reconnected:1')
+    evaluate(4, price=41254)
+    assert all(not row.get('提醒觸發時間') for row in tracker.records())
+
+
+def test_short_wave_operability_uses_observed_checkpoints_and_leaves_gaps_unknown():
+    from model_tracking import short_wave_observe
+    ns, _ = adapter()
+    draft = spec(ns, kind='短波5分K')
+    row = {**draft, '原始計畫ID': 'one', '提醒觸發時間': NOW.isoformat()}
+    allowed = {'進場許可': True, '有效': True, '短波許可計畫ID': 'one'}
+    for second in (3, 5):
+        short_wave_observe(row, allowed, pd.Timestamp(NOW + timedelta(seconds=second)), 20000)
+    short_wave_observe(row, {**allowed, '有效': False}, pd.Timestamp(NOW + timedelta(seconds=6)), None)
+    assert row['手動進場檢查'] == {'3': '仍有效', '5': '仍有效', '10': '待確認'}
+    assert '提醒後有效秒數' not in row
+
+
+def test_short_wave_same_direction_requires_signal_reset(tmp_path):
+    tracker, state, evaluate = lifecycle_adapter(tmp_path)
+    tick(state, 'TMFJ6', 41253, 0)
+    evaluate(0)
+    tick(state, 'TMFJ6', 41254, 1)
+    evaluate(1, price=41254)
+    tick(state, 'TMFJ6', 41335, 2)
+    evaluate(2, price=41335)
+    assert tracker.records()[0]['狀態'] == '已平倉'
+    tick(state, 'TMFJ6', 41255, 3)
+    assert '等待原訊號解除' in evaluate(3, price=41255)['short_wave_permission']
+    assert len(tracker.records()) == 1
+    tick(state, 'TMFJ6', 41253, 4)
+    evaluate(4)
+    assert len(tracker.records()) == 2
+    assert len({row['原始計畫ID'] for row in tracker.records()}) == 2
+
+
+def test_short_wave_operability_export_keeps_original_event_and_plan_sheets(tmp_path):
+    from openpyxl import load_workbook
+    tracker, state, evaluate = lifecycle_adapter(tmp_path)
+    tick(state, 'TMFJ6', 41253, 0)
+    evaluate(0)
+    tick(state, 'TMFJ6', 41254, 1)
+    evaluate(1, price=41254)
+    book = load_workbook(io.BytesIO(excel_report(tracker.records())), read_only=True)
+    assert {'短波可操作性', '事件', '原始計畫'}.issubset(book.sheetnames)
+    assert len(list(book['事件'].values)) > 1
