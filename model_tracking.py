@@ -721,6 +721,14 @@ def advance(record, quote):
         if invalid or (row.get('策略') == '當沖' and str(row.get('交易日')) != str(quote.get('交易日'))):
             event(row, '訊號失效', text, '未進場前已越過停損或交易日已結束')
             return row
+        pattern_changed = quote.get('進場型態識別') and (
+            quote['進場型態識別'] != row.get('進場型態識別', '突破')
+            or (quote.get('進場型態版本') and quote['進場型態版本'] != row.get('策略版本')))
+        if (pattern_changed and quote.get('進場品質許可')
+                and quote.get('進場品質方向') == row['方向']
+                and (published := stamp(quote.get('進場品質時間'))) is not None and ts >= published):
+            event(row, '訊號失效', text, '原型態已失效，等待新計畫重新確認')
+            return row
         if sign * (price - entry) < 0:
             waiting(row, text, '未觸價', '尚未觸及原進場價')
             return row
@@ -732,7 +740,8 @@ def advance(record, quote):
         if row.get('進場品質檢查') and (
             quote.get('進場品質許可') is False or
             (quote.get('進場品質時間') and ts < stamp(quote['進場品質時間'])) or
-            (quote.get('進場品質方向') and quote['進場品質方向'] != row['方向'])
+            (quote.get('進場品質方向') and quote['進場品質方向'] != row['方向']) or
+            pattern_changed
         ):
             waiting(row, text, '策略未放行', '目前條件未放行同向進場，保留原點位追蹤')
             return row
@@ -914,6 +923,30 @@ def performance(records, state=None):
                      '累積模擬損益': 0, '勝率(%)': None}
             groups.append(group)
         group['已發布訊號數'] = total
+    patterns = {}
+    for record in records:
+        if record.get('市場') == '股票' and record.get('策略') == '當沖':
+            key = (record.get('策略類型') or '趨勢突破型（舊版）', record.get('策略版本', '未取得'))
+            patterns.setdefault(key, []).append(record)
+    verified_ids = {r.get('交易ID') for r in closed}
+    for (pattern, version), cohort in patterns.items():
+        verified = sorted((r for r in cohort if r.get('交易ID') in verified_ids),
+                          key=lambda r: (r.get('結案時間', ''), r.get('交易ID', '')))
+        pnl = [float(r['模擬損益']) for r in verified]
+        equity = peak = drawdown = 0.
+        for net in pnl:
+            equity += net
+            peak = max(peak, equity)
+            drawdown = max(drawdown, peak - equity)
+        gains, losses = [n for n in pnl if n > 0], [n for n in pnl if n < 0]
+        groups.append({'策略類型': pattern, '策略版本': version, '已發布訊號數': len(cohort),
+                       '實際進場率(%)': sum(r.get('模擬進場價') is not None for r in cohort) / len(cohort) * 100,
+                       '有效交易數': len(pnl), '獲勝': len(gains), '勝率(%)': len(gains) / len(pnl) * 100 if pnl else None,
+                       '累積模擬損益': sum(pnl), '平均獲利': sum(gains) / len(gains) if gains else None,
+                       '平均虧損': sum(losses) / len(losses) if losses else None,
+                       '每筆期望值': sum(pnl) / len(pnl) if pnl else None, '最大回撤': drawdown if pnl else None,
+                       '訊號失效比例(%)': sum(r.get('狀態') == '訊號失效' for r in cohort) / len(cohort) * 100,
+                       '資料缺口比例(%)': sum(bool(r.get('資料缺口')) for r in cohort) / len(cohort) * 100})
     return metrics, pd.DataFrame(groups), data
 
 
@@ -1440,6 +1473,13 @@ class ModelTracker:
                 open_rows = db.execute("SELECT body FROM trades WHERE slot=? AND state IN ('等待進場','模擬持倉','監控中斷','資料不足')", (slot,)).fetchall()
                 same_open = any(r.get('狀態') in ACTIVE and (row['策略'] != '當沖' or r.get('交易日') == row['交易日']) and all(r.get(k) == row.get(k) for k in ('商品鍵', '市場', '策略', '策略版本', '方向'))
                                 for r in (json.loads(x[0]) for x in open_rows))
+                if not same_open and row.get('進場型態識別'):
+                    prefix = row['商品鍵'] + '|股票|當沖|'
+                    same_open = db.execute("""SELECT 1 FROM trades WHERE slot>=? AND slot<?
+                        AND state IN ('模擬持倉','監控中斷','資料不足')
+                        AND json_extract(body,'$.交易日')=?
+                        AND json_extract(body,'$.模擬進場價') IS NOT NULL LIMIT 1""",
+                        (prefix, prefix + '\\uffff', row['交易日'])).fetchone() is not None
                 if not existing and not same_open:
                     self.store(db, row)
                     self.revision += 1
@@ -1498,7 +1538,7 @@ class ModelTracker:
                     # A new decision applies from its publication time, never to earlier observed fills.
                     tick_time = stamp(tick.get('來源時間')) if continuous and updated.get('模擬進場價') is None else None
                     if tick_time is not None and permission_time <= tick_time < current_time:
-                        sample.update({field: permission[field] for field in ('進場品質許可', '進場品質方向', '進場品質時間')})
+                        sample.update({field: permission.get(field) for field in ('進場品質許可', '進場品質方向', '進場品質時間', '進場型態識別', '進場型態版本')})
                     updated = advance(updated, sample)
                 if not evidence or not quote.get('有效'):
                     updated = advance(updated, quote)
@@ -1516,14 +1556,14 @@ class ModelTracker:
                 current_time = stamp(quote['進場品質時間'])
                 if current_time is not None and (previous_time is None or current_time >= previous_time):
                     self.entry_permissions[identity] = {
-                        field: quote.get(field) for field in ('進場品質許可', '進場品質方向', '進場品質時間',
+                        field: quote.get(field) for field in ('進場品質許可', '進場品質方向', '進場品質時間', '進場型態識別', '進場型態版本',
                                                            '有效', '交易日', '串流識別', '候選已重估', '候選計畫')}
 
     def reenter(self, db, quotes):
         seed_fields = ('交易日', '市場', '商品鍵', '代碼', '名稱', '交易時段', '策略', '策略版本', '方向',
                        '進場價', '停損價', '目標價', '觸發條件', '訊號狀態', '指標快照', '條件快照',
                        '跳動點', '乘數', '期交稅率', '成本設定', '進場品質檢查', '保利規則', '市場環境',
-                       '計畫來源', '計畫類型', '觸發商品', '商品類型', '選擇權腿', '到期時間', '限定風險寬度',
+                       '計畫來源', '計畫類型', '策略類型', '策略情境', '進場型態識別', '觸發商品', '商品類型', '選擇權腿', '到期時間', '限定風險寬度',
                        '失效重觸規則', '重新觸發來源ID', '重新觸發解除證據', '原始RR', '淨RR', '計畫可執行性', '可執行進場區間')
         for key, quote in quotes.items():
             if not str(quote.get('策略版本', '')).startswith('V1.2'):
@@ -1574,7 +1614,7 @@ class ModelTracker:
                     if stream == cursor_stream and seq is not None and cursor_seq is not None and seq <= cursor_seq:
                         continue
                     if permit_bridge and before <= ts < current:
-                        sample.update({field: permission[field] for field in ('進場品質許可', '進場品質方向', '進場品質時間')})
+                        sample.update({field: permission.get(field) for field in ('進場品質許可', '進場品質方向', '進場品質時間', '進場型態識別', '進場型態版本')})
                     continuous = (cursor_time is not None and 0 <= (ts - cursor_time).total_seconds() <= max(30, float(quote.get('更新秒數', 5)) * 3)
                                   and stream == cursor_stream and seq is not None and cursor_seq is not None and seq == cursor_seq + 1)
                     if not continuous or not sample.get('有效'):
@@ -1725,7 +1765,12 @@ class ModelTracker:
                     allowed = (bool(permission.get('進場品質許可') and permission.get('進場品質方向') == row['方向'])
                                if permission_time is not None else None)
                     old_hit = price >= row['進場價'] if row['方向'] in ('多頭','偏多') else price <= row['進場價']
-                    if allowed is False or not old_hit:
+                    new_shape = (permission.get('進場型態識別')
+                                 and permission['進場型態識別'] != row.get('進場型態識別', '突破'))
+                    if new_shape and allowed and cleared is None:
+                        cleared = {**{k:tick.get(k) for k in ('來源時間','序號','串流識別','價格')}, '型態': '新型態'}
+                        row['新訊號觸發狀態'] = '已解除'
+                    elif allowed is False or (not old_hit and not new_shape):
                         if cleared is None:
                             cleared = {**{k:tick.get(k) for k in ('來源時間','序號','串流識別','價格')}, '進場許可':allowed}
                         row['新訊號觸發狀態'] = '已解除'
@@ -1743,7 +1788,9 @@ class ModelTracker:
                             continue
                         seed.update(quality)
                         sample = {**quote, **tick, '進場品質許可': allowed,
-                                  '進場品質方向': row['方向'], '進場品質時間': permission_time.isoformat()}
+                                  '進場品質方向': row['方向'], '進場品質時間': permission_time.isoformat(),
+                                  '進場型態識別': permission.get('進場型態識別'),
+                                  '進場型態版本': permission.get('進場型態版本')}
                         current = advance(new_trade(seed), sample)
                         active = db.execute("SELECT 1 FROM trades WHERE slot=? AND state IN ('等待進場','模擬持倉','監控中斷','資料不足') LIMIT 1",(trade_slot(current),)).fetchone()
                         if current.get('模擬進場價') is not None and not current.get('資料缺口') and not active:
@@ -1771,6 +1818,8 @@ class ModelTracker:
                 continue
             scope = plan_scope({**quote, '市場':key.split('|',1)[0], '商品鍵':key.split('|',1)[1]})
             day = quote['交易日']
+            if diagnostic.get('策略類型'):
+                scope += '|' + diagnostic.get('評估階段', '盤中') + '|' + diagnostic['策略類型']
             raw = db.execute('SELECT body FROM model_diagnostics WHERE day=? AND scope=?',(day,scope)).fetchone()
             old = json.loads(raw[0]) if raw else {}
             status = [diagnostic.get('方向'), diagnostic.get('計畫可執行性'), diagnostic.get('未建立原因')]

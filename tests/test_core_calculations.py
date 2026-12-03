@@ -35,7 +35,7 @@ APPS_SCRIPT_PATH = Path(__file__).parents[1] / "google_apps_script.gs"
 
 def load_app_symbols(*names):
     """Compile selected top-level helpers so importing app.py cannot render the UI."""
-    names = set(names) | {"merge_stock_preferences", "_newer_timestamped_state", "_state_updated_at",
+    names = set(names) | {"stock_daily_pattern", "STOCK_PATTERN_RULES", "merge_stock_preferences", "_newer_timestamped_state", "_state_updated_at",
                           "_stored_auto_time", "strategy_execution_terms", "check_plan_execution", "CATHAY_FEE_DEFAULTS", "cathay_futures_fee"}
     tree = ast.parse(APP_PATH.read_text(encoding="utf-8"))
     selected = []

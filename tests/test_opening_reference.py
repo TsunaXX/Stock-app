@@ -176,7 +176,7 @@ def test_manual_daily_refresh_updates_reference_basis_as_one_snapshot():
     ns = load_app_symbols('refresh_risk_metrics_for_codes', 'RISK_METRIC_COLUMNS')
     updated = {'_strategy_close': 110, '_strategy_change_rate': 10, '_strategy_data_as_of': '2026/11/09',
                '_points': [{'val': 109, 'tag': '多'}], '_ma5': 109, '_risk_atr14': 5,
-               '_plan_prev_high': 114, '戰略備註': '109多', '_data_stale': False}
+               '_plan_prev_high': 114, '_stock_daily_pattern': {'low': 104, 'high': 114}, '戰略備註': '109多', '_data_stale': False}
     ns.update(API_REQUEST_GAP_SECONDS=0, ANALYSIS_MAX_WORKERS=1,
               fetch_stock_data_raw=lambda *args, **kwargs: updated if args[0] == '2330' else None,
               refresh_stock_quotes_for_codes=lambda rows, *_: (rows, 0))
