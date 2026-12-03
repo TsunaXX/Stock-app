@@ -86,3 +86,21 @@ def test_performance_counts_waiting_and_gap_by_pattern():
     assert cohort['已發布訊號數'] == 2 and cohort['實際進場率(%)'] == 50
     assert cohort['訊號失效比例(%)'] == 50 and cohort['資料缺口比例(%)'] == 50
     assert cohort['勝率(%)'] is None
+
+
+
+@pytest.mark.parametrize('label, first, second, low, passes', [
+    ('區間', 104, 104.2, 103.9, True),
+    ('區間', 103.9, 104.2, 103.8, False),
+    ('跳空延續', 104, 104.2, 103.9, True),
+    ('跳空回測', 104.05, 104.2, 103.99, True),
+    ('跳空回測', 104.05, 104.2, 104.01, False),
+    ('缺口回補', 103.9, 104.2, 103.9, False),
+    ('缺口回補', 104, 104.2, 103.9, True),
+])
+def test_distinct_intraday_confirmation(patterns, label, first, second, low, passes):
+    row = {'_daytrade_phase': '開盤區間完成', '_daytrade_close': 104.2,
+           '_daytrade_completed_first': first, '_daytrade_completed_second': second,
+           '_daytrade_completed_high': 104.2, '_daytrade_completed_low': low}
+    setup = {'label': label, 'entry': 104.1, 'anchor': 104, 'stop': 102}
+    assert patterns['stock_pattern_confirmation'](row, setup, '多頭') is passes

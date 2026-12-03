@@ -22346,7 +22346,7 @@ def background_intraday_rows(room, rows, visible_codes=None, strategy_mode='當�
         with state['lock']:
             state.setdefault('intraday_background_workers', weakref.WeakSet()).add(worker)
         base_columns = [c for c in selected if c.startswith('_strategy_') or c in (
-            key, '_ma5', '_points', '資料日期', '契約月份', '交易時段')]
+            key, '_ma5', '_points', '_stock_daily_pattern', '資料日期', '契約月份', '交易時段')]
         signature = (id(api), seconds, start, end, strategy_mode, direction_choice,
                      data_version(selected[base_columns].to_dict('records')), data_version(tracking_config), stock_direction,
                      st.session_state.get('stock_manual_refresh_status' if stock else 'futures_strategy_live_time'))
@@ -22658,7 +22658,8 @@ def apply_model_protection(rows, stock, mode, room=None):
             count = int(record.get('進場次數') or 1)
             suffix = (str(count) + '次') if count > 1 else ''
             side = '多' if record.get('方向') in ('多頭', '偏多') else '空'
-            fresh_plan = record.get('狀態') in ('已平倉', '訊號失效') and valid_candidate
+            fresh_plan = valid_candidate and (record.get('狀態') == '已平倉'
+                                              or (stock and mode == '當沖' and record.get('狀態') == '訊號失效'))
             pattern_label = record.get('策略情境')
             if stock and pattern_label:
                 side += '·' + pattern_label
@@ -23078,7 +23079,8 @@ def record_model_table(room, rows, stock, mode, direction_choice='自動'):
         return
     if not check_shioaji_connection(api):
         return
-    seed = (rows if stock and mode == '當沖' else
+    enabled, seconds, _, _ = intraday_auto_settings(room)
+    seed = (rows if enabled and stock and mode == '當沖' else
             rows[rows[plan_column].map(lambda text: None not in parse_trade_plan_numbers(text).values())]).copy()
     if seed.empty:
         if worker is not None:
@@ -23087,7 +23089,6 @@ def record_model_table(room, rows, stock, mode, direction_choice='自動'):
     mode = '當沖' if mode == '當沖' else '波段'
     config, direction = model_tracking_config(room, stock, direction_choice)
     tracker = get_model_tracker(get_app_secret('gsheet_api_url') or '')
-    enabled, seconds, _, _ = intraday_auto_settings(room)
     scope = job_room + '_' + str(id(worker))
 
     def update(plans):
