@@ -120,6 +120,8 @@ def plan_labels(row):
 def plan_id(signal):
     fields = {key: signal.get(key, '') for key in ('市場', '商品鍵', '策略', '策略版本', '方向', '到期時間')}
     fields.update(plan_labels(signal))
+    if signal.get('短波鎖定') and signal.get('計畫發布時間'):
+        fields['計畫發布時間'] = signal['計畫發布時間']
     fields['交易日'] = signal.get('交易日', '') if signal.get('策略') == '當沖' else ''
     if signal.get('失效重觸規則') == 'executable-reset-v1' and signal.get('重新觸發來源ID'):
         fields['重新觸發來源ID'] = signal['重新觸發來源ID']
@@ -599,6 +601,46 @@ def update_profit_protection(row, price, text, pnl=None):
         event(row, '模擬持倉', text, '保利啟動' if old is None else '保利移動')
 
 
+SHORT_WAVE_CHECKPOINTS = (3, 5, 10)
+
+
+def short_wave_permission_reason(row, quote, price):
+    """A live price must meet the original trigger and executable economics."""
+    if quote.get('短波許可計畫ID') != row.get('原始計畫ID'):
+        return '等待原計畫許可'
+    if quote.get('暫停記錄新交易') or not quote.get('進場許可', False):
+        return quote.get('短波撤銷原因') or '盤面條件已失效'
+    side = 1 if row['方向'] == '偏多' else -1
+    if side * (price - row['進場價']) < 0:
+        return '價格退回原進場點'
+    if side * (row['目標價'] - price) <= 0:
+        return '已達原目標'
+    return entry_quality_reason(row, price)
+
+
+def short_wave_observe(row, quote, ts, price, *, closed=False):
+    """Measure the first uninterrupted executable window on ordered ticks."""
+    if not row.get('提醒觸發時間') or '進場許可終止時間' in row:
+        return
+    started = stamp(row['提醒觸發時間'])
+    if started is None or ts < started:
+        return
+    unknown = row.get('資料缺口') or not quote.get('有效') or price is None
+    failure = ('行情缺口／中斷' if unknown else
+               short_wave_permission_reason(row, quote, price) or ('模型已出場' if closed else ''))
+    elapsed = (ts - started).total_seconds()
+    checkpoints = row.setdefault('手動進場檢查', {})
+    for seconds in SHORT_WAVE_CHECKPOINTS:
+        if str(seconds) not in checkpoints and (failure or elapsed >= seconds):
+            checkpoints[str(seconds)] = (
+                '待確認' if unknown else '失效' if failure and elapsed <= seconds else '仍有效')
+    if failure:
+        row['進場許可終止時間'] = ts.isoformat()
+        row['進場許可終止原因'] = failure
+        if not unknown:
+            row['提醒後有效秒數'] = round(elapsed, 3)
+
+
 def advance(record, quote):
     """Only ordered observed prices establish fills. Gaps never count as verified wins."""
     row = json.loads(json.dumps(record, ensure_ascii=False))
@@ -609,6 +651,12 @@ def advance(record, quote):
     pending_close = stamp((row.get('暫定收盤') or {}).get('結案時間'))
     if ts is None or (pending_close is not None and ts >= pending_close):
         return row
+    if (row.get('計畫類型') == '短波5分K' and quote.get('短波撤銷原因')
+            and quote.get('短波許可計畫ID') == row.get('原始計畫ID') and (prior is None or ts >= prior)):
+        if row.get('模擬進場價') is None:
+            event(row, '訊號失效', ts.isoformat(), quote['短波撤銷原因'])
+            return row
+        short_wave_observe(row, {**quote, '進場許可': False}, ts, price)
     if prior is not None and ts < prior:
         stream, seq = quote.get('串流識別'), quote.get('序號')
         previous = row.get('串流序號', {}).get(stream, row.get('最後序號'))
@@ -663,6 +711,8 @@ def advance(record, quote):
         if stream:
             row.setdefault('串流序號', {})[stream] = seq
     if not quote.get('有效', False) or price is None or price <= 0:
+        if row.get('短波鎖定'):
+            short_wave_observe(row, quote, ts, price)
         row.pop('前次累計成交量', None)
         if row['狀態'] != '資料不足':
             row['資料缺口'] = True
@@ -763,6 +813,15 @@ def advance(record, quote):
             row['進場權利金'] = fills
             row['觸發進場點位'] = price
             fill = sum(leg['買賣'] * fills[leg['代碼']] for leg in option_legs)
+        if row.get('短波鎖定'):
+            if short_wave_permission_reason(row, quote, price):
+                waiting(row, text, '策略未放行', '等待同一筆短波計畫的有效許可')
+                return row
+            row.update({'提醒觸發時間': text, '提醒觸發價': price,
+                        '提醒產生時間': datetime.now(TZ).isoformat(), '手動進場檢查': {}})
+            published = stamp(row.get('計畫發布時間'))
+            if published is not None:
+                row['發布至提醒秒數'] = round((ts - published).total_seconds(), 3)
         row['模擬進場價'], row['進場時間'], row['最新價'] = fill, text, price
         if row.get('識別版本') == 2:
             row['進場觸發時間'] = text
@@ -813,6 +872,8 @@ def advance(record, quote):
     cutoff = ts.time()
     reached_close = (cutoff.hour == 13 and cutoff.minute >= (30 if row['市場'] == '股票' else 45)) or (row['市場'] == '期貨' and cutoff.hour == 5)
     close_session = quote.get('收盤確認', False) and reached_close and row['策略'] == '當沖'
+    if row.get('短波鎖定'):
+        short_wave_observe(row, quote, ts, price, closed=stopped or targeted or protected or close_session)
     if stopped or targeted or protected or close_session:
         if close_session and not option_legs and not (stopped or targeted or protected):
             exit_price = price
@@ -837,6 +898,36 @@ def advance(record, quote):
     elif row.get('保利規則') == PROTECTION_POLICY:
         update_profit_protection(row, price, text, pnl)
     return row
+
+
+def short_wave_operability(records):
+    rows = [row for row in records if row.get('短波鎖定')]
+    if not rows:
+        return {}, []
+    alerts = [row for row in rows if row.get('提醒觸發時間')]
+    matched = sum(row.get('模擬進場價') is not None for row in alerts)
+    metric = {'發布計畫數': len(rows), '正式提醒數': len(alerts), '提醒對應模型進場': matched,
+              '提醒與進場對應率(%)': matched / len(alerts) * 100 if alerts else None}
+    for label in ('發布至提醒秒數', '提醒後有效秒數'):
+        values = [n for row in alerts if (n := number(row.get(label))) is not None]
+        metric['平均' + label] = sum(values) / len(values) if values else None
+        metric[label + '樣本數'] = len(values)
+    for seconds in SHORT_WAVE_CHECKPOINTS:
+        outcomes = [row.get('手動進場檢查', {}).get(str(seconds)) for row in alerts]
+        known = sum(value in ('仍有效', '失效') for value in outcomes)
+        metric[f'{seconds}秒有效率(%)'] = (outcomes.count('仍有效') / known * 100) if known else None
+        metric[f'{seconds}秒待確認'] = len(outcomes) - known
+    counts = {}
+    for row in rows:
+        reason = row.get('進場許可終止原因') or row.get('訊號失效原因')
+        if reason:
+            category = ('交易方向反轉' if '反向' in reason or '反轉' in reason else
+                        '追價超限' if '0.25R' in reason else
+                        '淨風報比不足' if '風報比' in reason else reason)
+            counts[category] = counts.get(category, 0) + 1
+    reasons = [{'失效原因': category, '筆數': count, '占發布計畫(%)': count / len(rows) * 100}
+               for category, count in sorted(counts.items())]
+    return metric, reasons
 
 
 def performance(records, state=None):
@@ -992,7 +1083,7 @@ def excel_report(records):
     metrics, groups, data = performance(light)
     book = Workbook(write_only=True)
     long_sheet = None
-    time_columns = {'來源時間','建立時間','進場時間','結案時間','最後進場等待時間','訊號失效時間','進場觸發時間','起始時間','結束時間','時間','重入來源時間','新計畫來源時間'}
+    time_columns = {'來源時間','建立時間','進場時間','結案時間','最後進場等待時間','訊號失效時間','進場觸發時間','起始時間','結束時間','時間','重入來源時間','新計畫來源時間','計畫發布時間','提醒觸發時間','提醒產生時間','進場許可終止時間'}
     price_columns = {'訊號價','進場價','停損價','目標價','模擬進場價','模擬出場價','保利價','最新價'}
     def write(name, columns, rows):
         nonlocal long_sheet
@@ -1038,6 +1129,11 @@ def excel_report(records):
             count += 1
         if sheet is None:
             book.create_sheet(name).append(columns)
+    operability, termination = short_wave_operability(light)
+    for name, records in [('短波可操作性', [operability] if operability else []), ('短波失效原因', termination)]:
+        if records:
+            frame = pd.DataFrame(records)
+            write(name, list(frame.columns), frame.itertuples(index=False, name=None))
     reference = data.loc[data['績效分類'] == '缺口參考'] if '績效分類' in data else pd.DataFrame(columns=['交易ID','績效分類','模擬損益'])
     for name, frame in [('總覽', pd.DataFrame([metrics])), ('參考績效', pd.DataFrame(reference_performance_rows(metrics))),
                         ('缺口參考交易', reference), ('策略與指標', groups), ('歷史明細', data)]:
@@ -1380,6 +1476,30 @@ class ModelTracker:
                 count += 1
         return count
 
+    def short_wave_summary(self, key, day):
+        """Single index-range read, reused by the UI for each tracker revision."""
+        prefix = key + '|期貨|當沖|'
+        with closing(self.db()) as db:
+            rows = [json.loads(body) for body, in db.execute(
+                """SELECT json_remove(body,'$.事件') FROM trades WHERE slot>=? AND slot<? AND json_extract(body,'$.交易日')=?
+                ORDER BY COALESCE(json_extract(body,'$.結案時間'), json_extract(body,'$.訊號失效時間'),
+                                  json_extract(body,'$.進場時間'), json_extract(body,'$.建立時間')) DESC""",
+                (prefix, prefix + '\\uffff', day))]
+        entered = [row for row in rows if row.get('模擬進場價') is not None]
+        return {
+            'confirmed': len(entered),
+            'valid': sum(row['狀態'] == '已平倉' and not row.get('資料缺口')
+                         and (row.get('識別版本') != 2 or row.get('同步確認'))
+                         and number(row.get('模擬損益')) is not None for row in entered),
+            'open': sum(row['狀態'] in ACTIVE for row in entered),
+            'gaps': sum(bool(row.get('資料缺口')) for row in rows),
+            'recent': entered[:3],
+            'recent_events': [row for row in rows if row.get('提醒觸發時間') or row['狀態'] == '訊號失效'][:3],
+            'current': next((row for row in rows if row['狀態'] in ACTIVE and row.get('模擬進場價') is not None),
+                            next((row for row in rows if row['狀態'] in ACTIVE), rows[0] if rows else None)),
+
+        }
+
     def protection_plans(self, market, keys, mode, day, source=None, display_day=None):
         """Bounded current-plan reads by indexed instrument, without loading performance history."""
         result = {}
@@ -1480,6 +1600,12 @@ class ModelTracker:
                         AND json_extract(body,'$.交易日')=?
                         AND json_extract(body,'$.模擬進場價') IS NOT NULL LIMIT 1""",
                         (prefix, prefix + '\\uffff', row['交易日'])).fetchone() is not None
+                if not same_open and row.get('短波鎖定'):
+                    prefix = row['商品鍵'] + '|期貨|當沖|'
+                    same_open = db.execute("""SELECT 1 FROM trades WHERE slot>=? AND slot<?
+                        AND state IN ('等待進場','模擬持倉','監控中斷','資料不足')
+                        AND json_extract(body,'$.交易日')=? LIMIT 1""",
+                        (prefix, prefix + '\\uffff', row['交易日'])).fetchone() is not None
                 if not existing and not same_open:
                     self.store(db, row)
                     self.revision += 1
@@ -1491,7 +1617,8 @@ class ModelTracker:
             for raw in active_rows:
                 row = json.loads(raw[0])
                 quote = quotes.get(row['市場'] + '|' + row['商品鍵'])
-                if quote is None or (quote.get('休市') and not quote.get('收盤確認')) or row['狀態'] not in ACTIVE:
+                if (quote is None or (quote.get('休市') and not quote.get('收盤確認') and not quote.get('短波撤銷原因'))
+                        or row['狀態'] not in ACTIVE):
                     continue
                 held_ids = quote.get('僅追蹤持倉')
                 if held_ids is not None and (row['交易ID'] not in held_ids or row.get('模擬進場價') is None):
@@ -1540,7 +1667,7 @@ class ModelTracker:
                     if tick_time is not None and permission_time <= tick_time < current_time:
                         sample.update({field: permission.get(field) for field in ('進場品質許可', '進場品質方向', '進場品質時間', '進場型態識別', '進場型態版本')})
                     updated = advance(updated, sample)
-                if not evidence or not quote.get('有效'):
+                if not evidence or not quote.get('有效') or quote.get('短波撤銷原因'):
                     updated = advance(updated, quote)
                 if updated != row:
                     self.store(db, updated)
@@ -1566,7 +1693,7 @@ class ModelTracker:
                        '計畫來源', '計畫類型', '策略類型', '策略情境', '進場型態識別', '觸發商品', '商品類型', '選擇權腿', '到期時間', '限定風險寬度',
                        '失效重觸規則', '重新觸發來源ID', '重新觸發解除證據', '原始RR', '淨RR', '計畫可執行性', '可執行進場區間')
         for key, quote in quotes.items():
-            if not str(quote.get('策略版本', '')).startswith('V1.2'):
+            if quote.get('短波管理') or not str(quote.get('策略版本', '')).startswith('V1.2'):
                 continue
             market, product = key.split('|', 1)
             scope = plan_scope({**quote, '市場': market, '商品鍵': product})
@@ -1706,7 +1833,7 @@ class ModelTracker:
     def replan(self, db, quotes):
         """Only new stock/futures rules may replace an unfilled invalid plan after a verified reset."""
         for key, quote in quotes.items():
-            if not quote.get('候選診斷') or not quote.get('候選已重估'):
+            if quote.get('短波管理') or not quote.get('候選診斷') or not quote.get('候選已重估'):
                 continue
             market, product = key.split('|', 1)
             scope = plan_scope({**quote, '市場':market, '商品鍵':product})
@@ -1729,7 +1856,7 @@ class ModelTracker:
             evidence = quote.get('成交證據', []) if quote.get('有效') and not quote.get('休市') else []
             for raw, in rows:
                 row = json.loads(raw)
-                if row.get('模擬進場價') is not None or row.get('資料缺口'):
+                if row.get('短波鎖定') or row.get('模擬進場價') is not None or row.get('資料缺口'):
                     continue
                 original = json.loads(raw)
                 invalidated = stamp(row['訊號失效時間'])
