@@ -767,7 +767,7 @@ def fetch_official_market_holidays(year):
                 continue
             parsed = pd.to_datetime(row[0], errors="coerce")
             title = str(row[1]).strip()
-            if pd.isna(parsed) or any(word in title for word in ("開始交易", "最後交易日", "封關日")):
+            if pd.isna(parsed) or parsed.year != year or any(word in title for word in ("開始交易", "最後交易日", "封關日")):
                 continue
             holidays[(parsed.month, parsed.day)] = market_holiday_title(parsed, title, row[2] if len(row) > 2 else '')
         return holidays
@@ -778,9 +778,10 @@ def fetch_official_market_holidays(year):
 def market_holiday_title(event_date, title, detail=''):
     """Label the observed closure date without relabeling the actual holiday."""
     title = str(title or '市場無交易').replace('(補)', ' 補假')
-    observed = re.search(r'於\s*(\d{1,2})月\s*(\d{1,2})日[^。；，]*補假', str(detail))
-    if observed and tuple(map(int, observed.groups())) == (event_date.month, event_date.day) and '補假' not in title:
-        title += ' 補假'
+    for clause in re.findall(r'於([^。；，]*?)補假', str(detail)):
+        dates = re.findall(r'(\d{1,2})月\s*(\d{1,2})日', clause)
+        if (event_date.month, event_date.day) in [(int(month), int(day)) for month, day in dates]:
+            return title if '補假' in title else title + ' 補假'
     return title
 
 
@@ -795,8 +796,8 @@ def get_holidays(year):
     if year == 2026:
         h.update({
             (1, 1): "元旦", (2, 11): "封關日", (2, 12): "市場無交易", (2, 13): "市場無交易",
-            (2, 14): "春節", (2, 15): "春節", (2, 16): "春節", (2, 17): "春節",
-            (2, 18): "春節", (2, 19): "春節", (2, 20): "春節", (2, 21): "春節", (2, 22): "春節",
+            (2, 15): "春節", (2, 16): "春節", (2, 17): "春節",
+            (2, 18): "春節", (2, 19): "春節", (2, 20): "春節 補假",
             (2, 27): "和平紀念日 補假", (2, 28): "和平紀念日",
             (4, 3): "兒童節 補假", (4, 4): "兒童節", (4, 5): "清明節", (4, 6): "清明節 補假",
             (5, 1): "勞動節", (6, 19): "端午節", (9, 25): "中秋節", (9, 28): "教師節",
@@ -1387,7 +1388,7 @@ def fetch_twse_holiday_events(year):
             if len(row) < 2:
                 continue
             event_date = pd.to_datetime(row[0], errors="coerce")
-            if pd.isna(event_date):
+            if pd.isna(event_date) or event_date.year != year:
                 continue
             title = str(row[1]).strip()
             detail = str(row[2]).strip() if len(row) > 2 else ""
@@ -4064,7 +4065,7 @@ def _calendar_closed_dates(year, base_sources):
     temporary_events = list((base_sources or {}).get('temporary', []) or [])
     current_holidays = {
         (pd.Timestamp(event['date']).month, pd.Timestamp(event['date']).day): event.get('title', '')
-        for event in holiday_events if event.get('closed')
+        for event in holiday_events if event.get('closed') and str(event.get('date', '')).startswith(f'{year}-')
     }
     if not current_holidays:
         current_holidays = get_holidays(year)
@@ -29191,7 +29192,8 @@ with tab3:
     )
     if any(calendar_base_sources.values()):
         calendar_year_cache['base'] = calendar_base_sources
-    twse_holiday_events = calendar_base_sources.get('holidays', [])
+    twse_holiday_events = [event for event in calendar_base_sources.get('holidays', [])
+                           if str(event.get('date', '')).startswith(f'{sel_year}-')]
     twse_temporary_events = calendar_base_sources.get('temporary', [])
     current_holidays = {
         (pd.Timestamp(event["date"]).month, pd.Timestamp(event["date"]).day): event["title"]

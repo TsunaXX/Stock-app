@@ -312,3 +312,22 @@ def test_failed_startup_read_recovers_queries_in_background_without_erasing_edit
     ns['restore_stock_quick_search']()
     assert state['_stock_quick_search_state'] == cleared
     assert json.loads(path.read_text())['postclose_sync_pending'] is True
+
+
+def test_twse_latest_year_cannot_replace_historical_holidays():
+    ns = load_app_symbols('fetch_twse_holiday_events', 'market_holiday_title',
+                          '_calendar_closed_dates', 'get_holidays')
+    class Response:
+        def json(self):
+            return {'stat': 'ok', 'data': [
+                ['2027-12-24', '行憲紀念日', '於12月24日補假'],
+                ['2027-12-31', '117年中華民國開國紀念日', '於116年12月31日補假'],
+            ]}
+    ns.update(TWSE_HOLIDAY_URL='test/{roc_year}', _calendar_get=lambda url: Response())
+    fetch = ns['fetch_twse_holiday_events']
+    assert fetch(2026) == []
+    events = fetch(2027)
+    assert [row['date'] for row in events] == ['2027-12-24', '2027-12-31']
+    assert events[-1]['title'].endswith('補假')
+    closed = {d.isoformat() for d in ns['_calendar_closed_dates'](2026, {'holidays': events})}
+    assert '2026-12-25' in closed and '2026-12-24' not in closed and '2026-12-31' not in closed
