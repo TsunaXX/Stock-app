@@ -520,12 +520,15 @@ def intraday_auto_interval(room, enabled, seconds):
 render_postclose_maintenance = lambda: None
 refresh_index_background_history = lambda api, seed: seed
 def protection_plans(market, keys, mode, day, source):
-    assert source == '指數操作計畫' and keys == ['TMF|短波5分K','TMF|日線／15分K']
-    return {keys[0]:{'資料缺口':True,'狀態':'資料不足','方向':'偏空',
-                    '進場價':19985.4,'停損價':20035.2,'目標價':19875.3},
-            keys[1]:{'保利狀態':'保利中','保利價':19876,'狀態':'模擬持倉','模擬進場價':20000,
-                         '方向':'偏空','進場價':19995.4,'停損價':20035.2,'目標價':19875.3}}
-get_model_tracker = lambda *a: SimpleNamespace(protection_plans=protection_plans)
+    assert source == '指數操作計畫' and keys == ['TMF|日線／15分K']
+    return {keys[0]:{'保利狀態':'保利中','保利價':19876,'狀態':'模擬持倉','模擬進場價':20000,
+                    '方向':'偏空','進場價':19995.4,'停損價':20035.2,'目標價':19875.3}}
+def short_wave_summary(key, day):
+    assert key == 'TMF|短波5分K' and day == '2026-10-06'
+    return {'current': {'資料缺口':True,'狀態':'資料不足','方向':'偏空',
+                        '短波鎖定':True,'原始計畫ID':'test-plan-id','代碼':'TMF',
+                        '進場價':19985,'停損價':20036,'目標價':19875}}
+get_model_tracker = lambda *a: SimpleNamespace(revision=0, protection_plans=protection_plans, short_wave_summary=short_wave_summary)
 def record_operation_models(source, specs, api, seconds, **kw):
     st.session_state['model_plan_source'] = source
     st.session_state['model_plan_count'] = len([spec for spec in specs if spec])
@@ -578,6 +581,8 @@ def record_operation_models(source, specs, api, seconds, **kw):
         assert any('觀察進場區' in value and all(point in value for point in ('19,995', '20,036', '19,875'))
                    for value in sections)
         assert any('短波進場點' in value and '19,985' in value and '±' not in value for value in sections)
+        assert any('今日模型｜確認進場' in entry.value for entry in app.caption)
+        assert any('TMF 微台 短波5分K｜空｜待進場 19,985 點' in entry.value for entry in app.caption)
         assert any('color:#00c853' in value and '完成 K 棒' in value and 'EMA5' in value for value in sections)
         assert all(value in sections[hourly] for value in ('50 點','100 點','1 口最大風險','$500','1 口預估收益','$1,000'))
         app.selectbox(key='trade_plan_position_count').set_value(2).run()
