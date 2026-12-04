@@ -15,6 +15,8 @@
 
 ## 當前結果
 
+- 2026-12-04 股票及期貨的主表／獨立計算，依實際顯示的最長預判或點位配置欄寬。下個開盤日處置改為橘色預告，沿用原本的進場及評分條件；處置生效後依原規則排除。定向回歸 8 項通過，CI 與正式站待驗收。
+
 - 2026-12-04 [PR #128](https://github.com/TsunaXX/Stock-app/pull/128) 補齊 Apps Script 驗證微台短波 V1.2 時漏算的計畫發布時間，保留原始交易 ID 與既有歷史。不同發布時間的計畫均可驗證，異動時間或執行 ID 仍被拒收。功能基準 e51d1e8，main 合併 3d5e6f3。[Python 3.12／3.14 CI](https://github.com/TsunaXX/Stock-app/actions/runs/47152504407) 各 715 項通過。正式 Apps Script Web App 沿用原部署，00:43 更新到第 18 版。正式模型頁先顯示原錯誤，下一輪於 00:44:44（Asia/Taipei）顯示「已回讀驗證」。
 
 - [PR #127](https://github.com/TsunaXX/Stock-app/pull/127) 微台短波 5 分 K 發布後鎖定方向與整數進／停／目；逐筆觸發與模型共用計畫識別。以五分 K ATR 的 0.2 倍、EMA5 及前根結構確認反轉，3／5／10 秒手動許可統計獨立呈現。本機定向回歸 115 項通過；[Python 3.12／3.14 CI](https://github.com/TsunaXX/Stock-app/actions/runs/47111756117) 各 714 項通過。合成逐筆每筆約 0.159 → 0.203 ms，實際長時間頁面效能待驗收。正式站已拉取合併版；模型頁仍顯示 Google Sheet 忙碌及待同步，待回讀後核對執行版本與盤中逐筆觸發。
