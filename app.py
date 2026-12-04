@@ -2177,6 +2177,8 @@ def _content_column_width(values, min_width=44, max_width=180, full_content=Fals
         float(lengths.max())
         if full_content or len(lengths) <= 4 else float(lengths.quantile(0.95))
     )
+    if full_content:
+        return max(min_width, int(content_length * 8 + 28))
     return max(min_width, min(max_width, int(content_length * 7 + 12)))
 
 
@@ -16314,7 +16316,7 @@ def render_stock_strategy_explanation():
 - **① 取得標的**：使用官方週轉率排行、上傳 CSV 或快速查詢，再按「執行分析」。
 - **② 選擇模式**：當沖看分 K、VWAP、開盤區間與量能；隔日／波段看日 K、均線與前高前低。系統會逐檔判斷多空。
 - **③ 依序判讀**：先看`方向`與`訊號狀態`，再看`進出場預判`、`支撐壓力`及`進場信心`。`進／停／目`分別是觀察進場、失效離場與第一目標。
-- **④ 控制風險**：信心分是條件一致度，**不是勝率**；`注意累計 N 次`表示近期連續／累計達注意標準的次數。若已公告下個交易日開始處置，會優先顯示`下個開盤日處置`；`未查核`代表官方名單尚未完整取得。
+- **④ 控制風險**：信心分是條件一致度，**不是勝率**；`注意累計 N 次`表示近期連續／累計達注意標準的次數。若已公告下個交易日開始處置，會標示`下個開盤日處置`並依原進場條件判斷；`未查核`代表官方名單尚未完整取得。
 - **⑤ 更新資料**：重抓日 K、更新盤中條件或更新注意／處置名單時，會一併更新可取得的即時報價。原排行與表格順序不會因此改變。
 - **即時成交價**：「即時更新最新成交價」只更新`收盤價`欄，不重算戰略備註、策略、指標或策略驗證紀錄。
         """)
@@ -20316,9 +20318,12 @@ def calculate_risk_filter_result(row, direction, max_extension_atr, attention_co
     previous_low = _as_float(row.get('_risk_prev_low'))
     is_long = direction == '多頭'
 
+    is_disposed = code in disposition_codes
+    notice = '🔶 下個開盤日處置' if code in disposition_tomorrow_codes else ''
+
     if close is None or ma5 is None or ma20 is None or atr14 is None or atr14 <= 0:
         return {
-            'score': 0, 'risk': '⚪ 資料不足', 'extension': None,
+            'score': 0, 'risk': '🚫 處置中' if is_disposed else notice or '⚪ 資料不足', 'extension': None,
             'rule': '資料不足，維持原判斷', 'eligible': False,
             'detail': '缺少計算 20 日趨勢或 ATR 所需資料。'
         }
@@ -20349,13 +20354,9 @@ def calculate_risk_filter_result(row, direction, max_extension_atr, attention_co
             candle_score = 10
 
     attention_count = attention_counts.get(code, 0)
-    is_disposed = code in disposition_codes
-    is_tomorrow_disposition = code in disposition_tomorrow_codes
 
     if is_disposed:
         risk_label, risk_score = '🚫 處置中', 0
-    elif is_tomorrow_disposition:
-        risk_label, risk_score = '🔶 下個開盤日處置', 0
     elif attention_count >= 2:
         risk_label, risk_score = f'🔴 注意累計 {attention_count} 次', 0
     elif attention_count == 1:
@@ -20365,13 +20366,15 @@ def calculate_risk_filter_result(row, direction, max_extension_atr, attention_co
     else:
         risk_label, risk_score = '⚪ 未查核', 12
 
+    if notice and not is_disposed:
+        risk_label = notice
+
     has_breakout = previous_high is not None and close > previous_high if is_long else previous_low is not None and close < previous_low
     confirmation_score = 15 if has_breakout else 5
     score = trend_score + extension_score + candle_score + risk_score + confirmation_score
     too_extended = extension > max_extension_atr
     eligible = (
         not is_disposed
-        and not is_tomorrow_disposition
         and (not block_attention or attention_count < 2)
         and not too_extended
     )
@@ -20381,8 +20384,6 @@ def calculate_risk_filter_result(row, direction, max_extension_atr, attention_co
         rule = '跌破昨低後確認' if has_breakout else '反彈不過 5／10 日線'
     if is_disposed:
         rule = '排除：處置中'
-    elif is_tomorrow_disposition:
-        rule = '排除：下個開盤日處置'
     elif attention_count >= 2 and block_attention:
         rule = '排除：注意累計偏高'
     elif attention_count >= 2:
@@ -24860,7 +24861,7 @@ def render_futures_strategy_room():
                 '未平倉量': st.column_config.NumberColumn(format='%d', width=content_width('未平倉量', 56, 100), disabled=True),
                 '方向': st.column_config.TextColumn(width=content_width('方向', 48, 86), disabled=True),
                 '支撐壓力': st.column_config.TextColumn(width=content_width('支撐壓力', 80), disabled=True),
-                '進出場點位': st.column_config.TextColumn(width=content_width('進出場點位', 96, 720, True), disabled=True, help='進＝條件成立後觀察價；停＝失效點；目＝第一目標。待進場／觸價＝尚未成交；已進場＝模型持倉；已出場(利／損／保／收)＝已平倉及原因。⚠＝證據待確認；後續進場另列次數。保＝達1R後移動保利，最低保護成本。開盤參考取自近七日同商品、同模式的計畫；保啟為依原點位估算的 1R 啟動價，實際保價依成交與費用計算。'),
+                '進出場點位': st.column_config.TextColumn(width=content_width('進出場點位', 108, full_content=True), disabled=True, help='進＝條件成立後觀察價；停＝失效點；目＝第一目標。待進場／觸價＝尚未成交；已進場＝模型持倉；已出場(利／損／保／收)＝已平倉及原因。⚠＝證據待確認；後續進場另列次數。保＝達1R後移動保利，最低保護成本。開盤參考取自近七日同商品、同模式的計畫；保啟為依原點位估算的 1R 啟動價，實際保價依成交與費用計算。'),
                 '觸發條件': st.column_config.TextColumn(width=content_width('觸發條件', 72), disabled=True, help='條件成立後才評估進場；未成立時不以預判價直接下單。'),
                 '當日漲停價': st.column_config.NumberColumn(format='%.12g', width=content_width('當日漲停價', 54, 96), disabled=True, help='依期交所漲跌資料反推參考價後估算；實際限制以期交所與券商下單畫面為準。'),
                 '當日跌停價': st.column_config.NumberColumn(format='%.12g', width=content_width('當日跌停價', 54, 96), disabled=True, help='依期交所漲跌資料反推參考價後估算；實際限制以期交所與券商下單畫面為準。'),
@@ -26873,10 +26874,11 @@ if tab1.open and stock_strategy_tab.open:
 
                 risk_column_config = {}
                 if risk_preview_enabled:
+                    prediction_width = _content_column_width(table_display.get("進出場預判"), 108, full_content=True)
                     risk_column_config = {
                         "建議方向": st.column_config.TextColumn(width=stock_content_width('建議方向', 56, 90), disabled=True, help="系統自動時逐檔判斷；紅色為建議多、綠色為建議空。選擇手動多／空時會標示為手動。"),
                         "方向依據": st.column_config.TextColumn(width=stock_content_width('方向依據', 86), disabled=True, help="當沖優先列出分 K、VWAP、開盤區間與量能；隔日／波段列出日 K 均線、前高前低及 K 棒位置。括號為多空條件分數。"),
-                        "風險": st.column_config.TextColumn("處置／注意", width=stock_content_width('風險', 64, 120), disabled=True, help="注意累計 N 次＝近期連續／累計達官方注意標準的次數；已公告下個交易日處置時，會優先顯示「下個開盤日處置」。"),
+                        "風險": st.column_config.TextColumn("處置／注意", width=stock_content_width('風險', 88, full_content=True), disabled=True, help="注意累計 N 次＝近期連續／累計達官方注意標準的次數；「下個開盤日處置」為尚未生效的預告，仍依原進場條件判斷；已生效則顯示「處置中」。"),
                         "訊號狀態": st.column_config.TextColumn(width=stock_content_width('訊號狀態', 56, 140), disabled=True, help="將原條件濃縮為等待、接近、觸發或暫停；原規則仍在明細。"),
                         "市場一致": st.column_config.TextColumn(width=stock_content_width('市場一致', 56, 120), disabled=True, help="目前方向是否與近月臺指期環境一致；不改變原排序。"),
                         "資料狀態": st.column_config.TextColumn(width=stock_content_width('資料狀態', 56, 150), disabled=True, help="顯示即時、手動／暫存、官方日行情或資料過期。"),
@@ -26894,13 +26896,13 @@ if tab1.open and stock_strategy_tab.open:
                             "開盤區間": st.column_config.TextColumn(width=stock_content_width('開盤區間', 80, 150), disabled=True, help="09:00–09:15 顯示形成中的即時低點－高點；09:15 後固定為完整開盤區間。"),
                             "量能": st.column_config.TextColumn(width=stock_content_width('量能', 52, 96), disabled=True, help="目前累積量相對最近交易日同時段平均量。"),
                             "盤中觸發": st.column_config.TextColumn(width=stock_content_width('盤中觸發', 72), disabled=True, help="僅在盤中條件同時成立時提供觀察提示，不是自動買賣指令。"),
-                            "進出場預判": st.column_config.TextColumn(width=stock_content_width('進出場預判', 86, 720, True), disabled=True, help="通過條件後，以開盤區間與 VWAP 推估進場、策略失效離場與第一目標；僅供觀察與回測；待進場／觸價＝尚未成交；已進場＝模型持倉；已出場(利／損／保／收)＝已平倉及原因。⚠＝證據待確認；後續進場另列次數。保＝達1R後移動保利，最低保護成本。開盤參考取自近七日同商品、同模式的計畫；保啟為依原點位估算的 1R 啟動價，實際保價依成交與費用計算。"),
+                            "進出場預判": st.column_config.TextColumn(width=prediction_width, disabled=True, help="通過條件後，以開盤區間與 VWAP 推估進場、策略失效離場與第一目標；僅供觀察與回測；待進場／觸價＝尚未成交；已進場＝模型持倉；已出場(利／損／保／收)＝已平倉及原因。⚠＝證據待確認；後續進場另列次數。保＝達1R後移動保利，最低保護成本。開盤參考取自近七日同商品、同模式的計畫；保啟為依原點位估算的 1R 啟動價，實際保價依成交與費用計算。"),
                         })
                     else:
                         risk_column_config.update({
                             "乖離": st.column_config.TextColumn(width=stock_content_width('乖離', 52, 96), disabled=True, help="收盤價相對 20 日線的 ATR 距離；數值越大越不宜追價或追空。"),
                             "隔日規則": st.column_config.TextColumn(width=stock_content_width('隔日規則', 72), disabled=True, help="僅在隔日條件成真時才列入評估，不是自動買賣指令。"),
-                            "進出場預判": st.column_config.TextColumn(width=stock_content_width('進出場預判', 86, 720, True), disabled=True, help="通過條件後，以昨高／昨低與 ATR 推估進場、策略失效離場與第一目標；僅供觀察與回測；待進場／觸價＝尚未成交；已進場＝模型持倉；已出場(利／損／保／收)＝已平倉及原因。⚠＝證據待確認；後續進場另列次數。保＝達1R後移動保利，最低保護成本。開盤參考取自近七日同商品、同模式的計畫；保啟為依原點位估算的 1R 啟動價，實際保價依成交與費用計算。"),
+                            "進出場預判": st.column_config.TextColumn(width=prediction_width, disabled=True, help="通過條件後，以昨高／昨低與 ATR 推估進場、策略失效離場與第一目標；僅供觀察與回測；待進場／觸價＝尚未成交；已進場＝模型持倉；已出場(利／損／保／收)＝已平倉及原因。⚠＝證據待確認；後續進場另列次數。保＝達1R後移動保利，最低保護成本。開盤參考取自近七日同商品、同模式的計畫；保啟為依原點位估算的 1R 啟動價，實際保價依成交與費用計算。"),
                         })
 
                 stock_table_signature = abs(hash((
@@ -27530,7 +27532,7 @@ if tab1.open and stock_strategy_tab.open:
                             indep_column_config.update({
                                 "建議方向": st.column_config.TextColumn(width=indep_content_width('建議方向', 56, 90), disabled=True, help="紅色為建議多、綠色為建議空；手動指定時會顯示手動。"),
                                 "方向依據": st.column_config.TextColumn(width=indep_content_width('方向依據', 86), disabled=True, help="列出本檔採用的分 K／日 K、VWAP 與支撐壓力判斷。"),
-                                "風險": st.column_config.TextColumn("處置／注意", width=indep_content_width('風險', 64, 120), disabled=True, help="注意累計 N 次＝近期連續／累計達官方注意標準的次數；已公告下個交易日處置時，會優先顯示「下個開盤日處置」。"),
+                                "風險": st.column_config.TextColumn("處置／注意", width=indep_content_width('風險', 88, full_content=True), disabled=True, help="注意累計 N 次＝近期連續／累計達官方注意標準的次數；「下個開盤日處置」為尚未生效的預告，仍依原進場條件判斷；已生效則顯示「處置中」。"),
                                 "訊號狀態": st.column_config.TextColumn(width=indep_content_width('訊號狀態', 56, 140), disabled=True),
                                 "信心分": st.column_config.ProgressColumn("進場信心", min_value=0, max_value=100, format="%d", width=82, help="條件一致度，不是勝率。"),
                                 "信心判讀": st.column_config.TextColumn(width=indep_content_width('信心判讀', 48, 96), disabled=True),
@@ -27544,13 +27546,13 @@ if tab1.open and stock_strategy_tab.open:
                                     "開盤區間": st.column_config.TextColumn(width=indep_content_width('開盤區間', 80, 150), disabled=True, help="09:00–09:15 顯示形成中的即時低點－高點；09:15 後固定為完整開盤區間。"),
                                     "量能": st.column_config.TextColumn(width=indep_content_width('量能', 52, 96), disabled=True, help="目前累積量相對最近交易日同時段平均量。"),
                                     "盤中觸發": st.column_config.TextColumn(width=indep_content_width('盤中觸發', 72), disabled=True, help="僅為盤中觀察提示，不是自動買賣指令。"),
-                                    "進出場預判": st.column_config.TextColumn(width=indep_content_width('進出場預判', 86, 720, True), disabled=True, help="以開盤區間與 VWAP 推估進場、策略失效離場與第一目標。"),
+                                    "進出場預判": st.column_config.TextColumn(width=indep_content_width('進出場預判', 108, full_content=True), disabled=True, help="以開盤區間與 VWAP 推估進場、策略失效離場與第一目標。"),
                                 })
                             else:
                                 indep_column_config.update({
                                     "乖離": st.column_config.TextColumn(width=indep_content_width('乖離', 52, 96), disabled=True),
                                     "隔日規則": st.column_config.TextColumn(width=indep_content_width('隔日規則', 72), disabled=True),
-                                    "進出場預判": st.column_config.TextColumn(width=indep_content_width('進出場預判', 86, 720, True), disabled=True, help="以昨高／昨低與 ATR 推估進場、策略失效離場與第一目標。"),
+                                    "進出場預判": st.column_config.TextColumn(width=indep_content_width('進出場預判', 108, full_content=True), disabled=True, help="以昨高／昨低與 ATR 推估進場、策略失效離場與第一目標。"),
                                 })
 
                         st.session_state.stock_independent_visible_codes = df_indep['代號'].astype(str).tolist()

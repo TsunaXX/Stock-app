@@ -1902,9 +1902,9 @@ def test_option_flow_and_swing_credit_use_mobile_safe_refresh_and_layout():
     assert 'delta_color="inverse"' in day_source
 
 
-def test_next_open_disposition_is_visible_and_not_eligible():
+def test_next_open_disposition_warns_without_changing_score_or_eligibility():
     symbols = load_app_symbols(
-        "_as_float", "_format_compact_number", "calculate_risk_filter_result",
+        "_as_float", "_to_number", "_format_compact_number", "calculate_risk_filter_result",
     )
     calculate = symbols["calculate_risk_filter_result"]
     row = {
@@ -1917,9 +1917,29 @@ def test_next_open_disposition_is_visible_and_not_eligible():
         row, "多頭", 2.0, market_lists_updated=True,
         disposition_tomorrow_codes=["3441"],
     )
-    assert result["risk"] == "🔶 下個開盤日處置"
-    assert result["eligible"] is False
-    assert result["rule"] == "排除：下個開盤日處置"
+    normal = calculate(row, "多頭", 2.0, market_lists_updated=True)
+    assert result == {**normal, "risk": "🔶 下個開盤日處置"}
+    assert result["eligible"] is True
+
+    active = calculate(row, "多頭", 2.0, disposition_codes=["3441"], disposition_tomorrow_codes=["3441"])
+    assert active["risk"] == "🚫 處置中" and not active["eligible"]
+    for threshold, attention in ((.5, {}), (2.0, {"3441": 2})):
+        blocked = calculate(row, "多頭", threshold, attention_counts=attention, disposition_tomorrow_codes=["3441"])
+        assert not blocked["eligible"] and blocked["risk"] == "🔶 下個開盤日處置"
+
+    incomplete = calculate({"代號": "3441"}, "多頭", 2.0, disposition_tomorrow_codes=["3441"])
+    assert not incomplete["eligible"] and incomplete["risk"] == "🔶 下個開盤日處置"
+
+
+def test_strategy_prediction_width_fits_the_longest_visible_value():
+    width = load_app_symbols("_content_column_width")["_content_column_width"]
+    short = "多·待進場｜進 100｜停 96.5｜目 108.5｜保 —"
+    long = "暫無新行情，保留上次預判" * 5 + short
+    assert width([short, long] + [short] * 30, 108, full_content=True) == width([long], 108, full_content=True)
+    assert width([long], 108, full_content=True) > 720
+    assert width([short], 108, full_content=True) < 500
+    assert width(["—"], 108, full_content=True) == 108
+    assert width([long], 44, 120) == 120
 
 
 def test_company_sync_is_deduplicated_capped_and_section_bounded():
