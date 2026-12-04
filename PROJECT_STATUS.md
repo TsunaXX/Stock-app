@@ -8,14 +8,14 @@
 | 主要倉庫 | TsunaXX/Stock-app |
 | 備份倉庫 | XTsunaX/Stock-app；本檔不代表備份已完成最新同步 |
 | 開發分支 | main |
-| 最近功能程式基準 | b5c95abbfb93127eca852d709255dd95b969d58c（微台短波計畫鎖定及手動操作統計） |
+| 最近功能程式基準 | a63bf7ed33bcf05c64b8d288d8bcb1adb406d956（股期預判欄寬與處置預告） |
 | 正式 Release | 本次未建立 Release |
-| 正式部署版本 | GitHub main 合併提交 a79ed8e6677a939a81fe7493b874f50920fce0fb。Streamlit 2026-12-03 21:10:54（Asia/Taipei）日誌顯示更新；21:14:09 新工作階段仍顯示舊版短波欄位。新短波執行版本待核對。 |
+| 正式部署版本 | GitHub main 合併提交 57d043012fa471dba4b7ca175dfdf84c7ec4423c，Streamlit 2026-12-04 10:04:11（Asia/Taipei）重啟後載入。核對新版股票戰略室說明、永豐登入與 10:05:35 模型回讀。 |
 | 電腦本機版本／未提交修改 | 本次以獨立 Windows 工作副本完成程式及本機測試，原工作目錄未修改。 |
 
 ## 當前結果
 
-- 2026-12-04 股票及期貨的主表／獨立計算，依實際顯示的最長預判或點位配置欄寬。下個開盤日處置改為橘色預告，沿用原本的進場及評分條件；處置生效後依原規則排除。定向回歸 8 項通過，CI 與正式站待驗收。
+- 2026-12-04 [PR #129](https://github.com/TsunaXX/Stock-app/pull/129) 股期主表與獨立計算依最後顯示的最長預判或點位配置欄寬。股票下個開盤日處置採橘色預告，依原進場及評分條件判斷；已生效照原規則排除。定向 8 項通過；[Python 3.12／3.14 CI](https://github.com/TsunaXX/Stock-app/actions/runs/47246803150) 各 716 項通過。桌面與 390px 本機合成行情驗證長文字與表格內橫向捲動。正式版熱更新遇 TokenError，重啟後新版說明可見且模型頁已回讀驗證。正式盤中處置預告個案待驗收。
 
 - 2026-12-04 [PR #128](https://github.com/TsunaXX/Stock-app/pull/128) 補齊 Apps Script 驗證微台短波 V1.2 時漏算的計畫發布時間，保留原始交易 ID 與既有歷史。不同發布時間的計畫均可驗證，異動時間或執行 ID 仍被拒收。功能基準 e51d1e8，main 合併 3d5e6f3。[Python 3.12／3.14 CI](https://github.com/TsunaXX/Stock-app/actions/runs/47152504407) 各 715 項通過。正式 Apps Script Web App 沿用原部署，00:43 更新到第 18 版。正式模型頁先顯示原錯誤，下一輪於 00:44:44（Asia/Taipei）顯示「已回讀驗證」。
 
