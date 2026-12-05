@@ -3,16 +3,20 @@ import pytest
 
 from test_core_calculations import load_app_symbols
 from test_model_tracking import quote, signal
-from model_tracking import advance, new_trade, performance
+from model_tracking import DEFAULT_COSTS, ModelTracker, advance, new_trade, performance
+from stock_preopen import preopen_profile, preopen_report, preopen_risk_labels
 
 
 @pytest.fixture(scope='module')
 def patterns():
     symbols = load_app_symbols('stock_pattern_plan', 'stock_pattern_confirmation', 'stock_opening_reference',
                                'calculate_daytrade_filter_result', 'build_trade_plan', 'get_tick_size',
-                               'move_tick', 'round_to_tick', 'get_taiwan_tick_size', '_safe_number', '_as_float')
+                               'move_tick', 'round_to_tick', 'get_taiwan_tick_size', '_safe_number', '_as_float',
+                               'STOCK_PREOPEN_RULES', 'stock_preopen_reference', 'calculate_risk_filter_result',
+                               '_format_compact_number', '_to_number')
     symbols['calculate_limits'] = lambda close: (round(close * 1.1, 2), round(close * .9, 2))
     symbols['fmt_price'] = str
+    symbols.update(preopen_risk_labels=preopen_risk_labels, market_risk_checked_for_row=lambda *_: True)
     symbols['determine_stock_direction'] = lambda *args, **kwargs: {'direction': '多頭'}
     return symbols
 
@@ -104,3 +108,119 @@ def test_distinct_intraday_confirmation(patterns, label, first, second, low, pas
            '_daytrade_completed_high': 104.2, '_daytrade_completed_low': low}
     setup = {'label': label, 'entry': 104.1, 'anchor': 104, 'stop': 102}
     assert patterns['stock_pattern_confirmation'](row, setup, '多頭') is passes
+
+
+def test_preopen_low_range_keeps_points_and_costs_only_make_it_candidate(patterns):
+    history = pd.DataFrame({'High': [101.0]*10, 'Low': [100.0]*10, 'Close': [100.5]*10,
+                            'Volume': [100.0]*9 + [250.0]},
+                           index=pd.bdate_range(end='2026-12-03', periods=10))
+    history.iloc[0, 0] = 150.0
+    profile = preopen_profile(history, 2.0)
+    assert profile['近5日平均振幅'] == profile['近10日振幅中位數'] == 1
+    assert profile['近10日平均振幅'] > profile['近10日振幅中位數']
+    assert profile['近期振幅／ATR14'] == .5
+    row = base(代號='6199', _strategy_close=100.5, _plan_prev_high=101, _plan_prev_low=100,
+               _risk_ma20=100, _ma5=100.3, _risk_atr14=2, _strategy_change_rate=.1,
+               _stock_preopen_profile=profile)
+    reference = patterns['stock_preopen_reference']
+    config = {'risk': {}, 'extension': 2, 'block_attention': True,
+              'costs': {**DEFAULT_COSTS, 'stock_min_fee': 0, 'slippage_ticks': 0, 'stock_discount': 1}}
+    summary, status, details = reference(row, '2026/12/03', '系統自動', None, config, None)
+    assert '進 ' in summary and '｜利 ' in summary and '｜損 ' in summary and '｜保啟 ' in summary
+    assert details['預判分級'] == '開盤參考'
+    assert {'振幅不足', '高量低振幅'}.issubset(details['風險標示'])
+    assert '振幅不足' in status
+    costs = {**config['costs'], 'slippage_ticks': 15}
+    points, status, details = reference(row, '2026/12/03', '系統自動', None, {**config, 'costs': costs}, None)
+    assert points == summary and details['預判分級'] == '候選預判'
+    assert '風報比' in status and '振幅不足' in status
+    for market in ({'disposition': ['6199']}, {'attention': {'6199': 2}}):
+        points, status, _ = reference(row, '2026/12/03', '系統自動', None, {**config, 'risk': market}, None)
+        assert points == '—' and '排除' in status
+    assert reference(row, '2026/12/04', '系統自動', None, config, None)[0] == '—'
+
+
+def test_preopen_trials_follow_original_gap_and_do_not_use_out_of_range_price(patterns):
+    row = base(代號='2330', _plan_prev_high=102, _points=[])
+    evaluate = patterns['stock_preopen_reference']
+    config = {'risk': {}, 'extension': 2, 'block_attention': True, 'costs': DEFAULT_COSTS}
+    points, _, _ = evaluate(row, '2026/12/03', '系統自動', None, config, None)
+    assert evaluate(row, '2026/12/03', '系統自動', 130, config, None)[0] == points
+    trial = evaluate(row, '2026/12/03', '系統自動', 105, config, None)[2]
+    assert trial['策略類型'] == '跳空應對型' and trial['試撮參考']
+
+
+def test_preopen_records_only_diagnostics_and_checks_later_completed_candles(tmp_path):
+    tracker = ModelTracker(tmp_path / 'preopen.sqlite', start=False)
+    quote = {'盤前評估': True, '休市': True, '有效': False, '交易日': '2026-12-04',
+             '策略': '當沖', '策略版本': '股票當沖盤前 v1', '計畫類型': '股票當沖',
+             '計畫來源': '股期戰略室', '來源時間': '2026-12-04T08:43:00+08:00',
+             '候選診斷': {'商品鍵': '6199', '方向': '多頭', '策略類型': '回測支撐／壓力型',
+                          '預判分級': '候選預判', '候選': True, '評估階段': '盤前參考', '未建立原因': '淨風報比不足',
+                          '進場價': 100, '停損價': 99, '目標價': 103, '風險標示': ['振幅不足']}}
+    assert tracker.submit([], {'股票|6199': quote})
+    assert not tracker.leases
+    tracker.process([], {'股票|6199': quote})
+    tracker.process([], {'股票|6199': {**quote, '來源時間': '2026-12-04T08:44:00+08:00',
+                                         '候選診斷': {**quote['候選診斷'], '策略類型': '整理區間突破型'}}})
+    tracker.process([], {'股票|6199': {**quote, '交易日': '2026-12-07',
+                                         '來源時間': '2026-12-04T14:30:00+08:00',
+                                         '盤前核對日K': [('2026-12-04', 102, 98)]}})
+    rows = tracker.diagnostics('2026-12-04', '2026-12-04')
+    assert len(rows) == 1 and rows[0]['策略類型'] == '整理區間突破型'
+    assert rows[0]['進場點位觸及'] is True and rows[0]['停利點位觸及'] is False
+    report, warnings, _, _ = preopen_report(rows, [], rows)
+    assert report[0]['候選預判率(%)'] == report[0]['進場點位觸及率(%)'] == 100
+    assert report[0]['停利點位觸及率(%)'] == 0 and report[0]['盤中監控樣本'] == 0
+    assert warnings[0]['標示'] == '振幅不足'
+    assert not tracker.records() and not tracker.entry_permissions
+
+
+def test_stock_preopen_shared_view_reuses_daily_result_and_hands_off_at_open(patterns):
+    from datetime import datetime
+    from types import SimpleNamespace
+    import pytz
+
+    symbols = load_app_symbols('apply_opening_reference', 'render_stock_preopen_reference', 'STOCK_PREOPEN_VERSION',
+                               '_safe_number', '_to_number', 'latest_completed_stock_trading_date',
+                               'adjust_to_next_market_day')
+    clock = pytz.timezone('Asia/Taipei').localize(datetime(2026, 12, 4, 8, 44))
+
+    class FrozenClock:
+        now = staticmethod(lambda _tz: clock)
+
+    submissions = []
+    state = {}
+    calls = []
+
+    def evaluate(*args):
+        calls.append(args[3])
+        return patterns['stock_preopen_reference'](*args)
+
+    symbols.update(datetime=FrozenClock, st=SimpleNamespace(session_state=state),
+                   is_market_closed_func=lambda day: day.weekday() >= 5,
+                   model_market_open=lambda row, now: now.weekday() < 5 and 9 <= now.hour < 13,
+                   get_app_secret=lambda _: None, _json_safe=lambda v: v,
+                   load_model_tracking_costs=lambda: DEFAULT_COSTS, stock_preopen_reference=evaluate,
+                   get_model_tracker=lambda _: SimpleNamespace(submit=lambda _, q: not submissions.append(q)))
+    main = pd.DataFrame([base(代號='6199', 名稱='天品', 進出場預判='—', 訊號狀態='')])
+    independent = main.copy()
+    apply = symbols['apply_opening_reference']
+    trial = {'6199': 105}
+    apply(main, True, '當沖', room='stock', trials=trial)
+    apply(independent, True, '當沖', room='stock_independent', trials=trial)
+    assert main['進出場預判'].tolist() == independent['進出場預判'].tolist()
+    assert '保啟' in main.at[0, '進出場預判']
+    apply(main, True, '當沖', room='stock', trials=trial)
+    assert calls == [None, None] and len(submissions) == 2
+    clock = clock.replace(hour=8, minute=50)
+    apply(main, True, '當沖', room='stock', trials=trial)
+    assert calls[-1] == 105 and submissions[-1]['股票|6199']['交易日'] == '2026-12-04'
+    clock = clock.replace(hour=9, minute=0)
+    main.at[0, '進出場預判'] = '盤中點位'
+    apply(main, True, '當沖', room='stock', trials=trial)
+    assert main.at[0, '進出場預判'] == '盤中點位' and len(submissions) == 3
+    clock = clock.replace(day=5, hour=8, minute=50)
+    main.at[0, '_strategy_data_as_of'] = '2026/12/04'
+    apply(main, True, '當沖', room='stock')
+    assert calls[-1] is None and submissions[-1]['股票|6199']['交易日'] == '2026-12-07'
