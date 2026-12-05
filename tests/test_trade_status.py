@@ -265,3 +265,43 @@ def test_old_target_touch_and_stale_quotes_are_not_fresh_reentry_candidates():
         frame=pd.DataFrame([{'代號':'2330','名稱':'測試商品','_系統方向':'多頭','進出場預判':text,'資料狀態':health}])
         ns['apply_model_protection'](frame,True,'當沖')
         assert frame.iloc[0]['進出場預判'].startswith('多·已出場(利)｜')
+
+
+def test_trade_levels_only_reformat_complete_plans_at_display():
+    namespace = load_app_symbols('display_trade_plan_levels')
+    frame = pd.DataFrame({'進出場預判': [
+        '空·已出場(損)｜進 69.6｜停 71.8｜保 —｜目 66.3',
+        '進 100｜利 105｜損 98｜保啟 102',
+        '進 100｜停 98｜目 105｜保啟≈102',
+        '等待｜尚未觸價',
+        '等待｜停 98｜目 105',
+    ]})
+    namespace['display_trade_plan_levels'](frame, '進出場預判')
+    assert frame['進出場預判'].tolist() == [
+        '空·已出場(損)｜進 69.6｜目 66.3｜停 71.8｜保 —',
+        '進 100｜目 105｜停 98｜保 ≈102',
+        '進 100｜目 105｜停 98｜保 ≈102',
+        '等待｜尚未觸價',
+        '等待｜停 98｜目 105',
+    ]
+
+
+def test_model_dates_match_between_tables_and_excel():
+    from io import BytesIO
+    from openpyxl import load_workbook
+    from model_tracking import excel_report
+
+    display = load_app_symbols('_model_display_value')['_model_display_value']
+    utc = '2026-12-04T16:01:02.99Z'
+    for field in ('交易日', '基準交易日'):
+        assert display(utc, field) == '2026/12/05'
+    for field in ('保利更新時間', '計畫發布時間', '缺口前行情時間', '時間'):
+        assert display(utc, field) == '2026/12/05 00:01:02'
+    assert display('—', '進場時間') == ''
+    model = {**record(), '交易日': '2026-12-05', '保利更新時間': utc, '事件': []}
+    book = load_workbook(BytesIO(excel_report([model])), read_only=True)
+    cols, values = list(book['歷史明細'].values)
+    row = dict(zip(cols, values))
+    assert row['交易日'] == '2026/12/05'
+    assert row['保利更新時間'] == '2026/12/05 00:01:02'
+    book.close()

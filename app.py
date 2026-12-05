@@ -22894,6 +22894,34 @@ def _model_notice_amount_text(value):
     return '0' if text in ('-0', '+0') else text
 
 
+def display_trade_plan_levels(rows, column):
+    """Normalize the rendered copy after strategy and tracking logic have read the original."""
+    if column not in rows:
+        return
+
+    def display(value):
+        if not isinstance(value, str):
+            return value
+        labels = {'進': '進', '目': '目', '利': '目', '停': '停', '損': '停', '保': '保'}
+        parts = value.split('｜')
+        levels = {}
+        indices = []
+        for index, part in enumerate(parts):
+            match = re.fullmatch(r'(保啟|進|目|利|停|損|保)\s*(≈?\s*(?:[\d,.]+|—))', part.strip())
+            if match:
+                tag, price = match.groups()
+                label = '保' if tag == '保啟' else labels[tag]
+                levels[label] = f"{label} {'≈' if tag == '保啟' and price != '—' and not price.startswith('≈') else ''}{price}"
+                indices.append(index)
+        if not {'進', '目', '停'} <= levels.keys() or len(levels) != len(indices):
+            return value
+        for index, label in zip(indices, (tag for tag in ('進', '目', '停', '保') if tag in levels)):
+            parts[index] = levels[label]
+        return '｜'.join(parts)
+
+    rows[column] = rows[column].map(display)
+
+
 def apply_model_protection(rows, stock, mode, room=None):
     """Show confirmed model state and price plans without advancing the simulator."""
     if rows.empty or not st.session_state.get('sj_logged_in', False):
@@ -23562,8 +23590,9 @@ def _model_display_value(value, column=''):
         return '—（無有效樣本）'
     if value is None:
         return None
-    if column in {'時間', '重入來源時間', '觀察時間', '來源時間', '建立時間', '進場時間', '結案時間', '最後進場等待時間', '訊號失效時間', '進場觸發時間', '起始時間', '結束時間', '檢查時間', '新計畫來源時間'} and value is not None and str(value).strip():
-        return _model_time_text(value)
+    from model_tracking import model_date_column_format, model_date_text
+    if date_format := model_date_column_format(column):
+        return model_date_text(value, date_format)
     if column == '事件' and isinstance(value, (list, tuple)):
         lines = []
         for item in value:
@@ -24879,6 +24908,7 @@ def render_futures_strategy_room():
         apply_retained_futures_levels(display_rows, strategy_mode)
         apply_model_protection(display_rows, False, strategy_mode)
         apply_opening_reference(display_rows, False, strategy_mode)
+        display_trade_plan_levels(display_rows, '進出場點位')
 
         def style_futures_row(row, source_frame=None):
             styles = [''] * len(row)
@@ -24980,7 +25010,7 @@ def render_futures_strategy_room():
                 '未平倉量': st.column_config.NumberColumn(format='%d', width=content_width('未平倉量', 56, 100), disabled=True),
                 '方向': st.column_config.TextColumn(width=content_width('方向', 48, 86), disabled=True),
                 '支撐壓力': st.column_config.TextColumn(width=content_width('支撐壓力', 80), disabled=True),
-                '進出場點位': st.column_config.TextColumn(width=content_width('進出場點位', 108, full_content=True), disabled=True, help='進＝條件成立後觀察價；停＝失效點；目＝第一目標。待進場／觸價＝尚未成交；已進場＝模型持倉；已出場(利／損／保／收)＝已平倉及原因。⚠＝證據待確認；後續進場另列次數。保＝達1R後移動保利，最低保護成本。開盤參考取自近七日同商品、同模式的計畫；保啟為依原點位估算的 1R 啟動價，實際保價依成交與費用計算。'),
+                '進出場點位': st.column_config.TextColumn(width=content_width('進出場點位', 108, full_content=True), disabled=True, help='進＝條件成立後觀察價；停＝失效點；目＝第一目標。待進場／觸價＝尚未成交；已進場＝模型持倉；已出場(利／損／保／收)＝已平倉及原因。⚠＝證據待確認；後續進場另列次數。保＝達1R後移動保利，最低保護成本。開盤參考取自近七日同商品、同模式的計畫；保 ≈ 為依原點位估算的 1R 啟動價，實際保價依成交與費用計算。'),
                 '觸發條件': st.column_config.TextColumn(width=content_width('觸發條件', 72), disabled=True, help='條件成立後才評估進場；未成立時不以預判價直接下單。'),
                 '當日漲停價': st.column_config.NumberColumn(format='%.12g', width=content_width('當日漲停價', 54, 96), disabled=True, help='依期交所漲跌資料反推參考價後估算；實際限制以期交所與券商下單畫面為準。'),
                 '當日跌停價': st.column_config.NumberColumn(format='%.12g', width=content_width('當日跌停價', 54, 96), disabled=True, help='依期交所漲跌資料反推參考價後估算；實際限制以期交所與券商下單畫面為準。'),
@@ -25182,6 +25212,7 @@ def render_futures_strategy_room():
         apply_retained_futures_levels(independent_rows, strategy_mode)
         apply_model_protection(independent_rows, False, strategy_mode, 'futures_independent')
         apply_opening_reference(independent_rows, False, strategy_mode)
+        display_trade_plan_levels(independent_rows, '進出場點位')
         if not independent_rows.empty:
             if enhanced_layer:
                 independent_source_columns = (
@@ -26983,6 +27014,7 @@ if tab1.open and stock_strategy_tab.open:
                     if fallback:
                         st.caption(f'{fallback} 檔的分析日 K 未由永豐取得，採備援歷史資料。')
                 table_display = render_stock_auction_prices(df_display, 'stock', strategy_mode, st.session_state.get('risk_filter_direction', '系統自動'))
+                display_trade_plan_levels(table_display, '進出場預判')
                 styled_df = table_display[input_cols].style.apply(
                     style_tab1_df, axis=1, source_frame=table_display.copy(),
                 )
@@ -27016,13 +27048,13 @@ if tab1.open and stock_strategy_tab.open:
                             "開盤區間": st.column_config.TextColumn(width=stock_content_width('開盤區間', 80, 150), disabled=True, help="09:00–09:15 顯示形成中的即時低點－高點；09:15 後固定為完整開盤區間。"),
                             "量能": st.column_config.TextColumn(width=stock_content_width('量能', 52, 96), disabled=True, help="目前累積量相對最近交易日同時段平均量。"),
                             "盤中觸發": st.column_config.TextColumn(width=stock_content_width('盤中觸發', 72), disabled=True, help="僅在盤中條件同時成立時提供觀察提示，不是自動買賣指令。"),
-                            "進出場預判": st.column_config.TextColumn(width=prediction_width, disabled=True, help="通過條件後，以開盤區間與 VWAP 推估進場、策略失效離場與第一目標；僅供觀察與回測；待進場／觸價＝尚未成交；已進場＝模型持倉；已出場(利／損／保／收)＝已平倉及原因。⚠＝證據待確認；後續進場另列次數。保＝達1R後移動保利，最低保護成本。開盤參考取自近七日同商品、同模式的計畫；保啟為依原點位估算的 1R 啟動價，實際保價依成交與費用計算。"),
+                            "進出場預判": st.column_config.TextColumn(width=prediction_width, disabled=True, help="通過條件後，以開盤區間與 VWAP 推估進場、策略失效離場與第一目標；僅供觀察與回測；待進場／觸價＝尚未成交；已進場＝模型持倉；已出場(利／損／保／收)＝已平倉及原因。⚠＝證據待確認；後續進場另列次數。保＝達1R後移動保利，最低保護成本。開盤參考取自近七日同商品、同模式的計畫；保 ≈ 為依原點位估算的 1R 啟動價，實際保價依成交與費用計算。"),
                         })
                     else:
                         risk_column_config.update({
                             "乖離": st.column_config.TextColumn(width=stock_content_width('乖離', 52, 96), disabled=True, help="收盤價相對 20 日線的 ATR 距離；數值越大越不宜追價或追空。"),
                             "隔日規則": st.column_config.TextColumn(width=stock_content_width('隔日規則', 72), disabled=True, help="僅在隔日條件成真時才列入評估，不是自動買賣指令。"),
-                            "進出場預判": st.column_config.TextColumn(width=prediction_width, disabled=True, help="通過條件後，以昨高／昨低與 ATR 推估進場、策略失效離場與第一目標；僅供觀察與回測；待進場／觸價＝尚未成交；已進場＝模型持倉；已出場(利／損／保／收)＝已平倉及原因。⚠＝證據待確認；後續進場另列次數。保＝達1R後移動保利，最低保護成本。開盤參考取自近七日同商品、同模式的計畫；保啟為依原點位估算的 1R 啟動價，實際保價依成交與費用計算。"),
+                            "進出場預判": st.column_config.TextColumn(width=prediction_width, disabled=True, help="通過條件後，以昨高／昨低與 ATR 推估進場、策略失效離場與第一目標；僅供觀察與回測；待進場／觸價＝尚未成交；已進場＝模型持倉；已出場(利／損／保／收)＝已平倉及原因。⚠＝證據待確認；後續進場另列次數。保＝達1R後移動保利，最低保護成本。開盤參考取自近七日同商品、同模式的計畫；保 ≈ 為依原點位估算的 1R 啟動價，實際保價依成交與費用計算。"),
                         })
 
                 stock_table_signature = abs(hash((
@@ -27638,6 +27670,7 @@ if tab1.open and stock_strategy_tab.open:
                                 df_indep[col] = df_indep[col].map(_blank_display_text)
 
                         df_indep = render_stock_auction_prices(df_indep, 'stock_independent', indep_strategy_mode, indep_direction)
+                        display_trade_plan_levels(df_indep, '進出場預判')
                         # 套用與主表格完全一致的顏色邏輯
                         styled_indep = df_indep[input_cols].style.apply(
                             lambda row: style_tab1_df(row, df_indep), axis=1,

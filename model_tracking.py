@@ -52,6 +52,19 @@ def stamp(value):
         return None
 
 
+def model_date_column_format(column):
+    if column.endswith(('交易日', '資料日', '日期', '到期日', '結算日')):
+        return '%Y/%m/%d'
+    if column.endswith(('時間', '時間戳記')):
+        return '%Y/%m/%d %H:%M:%S'
+    return None
+
+
+def model_date_text(value, date_format):
+    moment = stamp(value)
+    return moment.strftime(date_format) if moment is not None else ''
+
+
 def number(value):
     try:
         n = float(value)
@@ -1084,7 +1097,6 @@ def excel_report(records):
     metrics, groups, data = performance(light)
     book = Workbook(write_only=True)
     long_sheet = None
-    time_columns = {'來源時間','建立時間','進場時間','結案時間','最後進場等待時間','訊號失效時間','進場觸發時間','起始時間','結束時間','時間','重入來源時間','新計畫來源時間','計畫發布時間','提醒觸發時間','提醒產生時間','進場許可終止時間'}
     price_columns = {'訊號價','進場價','停損價','目標價','模擬進場價','模擬出場價','保利價','最新價'}
     def write(name, columns, rows):
         nonlocal long_sheet
@@ -1101,8 +1113,8 @@ def excel_report(records):
                 count = 0
             output = []
             for column, value in zip(columns, values):
-                if column in time_columns and value and (moment := stamp(value)) is not None:
-                    value = moment.astimezone(TZ).strftime('%Y/%m/%d %H:%M:%S')
+                if date_format := model_date_column_format(column):
+                    value = model_date_text(value, date_format)
                 if isinstance(value, (dict, list, tuple)):
                     value = json.dumps(value, ensure_ascii=False, default=str)
                 if isinstance(value, str) and len(value) > 16000:
