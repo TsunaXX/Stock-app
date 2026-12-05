@@ -1228,6 +1228,12 @@ class ModelTracker:
             yield db
 
     def submit(self, signals, quotes):
+        if not signals and quotes and all(quote.get('盤前評估') for quote in quotes.values()):
+            try:
+                self.queue.put_nowait((signals, quotes))
+                return True
+            except queue.Full:
+                return False
         self.last_activity = time.monotonic()
         for key, quote in quotes.items():
             lease = (self.last_activity, max(30, float(quote.get('更新秒數',5)) * 3))
@@ -1541,6 +1547,13 @@ class ModelTracker:
                 (row['原始計畫ID'], row['交易ID'], row['進場次數'], plan_scope(row)))
 
     def process(self, signals, quotes):
+        preopen = {key: quote for key, quote in quotes.items() if quote.get('盤前評估')}
+        if preopen:
+            quotes = {key: quote for key, quote in quotes.items() if key not in preopen}
+            if not signals and not quotes:
+                with self.write_db() as db:
+                    self.record_diagnostics(db, [], preopen)
+                return
         selected = {}
         now = time.monotonic()
         for key, quote in quotes.items():
@@ -1676,7 +1689,7 @@ class ModelTracker:
             entry_quotes = {key: quote for key, quote in quotes.items() if '僅追蹤持倉' not in quote}
             self.reenter(db, entry_quotes)
             self.replan(db, entry_quotes)
-            self.record_diagnostics(db, signals, entry_quotes)
+            self.record_diagnostics(db, signals, {**entry_quotes, **preopen})
         for key, quote in entry_quotes.items():
             if quote.get('策略') and quote.get('進場品質時間'):
                 identity = (key, quote['策略'])
@@ -1946,11 +1959,29 @@ class ModelTracker:
                 continue
             scope = plan_scope({**quote, '市場':key.split('|',1)[0], '商品鍵':key.split('|',1)[1]})
             day = quote['交易日']
-            if diagnostic.get('策略類型'):
+            if quote.get('盤前評估'):
+                scope += '|盤前參考'
+                for verified_day, high, low in quote.get('盤前核對日K', ()):
+                    if verified_day >= day:
+                        continue
+                    prior = db.execute('SELECT body FROM model_diagnostics WHERE day=? AND scope=?', (verified_day, scope)).fetchone()
+                    if prior:
+                        record = json.loads(prior[0])
+                        if record.get('進場價') is not None and record.get('進場點位觸及') is None:
+                            record['進場點位觸及'] = low <= record['進場價'] <= high
+                            record['停利點位觸及'] = low <= record['目標價'] <= high
+                            db.execute('UPDATE model_diagnostics SET body=? WHERE day=? AND scope=?',
+                                       (json.dumps(record, ensure_ascii=False), verified_day, scope))
+            elif diagnostic.get('策略類型'):
                 scope += '|' + diagnostic.get('評估階段', '盤中') + '|' + diagnostic['策略類型']
             raw = db.execute('SELECT body FROM model_diagnostics WHERE day=? AND scope=?',(day,scope)).fetchone()
             old = json.loads(raw[0]) if raw else {}
             status = [diagnostic.get('方向'), diagnostic.get('計畫可執行性'), diagnostic.get('未建立原因')]
+            if quote.get('盤前評估'):
+                # A day has one forecast per stock and version, even when two rooms show it.
+                if old.get('來源時間', '') > quote['來源時間']:
+                    continue
+                status.append(hashlib.sha256(json.dumps(diagnostic, sort_keys=True, ensure_ascii=False).encode()).hexdigest())
             if old.get('狀態識別') == status:
                 continue
             counts = old.get('狀態變更次數', {})
@@ -1960,13 +1991,16 @@ class ModelTracker:
                    '計畫類型':quote.get('計畫類型'), '診斷範圍':scope, '進場許可':'有效' if quote.get('進場品質許可') else '未放行',
                    '來源時間':quote['來源時間'], '狀態識別':status, '狀態變更次數':counts,
                    '候選計畫數':old.get('候選計畫數',0)+bool(diagnostic.get('候選'))}
-            evidence = {**diagnostic, '交易日':day, '來源時間':quote['來源時間'],
-                        '策略版本':quote.get('策略版本'), '進場許可':row['進場許可']}
-            event_id = hashlib.sha256((day+'|'+scope+'|'+quote['來源時間']+'|'+json.dumps(status,ensure_ascii=False)).encode()).hexdigest()
-            db.execute('INSERT OR IGNORE INTO model_candidate_events VALUES (?,?,?,?)',
-                       (event_id,day,scope,json.dumps(evidence,ensure_ascii=False)))
+            if not quote.get('盤前評估'):
+                evidence = {**diagnostic, '交易日':day, '來源時間':quote['來源時間'],
+                            '策略版本':quote.get('策略版本'), '進場許可':row['進場許可']}
+                event_id = hashlib.sha256((day+'|'+scope+'|'+quote['來源時間']+'|'+json.dumps(status,ensure_ascii=False)).encode()).hexdigest()
+                db.execute('INSERT OR IGNORE INTO model_candidate_events VALUES (?,?,?,?)',
+                           (event_id,day,scope,json.dumps(evidence,ensure_ascii=False)))
             db.execute('INSERT INTO model_diagnostics VALUES (?,?,?) ON CONFLICT(day,scope) DO UPDATE SET body=excluded.body',
                        (day,scope,json.dumps(row,ensure_ascii=False)))
+        if quotes and all(quote.get('盤前評估') for quote in quotes.values()):
+            return
         previous = self.health.get('檢查單調時間')
         now = time.monotonic()
         self.health.update({'檢查單調時間':now, '實際更新間隔':now-previous if previous else None,
