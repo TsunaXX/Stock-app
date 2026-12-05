@@ -21768,7 +21768,8 @@ def fetch_stock_data_raw(
         "_risk_close_position": risk_close_position, "_risk_prev_high": risk_prev_high, "_risk_prev_low": risk_prev_low,
         "_plan_prev_high": plan_prev_high, "_plan_prev_low": plan_prev_low,
         "_stock_daily_pattern": stock_daily_pattern(hist_strat, risk_atr14),
-        "_stock_preopen_profile": preopen_profile(hist_strat, risk_atr14),
+        "_stock_preopen_profile": {**preopen_profile(hist_strat, risk_atr14),
+                                   "pattern": stock_daily_pattern(hist_strat, risk_atr14, STOCK_PREOPEN_RULES)},
         "_quote_bid": live_quote_bid, "_quote_ask": live_quote_ask, "_quote_time": live_quote_time,
         "_stock_history_source": source_used,
         "_data_as_of": live_quote_time or pd.Timestamp(hist.index[-1]).strftime('%Y/%m/%d'),
@@ -22709,7 +22710,7 @@ def stock_preopen_reference(row, expected_day, direction_choice, trial_price, co
     side = '觀望'
     profile = row.get('_stock_preopen_profile')
     profile = profile if isinstance(profile, dict) else {}
-    details = {key: value for key, value in profile.items() if key != 'bars'}
+    details = {key: value for key, value in profile.items() if key not in ('bars', 'pattern')}
     if turnover is not None:
         details['週轉率(%)'] = turnover
     result = {'策略類型': '未建立', '評估階段': '盤前參考', '方向': side,
@@ -22738,6 +22739,7 @@ def stock_preopen_reference(row, expected_day, direction_choice, trial_price, co
             if trial is not None and (not setup or 'entry' not in setup):
                 setup = stock_pattern_plan(daily, side, trial, reference=True)
             if trial is None:
+                daily['_stock_daily_pattern'] = profile.get('pattern', daily.get('_stock_daily_pattern'))
                 setup = stock_pattern_plan(daily, side, reference=True, costs=config['costs'], preopen=STOCK_PREOPEN_RULES)
             if not setup or 'entry' not in setup:
                 reason = '跳空觀察，等待開盤確認' if setup else '價格區間或型態不足'
