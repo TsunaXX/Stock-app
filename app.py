@@ -23885,7 +23885,9 @@ def render_model_tracking_room():
                            '建立時間':r.get('來源時間'), '代碼':r.get('商品鍵')}
                           for r in tracker.diagnostics(period[0].isoformat(),period[1].isoformat())]
     option_records = records + diagnostic_options
-    version_labels = model_version_display_labels(option_records)
+    version_labels = model_version_display_labels([row for row in option_records if not row.get('預判分級')])
+    version_labels.update({('stock', row['策略版本']): row['策略版本']
+                           for row in diagnostic_options if row.get('預判分級')})
 
     def display_records(source_records, labels=None):
         labels = labels or version_labels
