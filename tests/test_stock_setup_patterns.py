@@ -173,6 +173,11 @@ def test_preopen_records_only_diagnostics_and_checks_later_completed_candles(tmp
     assert report[0]['候選預判率(%)'] == report[0]['進場點位觸及率(%)'] == 100
     assert report[0]['停利點位觸及率(%)'] == 0 and report[0]['盤中監控樣本'] == 0
     assert warnings[0]['標示'] == '振幅不足'
+    trade = {'交易日': '2026-12-04', '商品鍵': '6199', '市場': '股票', '策略': '當沖',
+             '狀態': '已平倉', '識別版本': 2, '同步確認': True, '模擬進場價': 100, '模擬損益': '150.00'}
+    cohort = preopen_report(rows, [trade, {**trade, '資料缺口': True}], rows)[0][0]
+    assert cohort['完整交易數'] == 1 and cohort['完整交易淨損益'] == 150
+    assert cohort['完整交易勝率(%)'] == cohort['盤中記錄進場率(%)'] == 100
     assert not tracker.records() and not tracker.entry_permissions
 
 

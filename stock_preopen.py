@@ -3,6 +3,8 @@ from collections import Counter, defaultdict
 
 import pandas as pd
 
+from model_tracking import number
+
 
 def preopen_profile(history, atr):
     daily = history.tail(10)
@@ -71,9 +73,10 @@ def preopen_report(opening, records, diagnostics):
         scores = Counter(row['預判分級'] for row in rows)
         measured = [row for row in rows if row.get('進場點位觸及') is not None]
         monitored = [row for row in rows if key(row) in observed or key(row) in trades]
-        outcomes = [trade for row in monitored for trade in trades[key(row)]
+        outcomes = [pnl for row in monitored for trade in trades[key(row)]
                     if trade.get('狀態') == '已平倉' and not trade.get('資料缺口')
-                    and (trade.get('識別版本') != 2 or trade.get('同步確認')) and trade.get('模擬損益') is not None]
+                    and (trade.get('識別版本') != 2 or trade.get('同步確認'))
+                    and (pnl := number(trade.get('模擬損益'))) is not None]
         return {'盤前版本': version, '分組': group, '評估數': len(rows),
                 '有效預判數': scores['開盤參考'], '有效預判率(%)': percent(scores['開盤參考'], len(rows)),
                 '候選預判數': scores['候選預判'], '候選預判率(%)': percent(scores['候選預判'], len(rows)),
@@ -84,8 +87,8 @@ def preopen_report(opening, records, diagnostics):
                 '盤中放行率(%)': percent(sum(key(row) in released or any(t.get('模擬進場價') is not None for t in trades[key(row)])
                                          for row in monitored), len(monitored)),
                 '盤中記錄進場率(%)': percent(sum(any(t.get('模擬進場價') is not None for t in trades[key(row)]) for row in monitored), len(monitored)),
-                '完整交易數': len(outcomes), '完整交易勝率(%)': percent(sum(t['模擬損益'] > 0 for t in outcomes), len(outcomes)),
-                '完整交易淨損益': sum(t['模擬損益'] for t in outcomes)}
+                '完整交易數': len(outcomes), '完整交易勝率(%)': percent(sum(pnl > 0 for pnl in outcomes), len(outcomes)),
+                '完整交易淨損益': sum(outcomes)}
 
     versions = defaultdict(list)
     for row in opening:
