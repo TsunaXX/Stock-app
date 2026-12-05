@@ -1991,11 +1991,12 @@ class ModelTracker:
                    '計畫類型':quote.get('計畫類型'), '診斷範圍':scope, '進場許可':'有效' if quote.get('進場品質許可') else '未放行',
                    '來源時間':quote['來源時間'], '狀態識別':status, '狀態變更次數':counts,
                    '候選計畫數':old.get('候選計畫數',0)+bool(diagnostic.get('候選'))}
-            evidence = {**diagnostic, '交易日':day, '來源時間':quote['來源時間'],
-                        '策略版本':quote.get('策略版本'), '進場許可':row['進場許可']}
-            event_id = hashlib.sha256((day+'|'+scope+'|'+quote['來源時間']+'|'+json.dumps(status,ensure_ascii=False)).encode()).hexdigest()
-            db.execute('INSERT OR IGNORE INTO model_candidate_events VALUES (?,?,?,?)',
-                       (event_id,day,scope,json.dumps(evidence,ensure_ascii=False)))
+            if not quote.get('盤前評估'):
+                evidence = {**diagnostic, '交易日':day, '來源時間':quote['來源時間'],
+                            '策略版本':quote.get('策略版本'), '進場許可':row['進場許可']}
+                event_id = hashlib.sha256((day+'|'+scope+'|'+quote['來源時間']+'|'+json.dumps(status,ensure_ascii=False)).encode()).hexdigest()
+                db.execute('INSERT OR IGNORE INTO model_candidate_events VALUES (?,?,?,?)',
+                           (event_id,day,scope,json.dumps(evidence,ensure_ascii=False)))
             db.execute('INSERT INTO model_diagnostics VALUES (?,?,?) ON CONFLICT(day,scope) DO UPDATE SET body=excluded.body',
                        (day,scope,json.dumps(row,ensure_ascii=False)))
         if quotes and all(quote.get('盤前評估') for quote in quotes.values()):
