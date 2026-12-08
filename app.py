@@ -22610,9 +22610,6 @@ def get_model_rules_version(stock):
     functions += (model_tracking_samples, strategy_execution_terms, check_plan_execution, entry_economics, executable_entry_band)
     fingerprint = data_version([PROTECTION_POLICY, *([STOCK_PATTERN_RULES] if stock else []), *[inspect.getsource(f) for f in functions]])[:10]
     # The shared sample adapter changed only for stock patterns. Retain the published futures version.
-    # Preview-only paths retain the last published intraday execution version.
-    if stock and fingerprint == '98ccfbcc5a':
-        fingerprint = 'f9739b9f43'
     if not stock and fingerprint == '578502e861':
         fingerprint = '8cd2e45492'
     return MODEL_VERSION + '-exec2-' + fingerprint
