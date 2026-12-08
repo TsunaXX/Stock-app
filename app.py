@@ -24421,6 +24421,122 @@ def refresh_daytrade_metrics_for_codes(stock_data, sj_logged_in=False, sj_api=No
     refreshed, quote_count = refresh_stock_quotes_for_codes(refreshed, sj_logged_in, sj_api, snapshot_map=snapshot_map)
     return refreshed, updated_count, quote_count
 
+# Initialize the sync worker before top-level stock saves can enqueue work.
+@st.cache_resource
+def get_postclose_worker():
+    # At most one maintenance job per process; no unbounded queue across tabs/devices.
+    return {'executor': ThreadPoolExecutor(max_workers=1), 'slot': threading.BoundedSemaphore(1)}
+
+
+def run_postclose_job(worker, function, *args):
+    try:
+        return function(*args)
+    finally:
+        worker['slot'].release()
+
+
+def merge_postclose_scope(remote, local, asset):
+    """Merge rankings/risk and timestamped query edits independently."""
+    remote = remote if isinstance(remote, dict) else {}
+    merged = dict(remote or local)
+    first, second = remote.get('strategy_ranking_snapshots', {}), local.get('strategy_ranking_snapshots', {})
+    merged['strategy_ranking_snapshots'] = {
+        key: _newer_timestamped_state(first.get(key), second.get(key)) for key in set(first) | set(second)
+    }
+    if asset == 'stock':
+        if isinstance(local.get('stock_data'), list):
+            selected, _ = _prefer_newer_cache_payload(remote, local)
+            if selected is local or not isinstance(remote.get('stock_data'), list):
+                for key in ('stock_data', 'stock_data_updated_at', 'ignored_stocks', 'saved_notes', 'cached_notes'):
+                    if key in local:
+                        merged[key] = local[key]
+        merged.update(merge_stock_preferences(remote, local))
+        merged['quick_search_state'] = _newer_timestamped_state(
+            remote.get('quick_search_state'), local.get('quick_search_state'),
+        )
+        old, new = remote.get('market_risk_data', {}), local.get('market_risk_data', {})
+        selected = _newer_timestamped_state(
+            {**old, 'updated_at': old.get('last_attempt') or old.get('updated')},
+            {**new, 'updated_at': new.get('last_attempt') or new.get('updated')},
+        )
+        if new.get('errors') and selected.get('updated_at') == (new.get('last_attempt') or new.get('updated')):
+            selected = merge_market_risk_refresh(
+                old, new.get('attention'), new.get('disposition'), new.get('disposition_tomorrow'),
+                new['errors'], market_by_code=new.get('market_by_code'), attempted_at=new.get('last_attempt'),
+            )
+        merged['market_risk_data'] = selected
+    elif asset == 'futures':
+        selection = _prefer_futures_state_section(remote, local, 'selection_updated_at')
+        for key in ('manual', 'ignored', 'selection_updated_at'):
+            if key in selection:
+                merged[key] = selection[key]
+    merged.pop('postclose_sync_pending', None)
+    merged['updated_at'] = pd.Timestamp.now(tz='Asia/Taipei').isoformat()
+    return merged
+
+
+def sync_postclose_scopes(cloud_url, assets):
+    """Persist outside the UI, merging the latest file and remote scope first."""
+    completed = []
+    for asset in assets:
+        path, scope = ((STOCK_STRATEGY_CACHE_FILE, GOOGLE_SCOPE_STOCK) if asset == 'stock'
+                       else (FUTURES_STATE_CACHE_FILE, GOOGLE_SCOPE_FUTURES))
+        # An edit arriving during the first write gets one immediate follow-up.
+        for _ in range(2):
+            with get_data_cache_sync_lock():
+                with _RUNTIME_FILE_LOCK:
+                    with open(path, encoding='utf-8') as file:
+                        local = json.load(file)
+                remote, error = _fetch_remote_scope(cloud_url, scope, timeout=8)
+                if error:
+                    break
+                merged = merge_postclose_scope(remote, local, asset)
+                ok, _ = _save_remote_scope(cloud_url, scope, merged,
+                                          updated_at=merged.get('updated_at'), timeout=8, verify=True)
+                if ok:
+                    with _RUNTIME_FILE_LOCK:
+                        with open(path, encoding='utf-8') as file:
+                            latest = json.load(file)
+                        if latest == local:
+                            merged.pop('postclose_sync_pending', None)
+                            _write_json_atomic(path, merged, indent=2)
+                            completed.append(asset)
+                            break
+                if not ok:
+                    break
+    return completed
+
+
+def dispatch_postclose_sync():
+    """Start durable pending saves immediately, without waiting for a page timer."""
+    state = st.session_state.setdefault('_postclose_maintenance', {})
+    sync_task = state.get('sync_task')
+    if sync_task is not None and sync_task.done():
+        state.pop('sync_task')
+        try:
+            completed = sync_task.result()
+        except Exception:
+            completed = []
+        newer_edits = any(state.get('pending_sync', {}).get(asset) != version
+                          for asset, version in state.get('sync_versions', {}).items())
+        state['sync_retry_at'] = 0 if newer_edits or set(completed) == set(state.get('sync_versions', {})) else time.monotonic() + 900
+        for asset in completed:
+            if state.get('sync_versions', {}).get(asset) == state.get('pending_sync', {}).get(asset):
+                state['pending_sync'].pop(asset, None)
+                key = '_data_cache_sync_status' if asset == 'stock' else '_futures_cloud_save_status'
+                st.session_state[key] = 'ok'
+                if asset == 'stock':
+                    st.session_state['_shared_preference_sync_status'] = 'ok'
+    if state.get('pending_sync') and not state.get('sync_task') and time.monotonic() >= state.get('sync_retry_at', 0):
+        worker = get_postclose_worker()
+        if worker['slot'].acquire(blocking=False):
+            state['sync_versions'] = dict(state['pending_sync'])
+            state['sync_task'] = worker['executor'].submit(
+                run_postclose_job, worker, sync_postclose_scopes, get_app_secret('gsheet_api_url'),
+                list(state['pending_sync']),
+            )
+
+
 # ==========================================
 # 處理待加回的忽略股票 (防止 NameError & 提速)
 # ==========================================
@@ -25495,91 +25611,6 @@ def build_postclose_job(row_sets, target, need_turnover, need_risk, previous_ris
     return result
 
 
-@st.cache_resource
-def get_postclose_worker():
-    # At most one maintenance job per process; no unbounded queue across tabs/devices.
-    return {'executor': ThreadPoolExecutor(max_workers=1), 'slot': threading.BoundedSemaphore(1)}
-
-
-def run_postclose_job(worker, function, *args):
-    try:
-        return function(*args)
-    finally:
-        worker['slot'].release()
-
-
-def merge_postclose_scope(remote, local, asset):
-    """Merge rankings/risk and timestamped query edits independently."""
-    remote = remote if isinstance(remote, dict) else {}
-    merged = dict(remote or local)
-    first, second = remote.get('strategy_ranking_snapshots', {}), local.get('strategy_ranking_snapshots', {})
-    merged['strategy_ranking_snapshots'] = {
-        key: _newer_timestamped_state(first.get(key), second.get(key)) for key in set(first) | set(second)
-    }
-    if asset == 'stock':
-        if isinstance(local.get('stock_data'), list):
-            selected, _ = _prefer_newer_cache_payload(remote, local)
-            if selected is local or not isinstance(remote.get('stock_data'), list):
-                for key in ('stock_data', 'stock_data_updated_at', 'ignored_stocks', 'saved_notes', 'cached_notes'):
-                    if key in local:
-                        merged[key] = local[key]
-        merged.update(merge_stock_preferences(remote, local))
-        merged['quick_search_state'] = _newer_timestamped_state(
-            remote.get('quick_search_state'), local.get('quick_search_state'),
-        )
-        old, new = remote.get('market_risk_data', {}), local.get('market_risk_data', {})
-        selected = _newer_timestamped_state(
-            {**old, 'updated_at': old.get('last_attempt') or old.get('updated')},
-            {**new, 'updated_at': new.get('last_attempt') or new.get('updated')},
-        )
-        if new.get('errors') and selected.get('updated_at') == (new.get('last_attempt') or new.get('updated')):
-            selected = merge_market_risk_refresh(
-                old, new.get('attention'), new.get('disposition'), new.get('disposition_tomorrow'),
-                new['errors'], market_by_code=new.get('market_by_code'), attempted_at=new.get('last_attempt'),
-            )
-        merged['market_risk_data'] = selected
-    elif asset == 'futures':
-        selection = _prefer_futures_state_section(remote, local, 'selection_updated_at')
-        for key in ('manual', 'ignored', 'selection_updated_at'):
-            if key in selection:
-                merged[key] = selection[key]
-    merged.pop('postclose_sync_pending', None)
-    merged['updated_at'] = pd.Timestamp.now(tz='Asia/Taipei').isoformat()
-    return merged
-
-
-def sync_postclose_scopes(cloud_url, assets):
-    """Persist outside the UI, merging the latest file and remote scope first."""
-    completed = []
-    for asset in assets:
-        path, scope = ((STOCK_STRATEGY_CACHE_FILE, GOOGLE_SCOPE_STOCK) if asset == 'stock'
-                       else (FUTURES_STATE_CACHE_FILE, GOOGLE_SCOPE_FUTURES))
-        # An edit arriving during the first write gets one immediate follow-up.
-        for _ in range(2):
-            with get_data_cache_sync_lock():
-                with _RUNTIME_FILE_LOCK:
-                    with open(path, encoding='utf-8') as file:
-                        local = json.load(file)
-                remote, error = _fetch_remote_scope(cloud_url, scope, timeout=8)
-                if error:
-                    break
-                merged = merge_postclose_scope(remote, local, asset)
-                ok, _ = _save_remote_scope(cloud_url, scope, merged,
-                                          updated_at=merged.get('updated_at'), timeout=8, verify=True)
-                if ok:
-                    with _RUNTIME_FILE_LOCK:
-                        with open(path, encoding='utf-8') as file:
-                            latest = json.load(file)
-                        if latest == local:
-                            merged.pop('postclose_sync_pending', None)
-                            _write_json_atomic(path, merged, indent=2)
-                            completed.append(asset)
-                            break
-                if not ok:
-                    break
-    return completed
-
-
 def supplement_frozen_stock_rankings(current, state):
     """Only add missing symbols from the same completed date, through the existing worker."""
     if is_market_closed_func(current.date()) or not dt_time(8, 30) <= current.time() < dt_time(21):
@@ -25718,36 +25749,6 @@ def restore_stock_quick_search():
         state['query_restore_task'] = worker['executor'].submit(
             run_postclose_job, worker, _fetch_remote_scope, cloud_url, GOOGLE_SCOPE_STOCK, 15,
         )
-
-def dispatch_postclose_sync():
-    """Start durable pending saves immediately, without waiting for a page timer."""
-    state = st.session_state.setdefault('_postclose_maintenance', {})
-    sync_task = state.get('sync_task')
-    if sync_task is not None and sync_task.done():
-        state.pop('sync_task')
-        try:
-            completed = sync_task.result()
-        except Exception:
-            completed = []
-        newer_edits = any(state.get('pending_sync', {}).get(asset) != version
-                          for asset, version in state.get('sync_versions', {}).items())
-        state['sync_retry_at'] = 0 if newer_edits or set(completed) == set(state.get('sync_versions', {})) else time.monotonic() + 900
-        for asset in completed:
-            if state.get('sync_versions', {}).get(asset) == state.get('pending_sync', {}).get(asset):
-                state['pending_sync'].pop(asset, None)
-                key = '_data_cache_sync_status' if asset == 'stock' else '_futures_cloud_save_status'
-                st.session_state[key] = 'ok'
-                if asset == 'stock':
-                    st.session_state['_shared_preference_sync_status'] = 'ok'
-    if state.get('pending_sync') and not state.get('sync_task') and time.monotonic() >= state.get('sync_retry_at', 0):
-        worker = get_postclose_worker()
-        if worker['slot'].acquire(blocking=False):
-            state['sync_versions'] = dict(state['pending_sync'])
-            state['sync_task'] = worker['executor'].submit(
-                run_postclose_job, worker, sync_postclose_scopes, get_app_secret('gsheet_api_url'),
-                list(state['pending_sync']),
-            )
-
 
 def restore_stock_source():
     """Migrate unlabelled legacy candidates once, using the shared bounded worker."""

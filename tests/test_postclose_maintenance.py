@@ -322,6 +322,21 @@ def test_saved_futures_scope_keeps_contract_month_and_ignores_removed_rows():
              'ignored': ['TMF:202610']}
     assert ns['postclose_futures_seed_rows'](saved)['契約鍵'].tolist() == ['TX:202610']
 
+def test_sync_worker_is_defined_before_pending_unignore_saves_stock_data():
+    import ast
+    from test_core_calculations import APP_PATH
+
+    tree = ast.parse(APP_PATH.read_text(encoding='utf-8'))
+    restore_ignored = next(
+        node for node in tree.body
+        if isinstance(node, ast.If) and "'pending_unignore'" in ast.unparse(node.test)
+    )
+    definitions = {node.name: node.lineno for node in tree.body if isinstance(node, ast.FunctionDef)}
+    for function in ('dispatch_postclose_sync', 'get_postclose_worker', 'run_postclose_job',
+                     'sync_postclose_scopes', 'merge_postclose_scope'):
+        assert definitions[function] < restore_ignored.lineno, function
+
+
 def test_maintenance_fragment_does_not_block_controls_while_worker_waits():
     import ast
     from test_core_calculations import APP_PATH
