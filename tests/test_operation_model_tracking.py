@@ -651,3 +651,40 @@ def test_short_wave_operability_export_keeps_original_event_and_plan_sheets(tmp_
     book = load_workbook(io.BytesIO(excel_report(tracker.records())), read_only=True)
     assert {'短波可操作性', '事件', '原始計畫'}.issubset(book.sheetnames)
     assert len(list(book['事件'].values)) > 1
+
+
+def test_short_wave_ema_aligned_pullback_brings_trigger_closer():
+    import threading
+
+    ns = load_app_symbols('get_cached_short_wave_plan')
+    cache, lock = {'short_wave': {}}, threading.Lock()
+    ns['get_shared_market_data_cache'] = lambda: (cache, lock)
+    for direction, sign in [('偏多', 1), ('偏空', -1)]:
+        plan = {'entry': 1000, 'stop': 1000 - sign * 30, 'target': 1000 + sign * 60,
+                'ema_fast': 1000 - sign * 15, 'ema_slow': 1000 - sign * 20,
+                'atr': 60, 'risk': 30, 'latest': 1000 - sign * 8, 'momentum_ready': False}
+        ns['calculate_short_wave_plan'] = lambda *a, **k: dict(plan)
+        out = ns['get_cached_short_wave_plan'](object(), direction, precise=True)
+        assert out['entry'] == 1000 - sign * 9 and out['momentum_ready']
+        assert abs(out['entry'] - out['stop']) == 30 and out['target'] == plan['target']
+        plan['ema_slow'] = plan['ema_fast'] + sign
+        out = ns['get_cached_short_wave_plan'](object(), direction, max_age_seconds=-1, precise=True)
+        assert out['entry'] == 1000 and not out['momentum_ready']
+        out = ns['get_cached_short_wave_plan'](object(), direction, precise=False)
+        assert out['entry'] == 1000
+
+
+def test_short_wave_compact_summary_colors_the_signed_distance():
+    from types import SimpleNamespace
+
+    ns = load_app_symbols('render_short_wave_status', '_safe_number', '_as_float')
+    lines = []
+    ns['st'] = SimpleNamespace(session_state={}, markdown=lambda value, **kw: lines.append(value))
+    row = {'代碼': 'TMFL6', '原始計畫ID': 'id' * 32, '方向': '偏空', '短波鎖定': True,
+           '進場價': 39059, '狀態': '等待進場'}
+    for price, delta, color in [(39089, '+30', '#ff7373'), (39029, '-30', '#55d6a8')]:
+        # For the crossed sample, return no additional quality warning.
+        ns['entry_quality_reason'] = lambda *a: ''
+        ns['render_short_wave_status']({'confirmed': 1}, {'fresh': True, 'live_price': price}, row)
+        assert '沿用' in lines[-1] and '今日模型' in lines[-1] and '待進場 39,059' in lines[-1]
+        assert f"color:{color}'>{delta}</strong>" in lines[-1]
