@@ -5557,13 +5557,26 @@ def get_cached_short_wave_plan(api, direction, max_age_seconds=8, precise=False)
     """Reuse the 5-minute calculation briefly so one refresh does not reload all bars."""
     shared, cache_lock = get_shared_market_data_cache()
     cache = shared['short_wave']
-    cache_key = (direction, id(api) if api is not None else None, precise)
+    cache_key = (direction, id(api) if api is not None else None, precise, 'ema-pullback-v2')
     with cache_lock:
         cached = cache.get(cache_key)
     now = time.monotonic()
     if cached and now - cached['saved_at'] <= max_age_seconds:
         return dict(cached['value']) if cached['value'] else None
     value = calculate_short_wave_plan(api, direction, precise=precise)
+    if precise and value:
+        sign = 1 if direction == '偏多' else -1
+        fast, slow = value['ema_fast'], value['ema_slow']
+        if sign * (fast - slow) > 0:
+            tolerance = math.floor(value['atr'] * .15)
+            old_entry = value['entry']
+            entry = max(math.ceil(fast), old_entry - tolerance) if sign > 0 else min(math.floor(fast), old_entry + tolerance)
+            if entry != old_entry:
+                reward = abs(value['target'] - entry)
+                threshold = '達到或高於' if sign > 0 else '達到或低於'
+                value.update(entry=entry, stop=value['stop'] + entry - old_entry, reward=reward,
+                             rr=reward / value['risk'], momentum_ready=sign * (value['latest'] - entry) >= 0,
+                             trigger=f'EMA5／EMA10 同向回測，微台逐筆成交須{threshold} {entry:,} 點，仍檢查追價與扣成本風報比。')
     with cache_lock:
         cache.clear()
         cache[cache_key] = {'saved_at': now, 'value': dict(value) if value else None}
@@ -8218,7 +8231,7 @@ def prepare_short_wave_spec(specs, active, snapshot, cursors, enabled):
                 return None
             previous['reset'] = True
     snapshot['short_wave_permission'] = ''
-    return {**draft, '策略版本': draft['策略版本'] + '-短波鎖定1', '短波鎖定': True, '短波管理': True}
+    return {**draft, '策略版本': draft['策略版本'] + '-短波鎖定2', '短波鎖定': True, '短波管理': True}
 
 
 def refresh_index_background_history(api, seed_data):
@@ -8425,11 +8438,18 @@ def render_short_wave_status(summary, snapshot, current):
                     st.toast(message + f"｜計畫 {identity[:10]}", icon='🔔')
     while len(notices) > 128:
         notices.pop(next(iter(notices)))
+    status = html.escape(permission or '觀察點位｜待發布短波模型計畫')
     if current and current.get('短波鎖定'):
-        identity = current['原始計畫ID'][:10]
+        identity = html.escape(current['原始計畫ID'][:10])
         price = _safe_number(snapshot.get('live_price'))
-        distance = f"｜即時 {price:,.0f} 點｜距進場 {price - current['進場價']:+,.0f} 點" if price is not None else ''
+        distance = ''
+        if price is not None:
+            delta = price - current['進場價']
+            color = '#ff7373' if delta > 0 else '#55d6a8' if delta < 0 else 'inherit'
+            delta_text = f'{delta:+,.0f}' if delta else '0'
+            distance = f"｜現 {price:,.0f}｜差 <strong style='color:{color}'>{delta_text}</strong>"
         side = '多' if current['方向'] == '偏多' else '空'
+        side_color = '#ff7373' if side == '多' else '#55d6a8'
         reason = current.get('訊號失效原因') if current.get('狀態') == '訊號失效' else permission
         state, detail = ('待進場', '')
         if current.get('模擬進場價') is not None and current.get('狀態') != '已平倉':
@@ -8441,7 +8461,8 @@ def render_short_wave_status(summary, snapshot, current):
             detail = f"（{current.get('出場原因', '已結案')}）"
         elif current.get('狀態') == '訊號失效':
             state = '取消進場'
-        st.caption(f"{current['代碼']} 微台 短波5分K｜{side}｜{state} {current['進場價']:,.0f} 點{detail}｜計畫 {identity}{distance}")
+        status = (f"沿用｜{html.escape(str(current['代碼']))} 微台 <strong style='color:{side_color}'>{side}</strong>"
+                  f"｜{state} {current['進場價']:,.0f}{html.escape(detail)}｜計畫 {identity}{distance}")
         if current.get('提醒觸發價') is not None:
             display = '已結束' if current.get('進場許可終止時間') or not fresh else '已觸發'
             st.caption(f"手動進場提醒（{display}）｜原點位 {current['進場價']:,.0f}｜觸發價 {current['提醒觸發價']:,.0f} 點")
@@ -8450,9 +8471,13 @@ def render_short_wave_status(summary, snapshot, current):
                 reason = entry_quality_reason(current, price)
         if reason or not fresh:
             st.caption(reason or '等待最新串流')
-    else:
-        st.caption(permission or '觀察點位｜待發布短波模型計畫')
-    st.caption(f"今日模型｜確認進場 {summary.get('confirmed', 0)}｜有效交易 {summary.get('valid', 0)}｜持倉 {summary.get('open', 0)}｜缺口 {summary.get('gaps', 0)}")
+    st.markdown(
+        "<div style='white-space:nowrap;overflow-x:auto;font-size:.78rem;color:#cbd5e1'>"
+        f"{status}　<span style='color:#67e8f9'>今日模型</span> "
+        f"進場 {summary.get('confirmed', 0)}｜有效 {summary.get('valid', 0)}｜"
+        f"持倉 {summary.get('open', 0)}｜缺口 {summary.get('gaps', 0)}</div>",
+        unsafe_allow_html=True,
+    )
     if summary.get('recent'):
         with st.expander('最近三筆短波模型交易'):
             st.dataframe(pd.DataFrame([{
@@ -8621,9 +8646,10 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
             f"#### ⚡ 短波當沖（5 分 K） <span style='font-size:15px;color:{short_color};font-weight:700'>　{short_recommendation}</span>",
             unsafe_allow_html=True,
         )
-        st.caption('沿用已發布的短波計畫。' if recorded_short and lifecycle else '短波沿用已成交的模擬計畫。' if held_short else f"{short_direction_note}。以微台 5 分 K 的 EMA5 與前根收盤設定觸發點。")
         if lifecycle:
             render_short_wave_status(short_summary, snapshot, short_model)
+        else:
+            st.caption('短波沿用已成交的模擬計畫。' if held_short else short_direction_note)
         if short_wave:
             cost_plan = short_model if short_model and (lifecycle or recorded_short) else next((item for item in snapshot.get('model_specs', [])
                                                                 if item['計畫類型'] == '短波5分K'), None)
@@ -28979,12 +29005,24 @@ with tab_fibo:
 
     if active_plan:
         timer_key = 'option_auto_seconds' if option_page else 'index_scenario_seconds'
+        timer_room = 'options' if option_page else 'index'
+        minimum_seconds = 2 if option_page else 1
+        saved_seconds = get_stock_display_settings().get('auto_update_settings', {}).get('values', {}).get(timer_room, {}).get('seconds', 5)
+        if timer_key not in st.session_state:
+            st.session_state[timer_key] = max(minimum_seconds, int(saved_seconds))
         with page:
-            seconds = st.number_input(
-                '自動更新間隔（秒）', 2 if option_page else 1, 300,
-                value=int(st.session_state.get(timer_key + '_saved', 5)), key=timer_key,
-            )
-            st.session_state[timer_key + '_saved'] = seconds
+            def save_operation_seconds():
+                selected = st.session_state.get(timer_key)
+                if selected is None:
+                    return
+                values = get_stock_display_settings().get('auto_update_settings', {}).get('values', {}).copy()
+                values[timer_room] = {'seconds': int(selected)}
+                if not persist_shared_display_setting('auto_update_settings', values, updated_keys=[timer_room]):
+                    st.warning('更新間隔已套用，儲存設定失敗。')
+
+            seconds = st.number_input('自動更新間隔（秒）', minimum_seconds, 300,
+                                      key=timer_key, on_change=save_operation_seconds)
+            seconds = seconds if seconds is not None else max(minimum_seconds, int(saved_seconds))
             interval = intraday_auto_interval('options' if option_page else 'index', True, seconds)
             seed_date = _post_close_target_date()[1]
             @st.fragment(run_every=interval)
