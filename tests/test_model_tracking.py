@@ -864,6 +864,49 @@ def test_concurrent_devices_same_signal_and_different_symbols(tmp_path):
     assert len({r['交易ID'] for r in remote['strategy_signals:202610']['model_trades']})==3
 
 
+
+def test_opening_range_alternative_is_published_before_exact_stock_trigger(tmp_path):
+    ns = real_stock_adapter()
+    ns['stock_pattern_plan'] = lambda *a, **kw: {'kind': '跳空應對型', 'label': '跳空觀察'}
+    ns['stock_pattern_confirmation'] = lambda *a: False
+    rows, config = stock_rows_with_evidence(ns, 1)
+    row = {**rows.iloc[0].to_dict(), '收盤價': 103.9, '_daytrade_close': 103.9,
+           '_stock_daily_pattern': {}, '_daytrade_open': 100, '_daytrade_open_confirmed': True,
+           '_daytrade_or_high': 104, '_daytrade_or_low': 96, '_daytrade_vwap': 100,
+           '_daytrade_volume_ratio': .85, '_daytrade_recent_volume_ratio': 1.2,
+           '_daytrade_guard_ready': True, '_ma5': 101, '_risk_ma20': 101,
+           '當日漲停價': 115, '當日跌停價': 85}
+    config = {**config, 'rules_version': 'V1.2-exec2-test',
+              'costs': {**DEFAULT_COSTS, 'slippage_ticks': 0}}
+    # A fresh quote below the trigger can publish a waiting plan, but cannot fill it.
+    buffer = ns['_stream_state'](None)['model_tick_buffers']['2330']
+    first = {**buffer[-1], '價格': row['收盤價']}
+    buffer.clear()
+    buffer.append(first)
+    sample = ns['model_tracking_samples']
+    signals, quotes = sample(pd.DataFrame([row]), True, '當沖', '多', config, 5, object())
+    assert len(signals) == 1 and signals[0]['進場價'] == 104.5
+    assert signals[0]['策略情境'] == '開盤區間替代'
+    tracker = ModelTracker(tmp_path / 'opening-range.sqlite', start=False)
+    tracker.process(signals, quotes)
+    assert tracker.records()[0]['狀態'] == '等待進場'
+    source = (pd.Timestamp(first['來源時間']) + pd.Timedelta(milliseconds=20)).isoformat()
+    hit = {**first, '來源時間': source, '價格': 104.5, '序號': 2}
+    buffer.append(hit)
+    row.update({'收盤價': 104.5, '_daytrade_close': 104.5, '_quote_time': source})
+    # The clock needs to be beyond the new quote's timestamp.
+    prior_clock = ns['datetime']
+    class AfterHit(prior_clock):
+        @classmethod
+        def now(cls, tz=None):
+            return pd.Timestamp(source).tz_convert(tz).to_pydatetime() + pd.Timedelta(milliseconds=20)
+    ns['datetime'] = AfterHit
+    signals, quotes = sample(pd.DataFrame([row]), True, '當沖', '多', config, 5, object())
+    assert len(signals) == 1 and quotes['股票|2330']['進場品質許可']
+    tracker.process(signals, quotes)
+    assert tracker.records()[0]['模擬進場價'] == 104.5
+
+
 def test_old_backend_preserves_pending_without_writing(tmp_path):
     tracker=ModelTracker(tmp_path/'old-backend.sqlite','fake',start=False)
     tracker.process([signal()],{'股票|2330':quote(100)})

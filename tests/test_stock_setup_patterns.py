@@ -229,3 +229,38 @@ def test_stock_preopen_shared_view_reuses_daily_result_and_hands_off_at_open(pat
     main.at[0, '_strategy_data_as_of'] = '2026/12/04'
     apply(main, True, '當沖', room='stock')
     assert calls[-1] is None and submissions[-1]['股票|6199']['交易日'] == '2026-12-07'
+
+
+@pytest.mark.parametrize('side, close, entry, ma5', [
+    ('多頭', 103.9, 104.5, 101),
+    ('空頭', 96.2, 95.9, 99),
+])
+def test_completed_opening_range_releases_an_alternative_without_relaxing_risk(patterns, monkeypatch, side, close, entry, ma5):
+    monkeypatch.setitem(patterns, 'stock_pattern_plan', lambda *a, **kw: {'kind': '跳空應對型', 'label': '跳空觀察'})
+    row = base(代號='2330', 收盤價=close, _daytrade_phase='開盤區間完成', _daytrade_open_confirmed=True,
+               _daytrade_open=100, _daytrade_close=close, _daytrade_vwap=100,
+               _daytrade_or_high=104, _daytrade_or_low=96, _daytrade_confirmation=side,
+               _daytrade_guard_ready=True, _daytrade_volume_ratio=.85, _daytrade_recent_volume_ratio=1.2,
+               _ma5=ma5, _交易日漲停價=115, _交易日跌停價=85)
+    evaluate = patterns['calculate_daytrade_filter_result']
+    allowed = evaluate(row, side)
+    assert allowed['eligible'] and allowed['stock_setup']['entry'] == entry
+    assert allowed['rule'].startswith('觀察：接近') and '同向量能回升' in allowed['rule']
+    costs = {**DEFAULT_COSTS, 'slippage_ticks': 0}
+    build = patterns['build_trade_plan']
+    assert build(row, side, True, allowed, costs)['valid']
+    hit = {**row, '_daytrade_close': entry}
+    assert evaluate(hit, side)['rule'].startswith('觸發：開盤區間替代')
+    assert build(hit, side, True, evaluate(hit, side), costs)['valid']
+    assert not build(hit, side, True, evaluate(hit, side), {**costs, 'slippage_ticks': 25})['valid']
+    limited = {**row, '_交易日漲停價': 105, '_交易日跌停價': 95}
+    assert not build(limited, side, True, evaluate(limited, side), costs)['valid']
+    assert not evaluate(row, side, disposition_codes=['2330'])['eligible']
+    for overrides in (
+        {'_daytrade_phase': '開盤形成中'}, {'_daytrade_open_confirmed': False},
+        {'_daytrade_confirmation': ''}, {'_daytrade_guard_reason': '均價反覆穿越'},
+        {'_daytrade_close': 101 if side == '多頭' else 99},
+        {'_daytrade_volume_ratio': .79}, {'_daytrade_recent_volume_ratio': 1.09},
+        {'_ma5': 105 if side == '多頭' else 95}, {'_daytrade_recent_volume_ratio': None},
+    ):
+        assert not evaluate({**row, **overrides}, side)['eligible']
