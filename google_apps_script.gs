@@ -282,7 +282,14 @@ function saveScopeData_(scope, data, updatedAt, commit, internalArchive) {
   const sheet = getStoreSheet_();
   const rows = getScopeRowMap_(sheet);
   const obsoleteRows = [];
-  const row = appendScopeGeneration_(sheet, rows, obsoleteRows, scope, data, updatedAt, commit, internalArchive);
+  const values = [];
+  prepareScopeGeneration_(sheet, rows, obsoleteRows, values, scope, data, updatedAt, commit, internalArchive);
+  const row = Math.max(sheet.getLastRow() + 1, 2);
+  const capacity = sheet.getMaxRows();
+  const required = row + values.length - 1;
+  if (required > capacity) sheet.insertRowsAfter(capacity, required - capacity);
+  sheet.getRange(row, 1, values.length, HEADER.length).setNumberFormat('@').setValues(values);
+  SpreadsheetApp.flush();
   // A failed cleanup leaves complete generations available for reads.
   if (obsoleteRows.length) {
     try { deleteScopeRows_(sheet, obsoleteRows); } catch (_) {}
@@ -291,7 +298,7 @@ function saveScopeData_(scope, data, updatedAt, commit, internalArchive) {
 }
 
 
-function appendScopeGeneration_(sheet, rows, obsoleteRows, scope, data, updatedAt, commit, internalArchive) {
+function prepareScopeGeneration_(sheet, rows, obsoleteRows, values, scope, data, updatedAt, commit, internalArchive) {
   if (/^strategy_signals:\d{6}$/.test(scope)) {
     if (!Array.isArray(data.model_trades) || data.model_trades.some(function(r) {
       return !r || !/^[a-f0-9]{64}$/.test(r['交易ID'] || '') || typeof r['商品鍵'] !== 'string' || !r['商品鍵'] ||
@@ -346,16 +353,10 @@ function appendScopeGeneration_(sheet, rows, obsoleteRows, scope, data, updatedA
     }
   }
 
-  const row = Math.max(sheet.getLastRow() + 1, 2);
-  const capacity = sheet.getMaxRows();
-  const required = row + chunks.length - 1;
-  if (required > capacity) sheet.insertRowsAfter(capacity, required - capacity);
   const generation = Math.max(Date.now() * 1000, existing ? existing.parts.reduce(function(n,p) {return Math.max(n, p.generation + 1);}, 0) : 0);
-  const values = chunks.map(function(chunk, part) {
-    return [scope, generation + '|' + part + '|' + chunks.length, chunk, incomingUpdatedAt];
+  chunks.forEach(function(chunk, part) {
+    values.push([scope, generation + '|' + part + '|' + chunks.length, chunk, incomingUpdatedAt]);
   });
-  sheet.getRange(row, 1, values.length, HEADER.length).setNumberFormat('@').setValues(values);
-  SpreadsheetApp.flush();
   if (commit) commit.version = String(generation);
   if (existing) existing.rows.forEach(function(row) {obsoleteRows.push(row);});
   if (/^strategy_signals:\d{6}$/.test(scope)) {
@@ -364,11 +365,10 @@ function appendScopeGeneration_(sheet, rows, obsoleteRows, scope, data, updatedA
     versions[month] = String(generation);
     const active = {};
     active[month] = data.model_trades.some(function(r) {return ['等待進場','模擬持倉','監控中斷','資料不足'].indexOf(r['狀態']) >= 0;});
-    // Row indices remain valid until both the month and catalog are committed.
-    appendScopeGeneration_(sheet, rows, obsoleteRows, 'strategy_signals',
+    // Stage the catalog beside the month before writing either generation.
+    prepareScopeGeneration_(sheet, rows, obsoleteRows, values, 'strategy_signals',
       {model_schema: 1, model_months: [month], model_versions: versions, model_active_months: active}, incomingUpdatedAt);
   }
-  return row;
 }
 
 
