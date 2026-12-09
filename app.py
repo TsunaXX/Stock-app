@@ -22984,6 +22984,8 @@ def display_trade_plan_levels(rows, column):
     def display(value):
         if not isinstance(value, str):
             return value
+        if column == '進出場預判':
+            value = re.sub(r'·開盤區間替代|開盤區間替代[｜，]?', '', value)
         labels = {'進': '進', '目': '目', '利': '目', '停': '停', '損': '停', '保': '保'}
         parts = value.split('｜')
         levels = {}
