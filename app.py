@@ -20564,6 +20564,8 @@ def calculate_daytrade_metrics(intraday_df, live_snapshot=None, now_tw=None, int
     return {
         '_daytrade_recent_volume_ratio': recent_ratio,
         '_daytrade_confirmation': confirmation,
+        '_daytrade_first_low': float(completed['Low'].iloc[0]) if recent else None,
+        '_daytrade_first_high': float(completed['High'].iloc[0]) if recent else None,
         '_daytrade_completed_first': float(completed['Close'].iloc[0]) if recent else None,
         '_daytrade_completed_second': float(completed['Close'].iloc[-1]) if recent else None,
         '_daytrade_completed_high': float(completed['High'].max()) if recent else None,
@@ -20818,10 +20820,11 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
         and volume_ratio is not None and 0.8 <= volume_ratio < 1
         and recent_ratio is not None and recent_ratio >= 1.1
     )
+    preview = False
     opening_range_alternative = False
     if (opening_phase == '開盤區間完成' and setup is not None and not range_broken
             and row.get('_daytrade_open_confirmed') == True and opening_high > opening_low
-            and vwap_aligned and row.get('_daytrade_confirmation') == direction):
+            and vwap_aligned):
         side = 1 if is_long else -1
         edge = opening_high if is_long else opening_low
         entry = move_tick(edge, side)
@@ -20829,11 +20832,30 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
         risk = side * (entry - stop)
         # Publish slightly before the edge; the model still needs a tick at the exact entry.
         tick = get_tick_size(entry)
-        if risk > 0 and side * (entry - close) <= max(tick, 0.20 * risk) + 1e-9:
-            setup = {'kind': '盤中開盤區間型', 'label': '開盤區間替代', 'anchor': edge,
-                     'entry': entry, 'stop': stop, 'target': round_to_tick(entry + side * risk * 1.5)}
+        label, kind = '開盤區間替代', '盤中開盤區間型'
+        confirmed = row.get('_daytrade_confirmation') == direction
+        target = round_to_tick(entry + side * risk * 1.5)
+        if confirmed and side * (entry - close) > max(tick, 0.20 * risk):
+            touch = _as_float(row.get('_daytrade_first_low' if is_long else '_daytrade_first_high'))
+            first = _as_float(row.get('_daytrade_completed_first'))
+            second = _as_float(row.get('_daytrade_completed_second'))
+            local_edge = _as_float(row.get('_daytrade_completed_high' if is_long else '_daytrade_completed_low'))
+            extreme = _as_float(row.get('_daytrade_completed_low' if is_long else '_daytrade_completed_high'))
+            if (None not in (touch, first, second, local_edge, extreme)
+                    and side * (touch - vwap) <= 0 and side * (second - first) > 0
+                    and opening_low < extreme < opening_high and opening_low < local_edge < opening_high):
+                edge = local_edge
+                entry, stop = move_tick(edge, side), move_tick(extreme, -side)
+                risk = side * (entry - stop)
+                objective = entry + side * risk * 1.5
+                target = round_to_tick(min(objective, opening_high) if is_long else max(objective, opening_low))
+                label, kind = '盤中回測再啟動', '盤中回測型'
+        if risk > 0 and side * (close - stop) > 0:
+            setup = {'kind': kind, 'label': label, 'anchor': edge, 'entry': entry, 'stop': stop, 'target': target}
             opening_range_alternative = True
-            range_broken, range_score = True, 15
+            range_broken = confirmed and side * (entry - close) <= max(get_tick_size(entry), 0.20 * risk) + 1e-9
+            range_score = 15 if range_broken else 0
+            preview = not range_broken and side * (entry - close) > 0
     if local_breakout or steady_volume:
         volume_score = 12
     elif volume_ratio is None:
@@ -20911,11 +20933,14 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
         eligible = eligible and (local_breakout or steady_volume or (volume_ratio is not None and volume_ratio >= minimum_volume_ratio))
         if eligible:
             if opening_range_alternative and (close < setup['entry'] if is_long else close > setup['entry']):
-                rule = '觀察：接近開盤區間替代進場價，等待突破價成交'
+                rule = f"觀察：接近{setup['label']}進場價，等待突破價成交"
             else:
                 rule = '觸發：' + setup['label'] + '，兩根完整 1 分 K 同向確認'
         elif range_broken and volume_ratio is None and not local_breakout and rule.startswith('觸發'):
             rule = '觀察：等待盤中量能確認'
+    preview = preview and not risk_blocked and not guard_reason and row.get('_daytrade_guard_ready') is not False
+    if preview:
+        rule = '觀察：' + setup['label'] + ('，等待兩根同向分 K' if confirmation_missing else '，等待接近觸發價')
     if eligible and local_breakout:
         rule += f'｜近5分放量 {recent_ratio:.2f}倍'
     elif eligible and steady_volume:
@@ -20923,6 +20948,7 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
     data_source = str(row.get('_daytrade_source', '—'))
     return {
         'score': score, 'rule': rule, 'eligible': eligible, 'stock_setup': setup,
+        'preview_only': preview,
         'breakout_high': breakout_high, 'breakout_low': breakout_low,
         'vwap_status': (
             '偏多：站上 VWAP' if close > vwap
@@ -21152,6 +21178,12 @@ def build_trade_plan(row, direction, is_daytrade_mode, filter_result, costs=None
     return _format_plan(entry, stop, target, '次日開盤跌破昨低後再觀察進場')
 
 def build_guarded_stock_trade_plan(row, direction, is_daytrade, result, costs=None, room='stock'):
+    if is_daytrade and result.get('preview_only') and not bool(row.get('_data_stale', False)):
+        candidate = build_trade_plan(row, direction, True, {**result, 'eligible': True}, costs)
+        if candidate['valid']:
+            label = '多·待突破' if direction == '多頭' else '空·待跌破'
+            return {**candidate, 'valid': False, 'tracking_only': True,
+                    'summary': label + '｜' + candidate['summary'] + '｜保 —'}
     plan = build_trade_plan(row, direction, is_daytrade, result, costs)
     if not is_daytrade:
         return plan
@@ -23070,7 +23102,7 @@ def apply_model_protection(rows, stock, mode, room=None):
             levels = parse_trade_plan_numbers(candidate)
             direction = row.get('_系統方向') if stock else row.get('方向')
             side = '多' if direction in ('多頭','偏多') else ('空' if direction in ('空頭','偏空') else '')
-            pattern_label = next((label for label in ('開盤區間替代', '回測', '區間', '跳空延續', '跳空回測', '缺口回補')
+            pattern_label = next((label for label in ('盤中回測再啟動', '開盤區間替代', '回測', '區間', '跳空延續', '跳空回測', '缺口回補')
                                   if re.search(r'(?:^|｜)' + re.escape(label) + r'｜', probe)),
                                  '突破' if isinstance(row.get('_stock_daily_pattern'), dict) else '') if stock and mode == '當沖' else ''
             title = '·'.join(part for part in (side, pattern_label, '待進場') if part)
@@ -26948,6 +26980,7 @@ if tab1.open and stock_strategy_tab.open:
                             if not daily_risk['eligible']:
                                 result['eligible'] = False
                                 if result['rule'].startswith('觸發：'):
+                                    result['preview_only'] = False
                                     result['rule'] = f"不交易：盤前門檻未通過（{daily_risk['rule']}）"
                             df_display.at[i, '風險'] = daily_risk['risk']
                             df_display.at[i, 'VWAP 狀態'] = result['vwap_status']
@@ -27613,6 +27646,7 @@ if tab1.open and stock_strategy_tab.open:
                                     if not daily_risk['eligible']:
                                         result['eligible'] = False
                                         if result['rule'].startswith('觸發：'):
+                                            result['preview_only'] = False
                                             result['rule'] = f"不交易：盤前門檻未通過（{daily_risk['rule']}）"
                                     df_indep.at[i, '風險'] = daily_risk['risk']
                                     df_indep.at[i, 'VWAP 狀態'] = result['vwap_status']

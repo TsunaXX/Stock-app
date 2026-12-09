@@ -865,7 +865,8 @@ def test_concurrent_devices_same_signal_and_different_symbols(tmp_path):
 
 
 
-def test_opening_range_alternative_is_published_before_exact_stock_trigger(tmp_path):
+@pytest.mark.parametrize('reclaim', [False, True])
+def test_opening_range_alternative_is_published_before_exact_stock_trigger(tmp_path, reclaim):
     ns = real_stock_adapter()
     ns['stock_pattern_plan'] = lambda *a, **kw: {'kind': '跳空應對型', 'label': '跳空觀察'}
     ns['stock_pattern_confirmation'] = lambda *a: False
@@ -876,6 +877,13 @@ def test_opening_range_alternative_is_published_before_exact_stock_trigger(tmp_p
            '_daytrade_volume_ratio': .85, '_daytrade_recent_volume_ratio': 1.2,
            '_daytrade_guard_ready': True, '_ma5': 101, '_risk_ma20': 101,
            '當日漲停價': 115, '當日跌停價': 85}
+    trigger = 104.5
+    scenario = '開盤區間替代'
+    if reclaim:
+        row.update(收盤價=101.4, _daytrade_close=101.4, _daytrade_completed_first=100.5,
+                   _daytrade_completed_second=101, _daytrade_first_low=99.9,
+                   _daytrade_completed_low=99.9, _daytrade_completed_high=101)
+        trigger, scenario = 101.5, '盤中回測再啟動'
     config = {**config, 'rules_version': 'V1.2-exec2-test',
               'costs': {**DEFAULT_COSTS, 'slippage_ticks': 0}}
     # A fresh quote below the trigger can publish a waiting plan, but cannot fill it.
@@ -884,16 +892,19 @@ def test_opening_range_alternative_is_published_before_exact_stock_trigger(tmp_p
     buffer.clear()
     buffer.append(first)
     sample = ns['model_tracking_samples']
+    early = {**row, '_daytrade_close': 101, '收盤價': 101, '_daytrade_confirmation': ''}
+    preview_signals, preview_quotes = sample(pd.DataFrame([early]), True, '當沖', '多', config, 5, object())
+    assert not preview_signals and not preview_quotes['股票|2330']['進場品質許可']
     signals, quotes = sample(pd.DataFrame([row]), True, '當沖', '多', config, 5, object())
-    assert len(signals) == 1 and signals[0]['進場價'] == 104.5
-    assert signals[0]['策略情境'] == '開盤區間替代'
+    assert len(signals) == 1 and signals[0]['進場價'] == trigger
+    assert signals[0]['策略情境'] == scenario
     tracker = ModelTracker(tmp_path / 'opening-range.sqlite', start=False)
     tracker.process(signals, quotes)
     assert tracker.records()[0]['狀態'] == '等待進場'
     source = (pd.Timestamp(first['來源時間']) + pd.Timedelta(milliseconds=20)).isoformat()
-    hit = {**first, '來源時間': source, '價格': 104.5, '序號': 2}
+    hit = {**first, '來源時間': source, '價格': trigger, '序號': 2}
     buffer.append(hit)
-    row.update({'收盤價': 104.5, '_daytrade_close': 104.5, '_quote_time': source})
+    row.update({'收盤價': trigger, '_daytrade_close': trigger, '_quote_time': source})
     # The clock needs to be beyond the new quote's timestamp.
     prior_clock = ns['datetime']
     class AfterHit(prior_clock):
@@ -904,7 +915,7 @@ def test_opening_range_alternative_is_published_before_exact_stock_trigger(tmp_p
     signals, quotes = sample(pd.DataFrame([row]), True, '當沖', '多', config, 5, object())
     assert len(signals) == 1 and quotes['股票|2330']['進場品質許可']
     tracker.process(signals, quotes)
-    assert tracker.records()[0]['模擬進場價'] == 104.5
+    assert tracker.records()[0]['模擬進場價'] == trigger
 
 
 def test_old_backend_preserves_pending_without_writing(tmp_path):

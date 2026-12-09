@@ -10,7 +10,7 @@ from stock_preopen import preopen_profile, preopen_report, preopen_risk_labels
 @pytest.fixture(scope='module')
 def patterns():
     symbols = load_app_symbols('stock_pattern_plan', 'stock_pattern_confirmation', 'stock_opening_reference',
-                               'calculate_daytrade_filter_result', 'build_trade_plan', 'get_tick_size',
+                               'calculate_daytrade_filter_result', 'build_guarded_stock_trade_plan', 'build_trade_plan', 'get_tick_size',
                                'move_tick', 'round_to_tick', 'get_taiwan_tick_size', '_safe_number', '_as_float',
                                'STOCK_PREOPEN_RULES', 'stock_preopen_reference', 'calculate_risk_filter_result',
                                '_format_compact_number', '_to_number')
@@ -264,3 +264,21 @@ def test_completed_opening_range_releases_an_alternative_without_relaxing_risk(p
         {'_ma5': 105 if side == '多頭' else 95}, {'_daytrade_recent_volume_ratio': None},
     ):
         assert not evaluate({**row, **overrides}, side)['eligible']
+
+    far = {**row, '_daytrade_close': 101 if side == '多頭' else 99, '_daytrade_confirmation': ''}
+    waiting = evaluate(far, side)
+    assert waiting['preview_only'] and not waiting['eligible']
+    preview = patterns['build_guarded_stock_trade_plan'](far, side, True, waiting, costs)
+    assert preview['tracking_only'] and not preview['valid'] and '待' in preview['summary']
+    assert str(entry) in preview['summary']
+
+    reclaim = {**row, '_daytrade_close': 101.4 if side == '多頭' else 98.6,
+               '_daytrade_completed_first': 100.5 if side == '多頭' else 99.5,
+               '_daytrade_completed_second': 101 if side == '多頭' else 99,
+               '_daytrade_first_low': 99.9, '_daytrade_first_high': 100.5,
+               '_daytrade_completed_low': 99.9 if side == '多頭' else 98.8,
+               '_daytrade_completed_high': 101 if side == '多頭' else 100.5}
+    recovered = evaluate(reclaim, side)
+    assert recovered['eligible'] and recovered['stock_setup']['label'] == '盤中回測再啟動'
+    assert 96 <= recovered['stock_setup']['target'] <= 104
+    assert not evaluate({**reclaim, '_daytrade_confirmation': ''}, side)['eligible']
