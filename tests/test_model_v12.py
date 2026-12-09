@@ -269,10 +269,10 @@ def test_archive_roundtrip_partial_write_and_stale_writer_keep_all_evidence(tmp_
                     {'事件ID':'protect', '時間':row['來源時間'], '狀態':'模擬持倉', '原因':'保利更新', '保利價':101}]
     program = '''const assert=require('node:assert/strict'),crypto=require('node:crypto');
 global.Utilities={DigestAlgorithm:{SHA_256:'sha256'},Charset:{UTF_8:'utf8'},computeDigest:(a,t)=>Array.from(crypto.createHash(a).update(t).digest())};
-const values=[['scope','part','data','updated_at']];let held=false,fail=false;
+const values=[['scope','part','data','updated_at']];let held=false,fail=false;const writes=[];
 const sheet={getLastRow:()=>values.length,getMaxRows:()=>1000,getRange:(r,c,n,w)=>({
 getDisplayValues:()=>Array.from({length:n},(_,i)=>Array.from({length:w},(_,j)=>String((values[r+i-1]||[])[c+j-1]||''))),
-setNumberFormat(){return this;},setValues(rows){assert(held);for(let i=0;i<rows.length;i++){values[r+i-1]=rows[i];if(fail && rows[i][0].startsWith('strategy_events:')){fail=false;throw Error('partial cold write');}}return this;}
+setNumberFormat(){return this;},setValues(rows){assert(held);writes.push(rows.map(row=>row[0]));for(let i=0;i<rows.length;i++){values[r+i-1]=rows[i];if(fail && rows[i][0].startsWith('strategy_events:')){fail=false;throw Error('partial cold write');}}return this;}
 }),deleteRows:(r,n)=>{assert(held);values.splice(r-1,n);}};
 global.SpreadsheetApp={getActiveSpreadsheet:()=>({getSheetByName:()=>sheet}),flush:()=>{}};
 global.LockService={getScriptLock:()=>({waitLock:()=>{assert(!held);held=true;},releaseLock:()=>held=false})};
@@ -280,7 +280,11 @@ global.ContentService={MimeType:{JSON:'json'},createTextOutput:t=>({setMimeType:
 ''' + Path('google_apps_script.gs').read_text(encoding='utf-8') + '\nconst original=' + json.dumps(row, ensure_ascii=False) + ''';
 const scope='strategy_signals:202610', cold='strategy_events:202610';
 const post=(data,action)=>doPost({postData:{contents:JSON.stringify({scope,data,action})}});
-assert(post({model_trades:[original]}).success);
+const first=post({model_trades:[original]});assert(first.success);
+assert.equal(writes.length,1);
+assert(writes[0].filter(name=>name===scope).length>1);
+assert.equal(writes[0].at(-1),'strategy_signals');
+assert.equal(doGet({parameter:{scope:'strategy_signals'}}).data.model_versions['202610'],first.model_version);
 fail=true;assert(!post(null,'archive_model_events').success);
 assert.equal(doGet({parameter:{scope}}).data.model_trades[0]['事件'].length,original['事件'].length);
 assert(post(null,'archive_model_events').success);
