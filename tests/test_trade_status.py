@@ -275,6 +275,9 @@ def test_trade_levels_only_reformat_complete_plans_at_display():
         '進 100｜停 98｜目 105｜保啟≈102',
         '等待｜尚未觸價',
         '等待｜停 98｜目 105',
+        '多·待突破｜開盤區間替代｜進 100｜停 98｜目 105｜保 —',
+        '空·開盤區間替代·待進場｜進 100｜停 102｜目 95｜保 —',
+        '觀望｜開盤區間替代，等待兩根同向分 K',
     ]})
     namespace['display_trade_plan_levels'](frame, '進出場預判')
     assert frame['進出場預判'].tolist() == [
@@ -283,6 +286,9 @@ def test_trade_levels_only_reformat_complete_plans_at_display():
         '進 100｜目 105｜停 98｜保 ≈102',
         '等待｜尚未觸價',
         '等待｜停 98｜目 105',
+        '多·待突破｜進 100｜目 105｜停 98｜保 —',
+        '空·待進場｜進 100｜目 95｜停 102｜保 —',
+        '觀望｜等待兩根同向分 K',
     ]
 
 
