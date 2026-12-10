@@ -187,3 +187,24 @@ def test_manual_daily_refresh_updates_reference_basis_as_one_snapshot():
     assert all(refreshed.at[0, key] == value for key, value in updated.items())
     assert refreshed.at[0, '收盤價'] == 116
     assert refreshed.at[1, '_strategy_data_as_of'] == '2026/11/06'
+
+
+def test_opening_range_candidate_displays_levels_without_an_entry_signal(monkeypatch):
+    from test_stock_setup_patterns import base, patterns
+
+    namespace = patterns.__wrapped__()
+    namespace.update(st=SimpleNamespace(session_state={}))
+    monkeypatch.setitem(namespace, 'stock_pattern_plan', lambda *a, **kw: {'kind': '跳空應對型', 'label': '跳空觀察'})
+    row = base(代號='2330', _daytrade_phase='開盤區間完成', _daytrade_open_confirmed=True,
+               _daytrade_open=100, _daytrade_close=101, _daytrade_vwap=100,
+               _daytrade_or_high=104, _daytrade_or_low=96, _daytrade_confirmation='',
+               _daytrade_guard_ready=True, _daytrade_volume_ratio=1.1, _ma5=99, _交易日漲停價=115)
+    result = namespace['calculate_daytrade_filter_result'](row, '多頭')
+    plan = namespace['build_guarded_stock_trade_plan'](row, '多頭', True, result)
+    assert plan['tracking_only'] and not plan['valid'] and not result['eligible']
+    frame = pd.DataFrame({'進出場預判': [plan['summary']]})
+    load_app_symbols('display_trade_plan_levels')['display_trade_plan_levels'](frame, '進出場預判')
+    parts = frame.iloc[0]['進出場預判'].split('｜')
+    assert parts[:2] == ['多·待突破', '進 104.5']
+    assert [part.split()[0] for part in parts[1:] if not part.startswith('RR ')] == ['進', '目', '停', '保']
+    assert '開盤區間替代' not in frame.iloc[0]['進出場預判']
