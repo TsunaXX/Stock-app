@@ -130,7 +130,7 @@ def test_changed_during_upload_stays_dirty_and_hot_rows_do_not_starve(monkeypatc
     state['after_post'] = change_during_upload
     tracker.sync()
     assert dirty(tracker) == 22 and len(remote) == 20
-    assert '待同步' in tracker.status
+    assert tracker.status == '已回讀驗證；尚有 22 筆待同步'
     tracker.sync()
     assert len(remote) == 40
     tracker.sync()
