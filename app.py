@@ -24158,6 +24158,9 @@ def render_model_tracking_room():
                 if candidate_events:
                     st.dataframe(_model_display_frame(pd.DataFrame(candidate_events)),hide_index=True,width='stretch')
             health = tracker.health
+            if lock := health.get('最近 SQLite 鎖定'):
+                st.caption(f"最近 SQLite 鎖定 {_model_time_text(lock['時間'])}｜等候端 {lock['等候端']}｜"
+                           f"持鎖者 {lock['持鎖者']}｜連續失敗 {lock['連續失敗次數']} 次")
             st.caption(f"模型記錄：檢查 { _model_time_text(health.get('檢查時間')) if health.get('檢查時間') else '尚未收到報價'}｜實際間隔 {health.get('實際更新間隔',0) or 0:.2f}s｜耗時 {health.get('記錄耗時',0):.3f}s｜佇列 {tracker.queue.qsize()} 批｜成交緩衝 {health.get('成交緩衝筆數',0)} 筆｜錯誤 {health.get('錯誤次數',0)} 次")
             st.caption(f"本機重播證據略過 {health.get('重播略過筆數',0)} 筆｜時間倒序 {health.get('時間倒序筆數',0)} 筆｜記錄缺序 {health.get('記錄缺序次數',0)} 次；已接收的倒序成交不重複計為遺失。")
             worker = st.session_state.get('_intraday_background')

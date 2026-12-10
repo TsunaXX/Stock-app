@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+import logging
 import math
 import queue
 import sqlite3
@@ -14,6 +15,8 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 import requests
+
+logger = logging.getLogger(__name__)
 
 VERSION = 'V1.2'
 PROTECTION_POLICY = 'balanced-1R-v1'
@@ -336,10 +339,15 @@ def gap_display(record, item):
         stage = '持倉中'
     evidence = item.get('缺漏證據')
     evidence = evidence if isinstance(evidence, dict) else {}
-    evidence = {**evidence, **(item.get('缺口行情') or {})}
+    evidence = {**evidence, **{k: v for k, v in (item.get('缺口行情') or {}).items() if v is not None}}
     return {'缺口偵測階段': ('恢復時：' if recovery else '') + stage, '缺口前行情時間': evidence.get('前次來源時間'),
             '缺口後行情時間': evidence.get('目前來源時間'), '缺口前價': evidence.get('前次成交價'),
-            '缺口後價': evidence.get('目前成交價')}
+            '缺口後價': evidence.get('目前成交價'),
+            '缺口前串流': evidence.get('前次串流識別', evidence.get('串流識別')),
+            '缺口後串流': evidence.get('目前串流識別', evidence.get('串流識別')),
+            '缺漏起序': evidence.get('缺漏起序'), '缺漏迄序': evidence.get('缺漏迄序'),
+            '缺口前序號': evidence.get('前次序號'), '缺口後序號': evidence.get('目前序號'),
+            '缺口間隔秒數': evidence.get('間隔秒數'), '缺口累計量差額': evidence.get('累計量差額')}
 
 
 def event_message(record, item):
@@ -654,6 +662,16 @@ def short_wave_observe(row, quote, ts, price, *, closed=False):
             row['提醒後有效秒數'] = round(elapsed, 3)
 
 
+def _gap_quote_context(row, quote, text, price):
+    # Diagnostic context is separate from the saved evidence used to derive event IDs.
+    return {
+        '前次來源時間': row.get('最近有效成交時間'),
+        '前次成交價': row.get('最近有效成交價'),
+        '目前來源時間': text if quote.get('有效') and price is not None and price > 0 else None,
+        '目前成交價': price if quote.get('有效') and price is not None and price > 0 else None,
+    }
+
+
 def advance(record, quote):
     """Only ordered observed prices establish fills. Gaps never count as verified wins."""
     row = json.loads(json.dumps(record, ensure_ascii=False))
@@ -706,7 +724,7 @@ def advance(record, quote):
         buffer_reset = (len(previous_parts) >= 3 and len(current_parts) >= 3
                         and previous_parts[:2] == current_parts[:2] and previous_parts[2] != current_parts[2])
         reason = '成交緩衝區重建；中斷區間未確認' if buffer_reset else '串流重新連線；中斷區間未確認'
-        event(row, '監控中斷', text, reason, {'前次串流識別':old_stream,'目前串流識別':stream})
+        event(row, '監控中斷', text, reason, {'前次串流識別':old_stream,'目前串流識別':stream}, quote_context=_gap_quote_context(row, quote, text, price))
     if stream is not None:
         row['串流識別'] = stream
     seq = quote.get('序號')
@@ -718,7 +736,8 @@ def advance(record, quote):
     if seq is not None and old_seq is not None and seq > old_seq + 1:
         row['資料缺口'] = True
         event(row, '監控中斷', text, '成交證據佇列缺漏，不能確認停利停損先後',
-              {'串流識別': stream, '缺漏起序': old_seq + 1, '缺漏迄序': seq - 1, '目前序號': seq})
+              {'串流識別': stream, '缺漏起序': old_seq + 1, '缺漏迄序': seq - 1, '目前序號': seq},
+              quote_context=_gap_quote_context(row, quote, text, price))
     if seq is not None:
         row['最後序號'] = seq
         if stream:
@@ -754,7 +773,7 @@ def advance(record, quote):
         if volume_delta is not None:
             evidence.update(前次累計成交量=previous_total, 目前累計成交量=current_total,
                             單筆成交量=tick_volume, 累計量差額=volume_delta)
-        event(row, '監控中斷', text, reason, evidence, quote_context={'目前來源時間': text, '目前成交價': price})
+        event(row, '監控中斷', text, reason, evidence, quote_context=_gap_quote_context(row, quote, text, price))
     if row['狀態'] in ('監控中斷', '資料不足'):
         event(row, '模擬持倉' if row.get('模擬進場價') is not None else '等待進場', text,
               '恢復追蹤；缺口仍保留並排除有效績效' if row.get('資料缺口') else '串流成交證據已就緒',
@@ -1098,6 +1117,8 @@ def excel_report(records):
     book = Workbook(write_only=True)
     long_sheet = None
     price_columns = {'訊號價','進場價','停損價','目標價','模擬進場價','模擬出場價','保利價','最新價'}
+    numeric_columns = price_columns | {'毛損益', '模擬損益', '交易成本', '停損淨損益', '停損淨額差異',
+                                       '缺口前價', '缺口後價', '缺漏起序', '缺漏迄序', '缺口前序號', '缺口後序號', '缺口間隔秒數', '缺口累計量差額'}
     def write(name, columns, rows):
         nonlocal long_sheet
         sheet, page, count = None, 0, 0
@@ -1115,6 +1136,8 @@ def excel_report(records):
             for column, value in zip(columns, values):
                 if date_format := model_date_column_format(column):
                     value = model_date_text(value, date_format)
+                elif column in numeric_columns:
+                    value = number(value)
                 if isinstance(value, (dict, list, tuple)):
                     value = json.dumps(value, ensure_ascii=False, default=str)
                 if isinstance(value, str) and len(value) > 16000:
@@ -1151,7 +1174,8 @@ def excel_report(records):
     for name, frame in [('總覽', pd.DataFrame([metrics])), ('參考績效', pd.DataFrame(reference_performance_rows(metrics))),
                         ('缺口參考交易', reference), ('策略與指標', groups), ('歷史明細', data)]:
         write(name, list(frame.columns), frame.itertuples(index=False, name=None))
-    event_columns = list(dict.fromkeys(['交易ID', '商品', '進場次數', '顯示訊息', '缺口偵測階段', '缺口前行情時間', '缺口後行情時間', '缺口前價', '缺口後價'] + [key for row in records for event in row.get('事件', []) for key in event]))
+    event_columns = list(dict.fromkeys(['交易ID', '商品', '進場次數', '顯示訊息', '缺口偵測階段', '缺口前行情時間', '缺口後行情時間', '缺口前價', '缺口後價',
+        '缺口前串流', '缺口後串流', '缺漏起序', '缺漏迄序', '缺口前序號', '缺口後序號', '缺口間隔秒數', '缺口累計量差額'] + [key for row in records for event in row.get('事件', []) for key in event]))
     write('事件', event_columns, (tuple(row['交易ID'] if key == '交易ID' else
                                 str(row.get('代碼','')) + ' ' + str(row.get('名稱','')) if key == '商品' else
                                 row.get('進場次數', 1) if key == '進場次數' else
@@ -1198,7 +1222,8 @@ class ModelTracker:
         self.history_months = frozenset()
         self.archive_requests = frozenset()
         self.write_lock = threading.RLock()
-        with closing(self.db()) as db:
+        self._db_attempts = threading.local()
+        with self._observe_db_lock('journal_mode'), closing(self.db()) as db:
             db.execute('PRAGMA journal_mode=WAL')
         with self.write_db() as db:
             db.execute('CREATE TABLE IF NOT EXISTS trades (id TEXT PRIMARY KEY, month TEXT, slot TEXT, state TEXT, body TEXT, dirty INTEGER)')
@@ -1235,9 +1260,30 @@ class ModelTracker:
     @contextmanager
     def write_db(self):
         # Only short local transactions share this lock; HTTP and UI reads never hold it.
-        with self.write_lock, closing(self.db()) as db, db:
+        with self.write_lock, self._observe_db_lock('write_db'), closing(self.db()) as db, db:
             db.execute('BEGIN IMMEDIATE')
             yield db
+
+    @contextmanager
+    def _observe_db_lock(self, operation):
+        try:
+            yield
+        except sqlite3.OperationalError as exc:
+            if database_busy(exc):
+                attempt = getattr(self._db_attempts, 'count', 0) + 1
+                self._db_attempts.count = attempt
+                waiter = threading.current_thread().name
+                self.health['最近 SQLite 鎖定'] = {
+                    '時間': datetime.now(TZ).isoformat(), '等候端': waiter,
+                    '操作': operation, '持鎖者': 'SQLite 未提供', '連續失敗次數': attempt,
+                }
+                if attempt == 1 or attempt & (attempt - 1) == 0:
+                    logger.warning('SQLite lock at %s, operation=%s waiter=%s holder=unknown attempt=%d (%s)',
+                                   self.health['最近 SQLite 鎖定']['時間'], operation, waiter, attempt,
+                                   getattr(exc, 'sqlite_errorname', 'UNKNOWN'))
+            raise
+        else:
+            self._db_attempts.count = 0
 
     def submit(self, signals, quotes):
         if not signals and quotes and all(quote.get('盤前評估') for quote in quotes.values()):
@@ -2329,6 +2375,12 @@ class ModelTracker:
                 except Exception as exc:
                     self.error = '本機資料庫忙碌；保留待同步並自動重試' if database_busy(exc) else str(exc)
                     self.status = '待同步／本機保留'
+                    try:
+                        with closing(self.db()) as db:
+                            count = db.execute('SELECT COUNT(*) FROM trades WHERE dirty=1').fetchone()[0]
+                        self.status += f'；尚有 {count} 筆待同步'
+                    except sqlite3.Error:
+                        pass
                 finally:
                     self.last_sync = time.monotonic()
             self.stop.wait(.25)

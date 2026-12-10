@@ -76,7 +76,7 @@ def test_cloud_import_and_local_writer_do_not_compete_for_sqlite_lock(tmp_path):
         assert conn.execute('SELECT COUNT(*) FROM trades WHERE dirty=1').fetchone()[0] == 1
 
 
-def test_locked_batch_is_retried_before_later_exit_evidence(tmp_path):
+def test_locked_batch_is_retried_before_later_exit_evidence(tmp_path, caplog):
     tracker = ModelTracker(tmp_path / 'external.sqlite', start=False)
     tracker.db = lambda: sqlite3.connect(tracker.path, timeout=.02)
     blocked = threading.Event()
@@ -98,6 +98,10 @@ def test_locked_batch_is_retried_before_later_exit_evidence(tmp_path):
         assert tracker.submit([signal()], {'股票|2330': quote(100, 序號=1)})
         assert tracker.submit([], {'股票|2330': quote(111, 1, 序號=2)})
         assert blocked.wait(3)
+        diagnostic = tracker.health['最近 SQLite 鎖定']
+        assert diagnostic['時間'] and diagnostic['持鎖者'] == 'SQLite 未提供'
+        assert diagnostic['等候端'] == tracker.thread.name and diagnostic['連續失敗次數'] >= 1
+        assert 'holder=unknown attempt=1' in caplog.text
         lock.rollback()
         wait_for(lambda: tracker.records() and tracker.records()[0]['狀態'] == '已平倉')
         records = tracker.records()
@@ -136,6 +140,7 @@ def test_sync_lock_keeps_dirty_and_retries_without_duplicate_cloud_trade(monkeyp
     try:
         wait_for(lambda: tracker.error == '本機資料庫忙碌；保留待同步並自動重試')
         assert dirty(tracker) == 1 and not tracker.synced_at
+        wait_for(lambda: '尚有 1 筆待同步' in tracker.status)
         lock.rollback()
         wait_for(lambda: tracker.synced_at and not dirty(tracker))
         assert len(remote) == len(tracker.records()) == 1
