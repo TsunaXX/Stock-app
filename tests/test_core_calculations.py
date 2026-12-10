@@ -4094,3 +4094,37 @@ def test_stock_local_volume_uses_same_five_completed_minutes():
     assert not evaluate({**row, '_daytrade_recent_volume_ratio': 1.49}, '多頭')['eligible']
     assert not evaluate({**row, '_daytrade_confirmation': ''}, '多頭')['eligible']
     assert metrics(bars.drop(pd.Timestamp('2026-12-02 10:27')))['_daytrade_recent_volume_ratio'] is None
+
+
+def test_preopen_profile_sample_gate_and_exact_volume_reference():
+    from stock_preopen import preopen_profile
+
+    candles = pd.DataFrame({'High': [101.2, 101.3, 101, 102, 101.2] + [101] * 5,
+                            'Low': [100] * 10, 'Close': [100] * 10,
+                            'Volume': [10, 200, 100, 100, 150] + [100] * 5},
+                           index=pd.date_range('2026-12-01', periods=10))
+    assert set(preopen_profile(candles.head(4), 2)) == {'bars'}
+    profile = preopen_profile(candles.head(5), 2)
+    assert profile['近5日平均振幅'] == 1.34
+    assert profile['近期振幅／ATR14'] == .6
+    assert profile['低振幅日占比(%)'] == 60
+    assert profile['成交量比'] == 1.5
+    assert '近10日振幅中位數' not in profile
+    assert preopen_profile(candles, 2)['近10日振幅中位數'] == 1
+    candles.iloc[-1, candles.columns.get_loc('Low')] = 0
+    assert '近10日振幅中位數' not in preopen_profile(candles, 2)
+
+
+@pytest.mark.parametrize('profile, expected', [
+    ({'近5日振幅中位數(%)': 1.2, '成交量比': 1.5}, ['振幅不足', '高量低振幅']),
+    ({'近期振幅／ATR14': .60, '成交量比': None, '週轉率(%)': 5}, ['振幅不足', '高量低振幅']),
+    ({'近期振幅／ATR14': .60, '成交量比': None, '週轉率(%)': None}, ['振幅不足']),
+    ({'近期振幅／ATR14': .60, '成交量比': 1.499, '週轉率(%)': 4.999}, ['振幅不足']),
+    ({'近5日振幅中位數(%)': 1.2001, '近期振幅／ATR14': .6001, '週轉率(%)': 5}, []),
+    ({'近5日振幅中位數(%)': 6}, ['波動過大']),
+    ({'近期振幅／ATR14': 1.35}, ['波動過大']),
+])
+def test_preopen_risk_threshold_boundaries(profile, expected):
+    from stock_preopen import preopen_risk_labels
+
+    assert preopen_risk_labels(profile) == expected

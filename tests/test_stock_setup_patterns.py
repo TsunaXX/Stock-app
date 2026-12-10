@@ -282,3 +282,42 @@ def test_completed_opening_range_releases_an_alternative_without_relaxing_risk(p
     assert recovered['eligible'] and recovered['stock_setup']['label'] == '盤中回測再啟動'
     assert 96 <= recovered['stock_setup']['target'] <= 104
     assert not evaluate({**reclaim, '_daytrade_confirmation': ''}, side)['eligible']
+
+
+@pytest.mark.parametrize('fields, side, trial, kind', [
+    ({'_plan_prev_low': 98, '_risk_ma20': 99, '_strategy_change_rate': 0}, '空頭', None, '趨勢突破型'),
+    ({}, '多頭', None, '回測支撐／壓力型'),
+    ({'_plan_prev_low': 98, '_risk_ma20': 99, '_strategy_change_rate': 0,
+      '_stock_daily_pattern': {'high': 104, 'low': 96}}, '空頭', None, '整理區間突破型'),
+    ({'_plan_prev_high': 102, '_points': []}, '多頭', 105, '跳空應對型'),
+])
+def test_preopen_low_range_preserves_each_setup(patterns, monkeypatch, fields, side, trial, kind):
+    monkeypatch.setitem(patterns, 'determine_stock_direction', lambda *a, **kw: {'direction': side})
+    evaluate = patterns['stock_preopen_reference']
+    row = base(代號='2330')
+    row.update(fields)
+    config = {'risk': {}, 'extension': 2, 'block_attention': True, 'costs': DEFAULT_COSTS}
+    points, _, normal = evaluate(row, '2026/12/03', '系統自動', trial, config, None)
+    low_points, status, low = evaluate({**row, '_stock_preopen_profile': {'近期振幅／ATR14': .6}},
+                                       '2026/12/03', '系統自動', trial, config, None)
+    assert normal['策略類型'] == low['策略類型'] == kind
+    assert points == low_points and points.startswith('進 ')
+    assert normal['預判分級'] == low['預判分級']
+    assert '振幅不足' in status and '振幅不足' in low['風險標示']
+
+
+def test_preopen_report_compares_cohorts_and_counts_only_available_touch_results():
+    day = '2026-12-04'
+    low = {'交易日': day, '商品鍵': 'L', '預判分級': '候選預判', '策略類型': '突破',
+           '風險標示': preopen_risk_labels({'近期振幅／ATR14': .6}), '進場點位觸及': True}
+    normal = {**low, '商品鍵': 'N', '預判分級': '開盤參考', '風險標示': [],
+              '進場點位觸及': False, '停利點位觸及': False}
+    trades = [{'交易日': day, '商品鍵': 'L', '市場': '股票', '策略': '當沖', '狀態': '已平倉',
+               '模擬損益': 50, '識別版本': 2, '同步確認': True}]
+    diagnostics = [{'交易日': day, '商品鍵': code, '計畫類型': '股票當沖', '進場許可': permission}
+                   for code, permission in [('L', '有效'), ('N', '等待')]]
+    summary = {r['分組']: r for r in preopen_report([low, normal], trades, diagnostics)[0]}
+    metrics = ('有效預判率(%)', '候選預判率(%)', '進場點位觸及率(%)', '停利點位觸及率(%)',
+               '盤中放行率(%)', '完整交易勝率(%)')
+    assert [summary['振幅不足'][key] for key in metrics] == [0, 100, 100, None, 100, 100]
+    assert [summary['未標示振幅不足'][key] for key in metrics] == [100, 0, 0, 0, 0, None]
