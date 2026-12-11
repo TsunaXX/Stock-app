@@ -688,3 +688,20 @@ def test_short_wave_compact_summary_colors_the_signed_distance():
         ns['render_short_wave_status']({'confirmed': 1}, {'fresh': True, 'live_price': price}, row)
         assert '沿用' in lines[-1] and '今日模型' in lines[-1] and '待進場 39,059' in lines[-1]
         assert f"color:{color}'>{delta}</strong>" in lines[-1]
+
+
+def test_short_wave_replans_after_new_completed_structure():
+    ns = load_app_symbols('prepare_short_wave_spec', '_safe_number')
+    previous = dict(contract='TMF', day='2026-12-11', direction='偏多', entry=36590,
+                    terminal='2026-12-11T10:01:00+08:00')
+    cursors = {'_short_wave_direction': previous}
+    snapshot = dict(fresh=True, live_price=36900, live_snapshot={'contract_code': 'TMF'},
+                    short_wave_direction='偏多', short_wave_trading_day=previous['day'],
+                    short_wave={'completed_bar_end': '2026-12-11T10:00:00'})
+    draft = dict(計畫類型='短波5分K', 進場許可=True, 進場價=36895, 策略版本='V1.2')
+    prepare = ns['prepare_short_wave_spec']
+    assert prepare([draft], [], snapshot, cursors, True) is None
+    snapshot['short_wave']['completed_bar_end'] = '2026-12-11T10:05:00'
+    assert prepare([{**draft, '進場價': 36590}], [], snapshot, cursors, True) is None
+    assert prepare([{**draft, '進場許可': False}], [], snapshot, cursors, True) is None
+    assert prepare([draft], [], snapshot, cursors, True)['策略版本'].endswith('短波鎖定3')
