@@ -8,6 +8,7 @@ import queue
 import sqlite3
 import threading
 import time
+from concurrent.futures import Future
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP, ROUND_CEILING, ROUND_FLOOR
@@ -1223,6 +1224,8 @@ class ModelTracker:
         self.closed = False
         self.stop = threading.Event()
         self.overloaded = False
+        self._overload_lock = threading.Lock()
+        self._overload_scope = {}
         self.last_activity = time.monotonic()
         self.last_gap_check = 0
         self.leases = {}
@@ -1300,10 +1303,23 @@ class ModelTracker:
         else:
             self._db_attempts.count = 0
 
-    def submit(self, signals, quotes):
+    def submit_confirmed(self, signals, quotes):
+        """Return a receipt completed only after the local evidence transaction commits.
+
+        A full queue is backpressure for this producer: the retained source ticks are
+        retried from the committed cursor. If they have rolled out of the buffer,
+        the existing sequence/epoch checks identify the affected trade's real gap.
+        """
+        receipt = Future()
+        if self.closed or not self.submit(signals, quotes, receipt=receipt):
+            return None
+        return receipt
+
+    def submit(self, signals, quotes, *, receipt=None):
+        batch = (signals, quotes) if receipt is None else (signals, quotes, receipt)
         if not signals and quotes and all(quote.get('盤前評估') for quote in quotes.values()):
             try:
-                self.queue.put_nowait((signals, quotes))
+                self.queue.put_nowait(batch)
                 return True
             except queue.Full:
                 return False
@@ -1316,10 +1332,20 @@ class ModelTracker:
             else:
                 self.leases[key] = lease
         try:
-            self.queue.put_nowait((signals, quotes))
+            self.queue.put_nowait(batch)
             return True
         except queue.Full:
-            self.overloaded = True
+            if receipt is not None:
+                return False
+            # Legacy producers without acknowledged replay can lose a batch;
+            # mark only the products/positions actually in that rejected batch.
+            rejected = {(key, trade_id) for key, quote in quotes.items()
+                        for trade_id in quote.get('僅追蹤持倉', (None,))}
+            rejected.update((f"{signal['市場']}|{signal['商品鍵']}", None) for signal in signals
+                            if signal.get('市場') and signal.get('商品鍵'))
+            with self._overload_lock:
+                self._overload_scope.update(dict.fromkeys(rejected, object()))
+                self.overloaded = bool(self._overload_scope)
             self.error = '記錄佇列已滿；保留資料缺口，不阻塞行情'
             return False
 
@@ -1566,13 +1592,19 @@ class ModelTracker:
                                   json_extract(body,'$.進場時間'), json_extract(body,'$.建立時間')) DESC""",
                 (prefix, prefix + '\\uffff', day))]
         entered = [row for row in rows if row.get('模擬進場價') is not None]
+        complete = [row for row in entered if row['狀態'] == '已平倉'
+                    and not row.get('資料缺口') and number(row.get('模擬損益')) is not None]
+        pending_sync = sum(row.get('識別版本') == 2 and not row.get('同步確認') for row in complete)
+        entered_gaps = sum(bool(row.get('資料缺口')) for row in entered)
+        unentered_gaps = sum(bool(row.get('資料缺口')) for row in rows if row.get('模擬進場價') is None)
         return {
             'confirmed': len(entered),
-            'valid': sum(row['狀態'] == '已平倉' and not row.get('資料缺口')
-                         and (row.get('識別版本') != 2 or row.get('同步確認'))
-                         and number(row.get('模擬損益')) is not None for row in entered),
+            'valid': len(complete) - pending_sync,
             'open': sum(row['狀態'] in ACTIVE for row in entered),
-            'gaps': sum(bool(row.get('資料缺口')) for row in rows),
+            'gaps': entered_gaps + unentered_gaps,
+            'entered_gaps': entered_gaps,
+            'unentered_gaps': unentered_gaps,
+            'pending_sync': pending_sync,
             'recent': entered[:3],
             'recent_events': [row for row in rows if row.get('提醒觸發時間') or row['狀態'] == '訊號失效'][:3],
             'current': next((row for row in rows if row['狀態'] in ACTIVE and row.get('模擬進場價') is not None),
@@ -1655,16 +1687,21 @@ class ModelTracker:
             if holding_only and chosen and chosen[1] is not quote:
                 continue  # A hidden producer cannot replay another producer's entry permissions.
             selected[key] = chosen[1] if chosen else quote
+        applied_source = all(selected.get(key) is quote for key, quote in quotes.items())
         quotes = selected
+        with self._overload_lock:
+            rejected = dict(self._overload_scope)
         with self.write_db() as db:
-            if self.overloaded:
+            if rejected:
                 for raw in db.execute("SELECT body FROM trades WHERE state IN ('等待進場','模擬持倉','監控中斷','資料不足')").fetchall():
                     row = json.loads(raw[0])
+                    key = row['市場'] + '|' + row['商品鍵']
+                    if (key, None) not in rejected and (key, row['交易ID']) not in rejected:
+                        continue
                     row['資料缺口'] = True
                     event(row, '監控中斷', datetime.now(TZ).isoformat(), '記錄佇列滿載，成交證據未確認')
                     self.store(db, row)
                     self.revision += 1
-                self.overloaded = False
             for signal in signals:
                 row = new_trade(signal)
                 if row.get('失效重觸規則') == 'executable-reset-v1':
@@ -1763,6 +1800,12 @@ class ModelTracker:
             self.reenter(db, entry_quotes)
             self.replan(db, entry_quotes)
             self.record_diagnostics(db, signals, {**entry_quotes, **preopen})
+        if rejected:
+            with self._overload_lock:
+                for identity, marker in rejected.items():
+                    if self._overload_scope.get(identity) is marker:
+                        self._overload_scope.pop(identity, None)
+                self.overloaded = bool(self._overload_scope)
         for key, quote in entry_quotes.items():
             if quote.get('策略') and quote.get('進場品質時間'):
                 identity = (key, quote['策略'])
@@ -1772,6 +1815,7 @@ class ModelTracker:
                     self.entry_permissions[identity] = {
                         field: quote.get(field) for field in ('進場品質許可', '進場品質方向', '進場品質時間', '進場型態識別', '進場型態版本',
                                                            '有效', '交易日', '串流識別', '候選已重估', '候選計畫')}
+        return applied_source
 
     def reenter(self, db, quotes):
         seed_fields = ('交易日', '市場', '商品鍵', '代碼', '名稱', '交易時段', '策略', '策略版本', '方向',
@@ -2353,7 +2397,9 @@ class ModelTracker:
                 if pending is None:
                     pending = self.queue.get(timeout=.25)
                 started = time.monotonic()
-                self.process(*pending)
+                applied_source = self.process(*pending[:2])
+                if len(pending) == 3:
+                    pending[2].set_result(applied_source is not False)
                 self.health['記錄耗時'] = time.monotonic()-started
                 pending = None
                 if self.error == busy_message or (self.error == '記錄佇列已滿；保留資料缺口，不阻塞行情' and self.queue.empty()):
@@ -2365,6 +2411,8 @@ class ModelTracker:
                     self.error = busy_message
                     self.stop.wait(.25)
                     continue
+                if pending is not None and len(pending) == 3:
+                    pending[2].set_result(False)
                 pending = None
                 self.health['錯誤次數'] += 1
                 self.error = '本機記錄失敗：' + type(exc).__name__

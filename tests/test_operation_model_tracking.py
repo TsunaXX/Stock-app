@@ -1,5 +1,6 @@
 """Plan-source simulations reuse subscribed evidence, never theoretical option premiums."""
 from collections import deque
+from concurrent.futures import Future
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 import io
@@ -532,7 +533,11 @@ def lifecycle_adapter(tmp_path):
                                '_safe_number')
     ns.update(helpers, datetime=Clock, model_plan_id=plan_id)
     tracker = ModelTracker(tmp_path / 'short.sqlite', start=False)
-    tracker.submit = lambda signals, quotes: (tracker.process(signals, quotes), True)[1]
+    def submit_confirmed(signals, quotes):
+        receipt = Future()
+        receipt.set_result(tracker.process(signals, quotes))
+        return receipt
+    tracker.submit_confirmed = submit_confirmed
     cursor = {}
     def evaluate(second, direction='偏多', price=41253, enabled=True, rr_ready=True):
         clock[0] = second

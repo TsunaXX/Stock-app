@@ -26,18 +26,28 @@ class IntradayBackground:
         self.thread = threading.Thread(target=self._run, name='intraday-background', daemon=True)
         self.thread.start()
 
-    def configure(self, room, signature, rows, seconds, update, ready, release, low_priority=False):
+    def configure(self, room, signature, rows, seconds, update, ready, release, low_priority=False, resource=None):
         with self.lock:
             prior = self.jobs.get(room)
             if prior and prior['signature'] == signature:
                 return
             if prior:
+                # Configuration changes can reuse an already-owned quote scope.
+                # Only the replacement is then responsible for releasing it.
+                if resource is not None and prior.get('resource') == resource:
+                    release_prior = prior['release']
+                    def release_if_unowned():
+                        with self.lock:
+                            current = self.jobs.get(room)
+                            if current is None or current.get('resource') != resource:
+                                release_prior()
+                    prior['release'] = release_if_unowned
                 prior['cancelled'] = True
                 if not prior['running']:
                     self._release(prior)
             self.jobs[room] = {'room':room, 'signature': signature, 'rows': copy.deepcopy(rows),
                                'seconds': seconds, 'update': update, 'ready': ready,
-                               'release': release, 'next': 0, 'result': None,
+                               'release': release, 'resource': resource, 'next': 0, 'result': None,
                                'running': False, 'cancelled': False, 'low_priority': low_priority}
         self.wake.set()
 
