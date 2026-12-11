@@ -20576,6 +20576,8 @@ def calculate_daytrade_metrics(intraday_df, live_snapshot=None, now_tw=None, int
         '_daytrade_recent_volume_ratio': recent_ratio,
         '_daytrade_confirmation': confirmation,
         '_daytrade_first_low': float(completed['Low'].iloc[0]) if recent else None,
+        '_daytrade_second_low': float(completed['Low'].iloc[-1]) if recent else None,
+        '_daytrade_second_high': float(completed['High'].iloc[-1]) if recent else None,
         '_daytrade_first_high': float(completed['High'].iloc[0]) if recent else None,
         '_daytrade_completed_first': float(completed['Close'].iloc[0]) if recent else None,
         '_daytrade_completed_second': float(completed['Close'].iloc[-1]) if recent else None,
@@ -20956,6 +20958,22 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
         rule += f'｜近5分放量 {recent_ratio:.2f}倍'
     elif eligible and steady_volume:
         rule += f'｜同向量能回升 {volume_ratio:.2f}／{recent_ratio:.2f}倍'
+    side = 1 if is_long else -1
+    adverse_market = row.get('_stock_market_bias') == ('偏空' if is_long else '偏多')
+    breakout = not setup or setup.get('kind') in ('趨勢突破型', '盤中開盤區間型', '整理區間突破型')
+    atr = _as_float(row.get('_risk_atr14'))
+    edge = (setup or {}).get('anchor', breakout_high if is_long else breakout_low)
+    if adverse_market and breakout and atr and atr > 0 and side * (edge - vwap) >= 0.35 * atr:
+        first = _as_float(row.get('_daytrade_completed_first'))
+        second = _as_float(row.get('_daytrade_completed_second'))
+        touch = _as_float(row.get('_daytrade_second_low' if is_long else '_daytrade_second_high'))
+        tick = get_tick_size(edge)
+        held = (None not in (first, second, touch) and side * (first - edge) > 0
+                and -tick <= side * (touch - edge) <= tick
+                and side * (second - edge) > 0 and side * (close - second) > 0)
+        if not held and (eligible or preview):
+            eligible = False
+            rule = '觀察：逆勢延伸突破，等待回測守穩' if is_long else '觀察：逆勢延伸跌破，等待反測遇壓'
     data_source = str(row.get('_daytrade_source', '—'))
     return {
         'score': score, 'rule': rule, 'eligible': eligible, 'stock_setup': setup,
@@ -23451,9 +23469,9 @@ def model_tracking_samples(rows, stock, mode, direction_choice, config, seconds,
                 args = (row, direction, config.get('extension', 2), risk.get('attention', {}),
                         risk.get('disposition', []), market_risk_checked_for_row(row, risk, api), config.get('block_attention', True))
                 daily = calculate_risk_filter_result(*args, disposition_tomorrow_codes=risk.get('disposition_tomorrow', []))
-                result = (calculate_daytrade_filter_result(row, direction, *args[3:], costs=config.get('costs', DEFAULT_COSTS))
+                result = (calculate_daytrade_filter_result({**row, '_stock_market_bias': config.get('market_bias')}, direction, *args[3:], costs=config.get('costs', DEFAULT_COSTS))
                           if mode == '當沖' and isinstance(row.get('_stock_daily_pattern'), dict) else
-                          calculate_daytrade_filter_result(row, direction, *args[3:]) if mode == '當沖' else daily)
+                          calculate_daytrade_filter_result({**row, '_stock_market_bias': config.get('market_bias')}, direction, *args[3:]) if mode == '當沖' else daily)
                 if mode == '當沖' and not daily['eligible']:
                     result['eligible'] = False
                     result['rule'] = '盤前門檻未通過（' + daily['rule'] + '）'
@@ -26986,7 +27004,7 @@ if tab1.open and stock_strategy_tab.open:
                         direction_info = determine_stock_direction(row, is_daytrade_mode, risk_direction)
                         row_direction = direction_info['direction']
                         result = calculate_daytrade_filter_result(
-                            row, row_direction, attention_counts, disposition_codes,
+                            {**row, '_stock_market_bias': market_bias}, row_direction, attention_counts, disposition_codes,
                             market_lists_updated, risk_block_attention, costs=load_model_tracking_costs()
                         ) if is_daytrade_mode else calculate_risk_filter_result(
                             row, row_direction, risk_max_extension, attention_counts, disposition_codes,
@@ -27653,7 +27671,7 @@ if tab1.open and stock_strategy_tab.open:
                                 direction_info = determine_stock_direction(row, indep_is_daytrade, indep_direction)
                                 row_direction = direction_info['direction']
                                 result = calculate_daytrade_filter_result(
-                                    row, row_direction, indep_attention_counts, indep_disposition_codes,
+                                    {**row, '_stock_market_bias': market_bias}, row_direction, indep_attention_counts, indep_disposition_codes,
                                     indep_market_lists_updated, indep_block_attention, costs=load_model_tracking_costs()
                                 ) if indep_is_daytrade else calculate_risk_filter_result(
                                     row, row_direction, indep_max_extension, indep_attention_counts, indep_disposition_codes,
