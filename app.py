@@ -8290,7 +8290,7 @@ def refresh_index_background_history(api, seed_data):
     return result
 
 
-def index_operation_snapshot(seed_data, seconds):
+def index_operation_snapshot(seed_data, seconds, *, is_visible=True):
     """First visit owns one server job; returning reads its latest complete snapshot."""
     api = st.session_state.get('sj_api')
     if api is not None and _stream_state(api).get('auth_error'):
@@ -8318,7 +8318,12 @@ def index_operation_snapshot(seed_data, seconds):
     worker = get_intraday_background()
     signature = data_version([id(api), seconds, profile, quantity, costs, version, tracker is not None,
                               st.session_state.get('_index_refresh_generation', 0), recording.is_set()])
-    scope = f'index_{id(worker)}_{signature[:10]}'
+    scope = f'index_{id(worker)}_{id(api)}'
+    visible = st.session_state.setdefault('_index_plan_visible', threading.Event())
+    if is_visible:
+        visible.set()
+    else:
+        visible.clear()
     state = {'include_hourly': True}
     cursors = st.session_state.setdefault('_index_operation_cursors', {})
     history_jobs = get_public_maintenance_jobs()
@@ -8342,8 +8347,15 @@ def index_operation_snapshot(seed_data, seconds):
         return result
     def update(previous):
         nonlocal seed_data
-        contracts = [get_near_futures_contract(api, 'TMF'), get_taiex_contract(api)]
-        sync_strategy_stream_scope(api, [c for c in contracts if c is not None], scope)
+        page_visible = visible.is_set()
+        contracts = [get_near_futures_contract(api, 'TMF'), get_taiex_contract(api)] if page_visible else []
+        contracts = [contract for contract in contracts if contract is not None]
+        if not recording.is_set() and hasattr(tracker, 'submit_confirmed'):
+            held_count = update_index_held_evidence(tracker, api, stream, scope, contracts, cursors)
+            if not page_visible:
+                return previous, held_count
+        else:
+            sync_strategy_stream_scope(api, contracts, scope)
         refreshed = history_jobs.poll(('index_history', 'TMF', id(api)),
             load_history, interval=30)
         if refreshed:
@@ -8370,7 +8382,7 @@ def index_operation_snapshot(seed_data, seconds):
         specs = index_operation_model_specs(snapshot, quantity, profile, costs, version)
         snapshot['model_specs'] = specs
         snapshot['short_wave_lifecycle'] = True
-        if recording.is_set() or cursors.get('_short_wave_monitor'):
+        if recording.is_set():
             record_operation_models('指數操作計畫', specs if recording.is_set() else [], api, seconds,
                                     tracker=tracker, cursors=cursors, short_context=snapshot, record_enabled=recording.is_set())
         return snapshot, int(snapshot['fresh'])
@@ -8400,7 +8412,10 @@ def index_operation_snapshot(seed_data, seconds):
         stream.setdefault('intraday_background_workers', weakref.WeakSet()).add(worker)
     previous = worker.result('index_plan')
     worker.configure('index_plan', signature, previous['rows'] if previous else {}, seconds, update, ready,
-                     lambda: sync_strategy_stream_scope(api, [], scope), low_priority=True)
+                     lambda: sync_strategy_stream_scope(api, [], scope), low_priority=True, resource=scope)
+    st.session_state['_index_plan_bound_api'] = api
+    if not is_visible:
+        return None
     result = worker.result('index_plan')
     pending = result is None
     result = result or previous
@@ -8497,10 +8512,13 @@ def render_short_wave_status(summary, snapshot, current):
         if reason or not fresh:
             st.caption(reason or '等待最新串流')
     st.markdown(
-        "<div style='white-space:nowrap;overflow-x:auto;font-size:.78rem;color:#cbd5e1'>"
+        "<div style='font-size:.78rem;color:#cbd5e1'>"
+        "<div style='white-space:nowrap;overflow-x:auto'>"
         f"{status}　<span style='color:#67e8f9'>今日模型</span> "
-        f"進場 {summary.get('confirmed', 0)}｜有效 {summary.get('valid', 0)}｜"
-        f"持倉 {summary.get('open', 0)}｜缺口 {summary.get('gaps', 0)}</div>",
+        f"進場 {summary.get('confirmed', 0)}｜持倉 {summary.get('open', 0)}</div>"
+        f"<div>已確認有效 {summary.get('valid', 0)}｜完整待同步 {summary.get('pending_sync', 0)}｜"
+        f"已進場缺口 {summary.get('entered_gaps', 0)}｜未進場缺口 {summary.get('unentered_gaps', 0)}"
+        f"（缺口合計 {summary.get('gaps', 0)}）</div></div>",
         unsafe_allow_html=True,
     )
     if summary.get('recent'):
@@ -22526,6 +22544,54 @@ def retain_open_model_positions(api, source, stock=False):
                          lambda: sync_strategy_stream_scope(api, [], scope), low_priority=True)
 
 
+def update_index_held_evidence(tracker, api, state, scope, display_contracts, cursors):
+    """Continue confirmed index positions without calculating or publishing a plan."""
+    pending = cursors.get('_index_evidence_pending')
+    if pending is not None:
+        receipt, committed = pending
+        if not receipt.done():
+            return 0  # Keep the existing subscription and uncommitted ticks intact.
+        cursors.pop('_index_evidence_pending')
+        if receipt.result():
+            cursors.update(committed)
+    now = datetime.now(pytz.timezone('Asia/Taipei'))
+    day = get_futures_trading_date(now).date().isoformat()
+    # On a busy read, let the worker retry without changing the retained scope.
+    positions = {row['交易ID']: row for row in tracker.active_plans('指數操作計畫', day)
+                 if row.get('模擬進場價') is not None and row.get('模擬出場價') is None
+                 and not row.get('到期未確認') and row.get('觸發商品')}
+    with state['lock']:
+        subscriptions = dict(state.get('subscriptions', {}))
+        codes = {row['觸發商品'] for row in positions.values()}
+        contracts = {str(contract.code): contract for contract in display_contracts}
+        retained = set()
+        for code in codes | contracts.keys():
+            subscription = subscriptions.get(code)
+            if subscription is None:
+                continue
+            retained.add(code)
+            if subscription.get('status') == 'active':
+                subscription['last_used'] = time.monotonic()
+                contracts.pop(code, None)
+            elif subscription.get('contract') is not None:
+                contracts[code] = subscription['contract']
+    lookup = getattr(getattr(api, 'contracts', None), 'get', None)
+    if callable(lookup):
+        for code in codes - retained - contracts.keys():
+            contract = lookup(code)
+            if contract is not None and str(contract.code) == code:
+                contracts[code] = contract
+    sync_strategy_stream_scope(api, list(contracts.values()), scope, retained_codes=retained)
+    quotes = held_model_quotes(positions, state, api, False, day, now, cursors)
+    if quotes:
+        receipt = tracker.submit_confirmed([], quotes)
+        if receipt is not None:
+            cursors['_index_evidence_pending'] = (receipt, {
+                quote['持倉成交代碼']: quote['持倉成交游標'] for quote in quotes.values()
+            })
+    return len(quotes)
+
+
 def held_model_quotes(positions, state, api, stock, day, now, cursors):
     if not (model_market_open({'市場': '股票' if stock else '期貨'}, now)
             or model_market_open({'市場': '股票' if stock else '期貨'}, now - timedelta(seconds=30))):
@@ -23330,6 +23396,17 @@ def record_operation_models(source, specs, api, seconds, tracker=None, cursors=N
     specs = [dict(spec) for spec in specs if spec]
     active = tracker.active_plans(source, day)
     cursors = st.session_state.setdefault('_operation_model_cursors', {}) if cursors is None else cursors
+    # Do not advance evidence/permissions past a batch until SQLite confirms it.
+    # Other pages keep their existing producer contract.
+    submit_confirmed = getattr(tracker, 'submit_confirmed', None) if source == '指數操作計畫' else None
+    pending = cursors.get('_index_evidence_pending')
+    if pending is not None:
+        receipt, committed = pending
+        if not receipt.done():
+            return
+        cursors.pop('_index_evidence_pending')
+        if receipt.result():
+            cursors.update(committed)
     if short_context is not None:
         short_context['short_wave_trading_day'] = day
         previous = cursors.get('_short_wave_direction', {})
@@ -23390,21 +23467,32 @@ def record_operation_models(source, specs, api, seconds, tracker=None, cursors=N
             for tick in quote['成交證據']
         ]} for key, quote in quotes.items() if datetime.fromisoformat(quote['來源時間']) >= resumed_at}
     if signals or quotes:
-        if tracker.submit(signals, quotes):
-            for signal in signals:
-                if signal.get('短波鎖定'):
-                    cursors['_short_wave_direction'] = {'contract': signal['代碼'], 'direction': signal['方向'],
-                                                       'day': day, 'entry': signal['進場價']}
-            for spec in specs:
-                quote = quotes.get('期貨|' + spec['商品鍵'], {})
-                if quote.get('序號') is not None:
-                    # Option composite identity appends a leg hash to the original three-part stream epoch.
-                    stream = quote['串流識別'].rsplit(':', 1)[0] if spec.get('選擇權腿') else quote['串流識別']
-                    cursors[spec['商品鍵']] = {'stream': stream, 'sequence': quote['序號'],
-                                            'time': quote['來源時間'], 'allowed': spec['進場許可'], 'direction': spec['方向']}
-                    if spec.get('短波管理'):
-                        cursors[spec['商品鍵']].update(short_id=quote.get('短波許可計畫ID'),
-                                                          time=quote.get('進場許可時間') or quote['來源時間'])
+        committed = {}
+        for signal in signals:
+            if signal.get('短波鎖定'):
+                committed['_short_wave_direction'] = {'contract': signal['代碼'], 'direction': signal['方向'],
+                                                      'day': day, 'entry': signal['進場價']}
+        for spec in specs:
+            quote = quotes.get('期貨|' + spec['商品鍵'], {})
+            if quote.get('序號') is not None:
+                # Option composite identity appends a leg hash to the original three-part stream epoch.
+                stream = quote['串流識別'].rsplit(':', 1)[0] if spec.get('選擇權腿') else quote['串流識別']
+                cursor = {'stream': stream, 'sequence': quote['序號'], 'time': quote['來源時間'],
+                          'allowed': spec['進場許可'], 'direction': spec['方向']}
+                if spec.get('短波管理'):
+                    cursor.update(short_id=quote.get('短波許可計畫ID'),
+                                  time=quote.get('進場許可時間') or quote['來源時間'])
+                committed[spec['商品鍵']] = cursor
+        if submit_confirmed is not None:
+            receipt = submit_confirmed(signals, quotes)
+            if receipt is not None:
+                if not receipt.done():
+                    cursors['_index_evidence_pending'] = (receipt, committed)
+                elif receipt.result():
+                    cursors.update(committed)
+        elif tracker.submit(signals, quotes):
+            cursors.update(committed)
+
 def read_operation_protection(source, keys):
     if not keys or not st.session_state.get('sj_logged_in', False):
         return {}
@@ -26319,6 +26407,8 @@ tab1, tab_fibo, tab2, tab_db, tab_company, tab3 = st.tabs([
     "📅 股市行事曆",
 ], key="main_workspace_active_tab", on_change="rerun")
 
+if not tab_fibo.open and (index_visibility := st.session_state.get('_index_plan_visible')) is not None:
+    index_visibility.clear()
 if not tab_fibo.open and (recording := st.session_state.get('_index_model_recording')) is not None:
     recording.clear()
 
@@ -29079,8 +29169,21 @@ with tab_fibo:
         recording.set()
     else:
         recording.clear()
+    if not (active_plan and not option_page):
+        if (index_visibility := st.session_state.get('_index_plan_visible')) is not None:
+            index_visibility.clear()
+        current_api = st.session_state.get('sj_api')
+        # Broker recovery reruns the whole app. Rebind held monitoring even
+        # when the index plan is still hidden; no new plan is generated.
+        if (current_api is not None and st.session_state.get('sj_logged_in')
+                and (bound_api := st.session_state.get('_index_plan_bound_api')) is not None
+                and bound_api is not current_api):
+            index_operation_snapshot([], max(1, int(st.session_state.get('index_scenario_seconds', 5))),
+                                     is_visible=False)
     if st.session_state.get('sj_api') is not None:
-        if previous_source and previous_source != next_source:
+        # The index job already owns and polls its held positions; do not create
+        # a competing producer during navigation or while a commit is pending.
+        if previous_source and previous_source != next_source and previous_source != '指數操作計畫':
             retain_open_model_positions(st.session_state.sj_api, previous_source)
         if not option_page:
             sync_strategy_stream_scope(st.session_state.sj_api, [], 'index')
