@@ -244,6 +244,15 @@ def test_completed_opening_range_releases_an_alternative_without_relaxing_risk(p
                _ma5=ma5, _交易日漲停價=115, _交易日跌停價=85)
     evaluate = patterns['calculate_daytrade_filter_result']
     allowed = evaluate(row, side)
+    sign = 1 if side == '多頭' else -1
+    edge = 104 if sign == 1 else 96
+    adverse = {**row, '_stock_market_bias': '偏空' if sign == 1 else '偏多', '_risk_atr14': 5}
+    assert not evaluate(adverse, side)['eligible']
+    held = {**adverse, '_daytrade_completed_first': edge + sign,
+            '_daytrade_completed_second': edge + sign * .5,
+            '_daytrade_second_low' if sign == 1 else '_daytrade_second_high': edge,
+            '_daytrade_close': edge + sign}
+    assert evaluate(held, side)['eligible']
     assert allowed['eligible'] and allowed['stock_setup']['entry'] == entry
     assert allowed['rule'].startswith('觀察：接近') and '同向量能回升' in allowed['rule']
     costs = {**DEFAULT_COSTS, 'slippage_ticks': 0}
