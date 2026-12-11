@@ -713,7 +713,7 @@ def advance(record, quote):
         event(row, '資料不足' if row['到期未確認'] else '訊號失效', ts.isoformat(),
               '契約已到期；沒有結算或到期前平倉證據，不估算損益')
         return row
-    if prior is not None and ts == prior and row['狀態'] != '等待進場' and quote.get('序號') == row.get('最後序號') and quote.get('串流識別') == row.get('串流識別'):
+    if (quote.get('有效') or not str(row.get('代碼', '')).startswith('TMF')) and prior is not None and ts == prior and row['狀態'] != '等待進場' and quote.get('序號') == row.get('最後序號') and quote.get('串流識別') == row.get('串流識別'):
         return row
     text = ts.isoformat()
     stream = quote.get('串流識別')
@@ -731,6 +731,9 @@ def advance(record, quote):
     old_seq = row.get('串流序號', {}).get(stream) if stream else row.get('最後序號')
     if stream == old_stream and seq is not None and old_seq is not None and seq <= old_seq:
         if quote.get('有效'):
+            return row
+        if quote.get('等待微台成交') and row.get('模擬進場價') is not None:
+            row['等待微台成交'] = True
             return row
         seq = None  # Record the invalid source without rewinding the last observed evidence cursor.
     if seq is not None and old_seq is not None and seq > old_seq + 1:
@@ -750,14 +753,16 @@ def advance(record, quote):
             row['資料缺口'] = True
             event(row, '資料不足', text, '行情過期、來源失效或成交證據不足')
         return row
+    row.pop('等待微台成交', None)
     gap_limit = max(30, float(quote.get('更新秒數', 5)) * 3)
     sequential = bool(stream and stream == old_stream and seq is not None and old_seq is not None and seq == old_seq + 1)
     rest_bridge = row.get('策略') == '波段' and quote.get('休市銜接') and sequential
     elapsed = (ts - prior).total_seconds() if prior is not None else 0
     volume_delta = None
-    if row.get('市場') == '股票':
+    micro = row.get('計畫來源') == '指數操作計畫' and str(row.get('代碼', '')).startswith('TMF')
+    if row.get('市場') == '股票' or micro:
         previous_total = number(row.pop('前次累計成交量', None))
-        volumes = quote.get('股票成交量')
+        volumes = quote.get('微台成交量' if micro else '股票成交量')
         if isinstance(volumes, (list, tuple)) and len(volumes) == 2:
             tick_volume, current_total = map(number, volumes)
             if tick_volume is not None and current_total is not None and 0 <= tick_volume <= current_total and current_total > 0:
@@ -929,7 +934,17 @@ def advance(record, quote):
         row.pop('暫定收盤', None)
         event(row, '已平倉', text)
     elif row.get('保利規則') == PROTECTION_POLICY:
-        update_profit_protection(row, price, text, pnl)
+        if micro and row.get('資料缺口'):
+            # Keep the official floor frozen. Only the display projection sees recovered ticks.
+            reference = row.get('恢復參考保價', row.get('保利價'))
+            shadow = {**row, '資料缺口': False, '事件': [], '保利價': reference,
+                      '保利最大浮盈': row.get('恢復參考浮盈', 0)}
+            update_profit_protection(shadow, price, text, pnl)
+            row['恢復參考浮盈'] = shadow['保利最大浮盈']
+            if shadow.get('保利價') is not None and shadow.get('保利更新時間') == text:
+                row['恢復參考保價'] = shadow['保利價']
+        else:
+            update_profit_protection(row, price, text, pnl)
     return row
 
 

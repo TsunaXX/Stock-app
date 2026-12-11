@@ -511,7 +511,7 @@ def test_index_entry_alert_distinguishes_live_permission_from_model_fill_and_ded
     snapshot['live_price'] = 20000
     render(snapshot, {})
     render(snapshot, {})
-    assert len(toasts) == 1 and '可進場' in toasts[0] and '尚未確認成交' in captions[-1]
+    assert len(toasts) == 1 and '可進場' in toasts[0] and '可進場' in captions[-1]
     held = {plan['商品鍵']: {**plan, '狀態': '模擬持倉', '交易ID': 'new-fill',
                          '模擬進場價': 20001., '進場時間': NOW.isoformat()}}
     render(snapshot, held)

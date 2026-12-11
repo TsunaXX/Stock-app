@@ -293,6 +293,8 @@ def _stream_payload(api, payload, security_type):
                     '序號': sequence, '串流識別': identity, '有效': True}
             if security_type == 'STK' and 'volume' in values and 'total_volume' in values:
                 tick['股票成交量'] = (values['volume'], values['total_volume'])
+            if security_type == 'FOP' and code.startswith('TMF') and 'total_volume' in values:
+                tick['微台成交量'] = (values.get('volume'), values['total_volume'])
             buffer.append(tick)
             auction = state.get('stock_auction_closes', {}).get(code) if security_type == 'STK' else None
             if auction and auction['time'] == updated_at and auction['price'] == close:
@@ -5293,13 +5295,25 @@ def index_plan_protection_card(row):
             status = '保利出場' if row.get('出場原因') == '保利' else '已平倉'
         elif state == '訊號失效':
             status = '計畫失效'
+        elif row.get('等待微台成交') and state == '模擬持倉':
+            status = '等待新成交｜保價暫停'
         elif state in ('監控中斷', '資料不足'):
             status = '行情待確認｜保價暫停' if row.get('模擬進場價') is not None else '等待成交證據'
         elif row.get('模擬進場價') is None:
             status = '等待進場'
         elif row.get('資料缺口'):
-            status = '持倉有行情缺口｜保價暫停'
-        elif status == '未啟動':
+            status = '歷史缺口｜持倉待確認'
+            reference = row.get('恢復參考保價')
+            if reference is not None:
+                value = f"參考保 {reference:,.0f}"
+            else:
+                status += '｜恢復後未達保利條件'
+        if row.get('資料缺口') and row.get('模擬進場價') is not None and state != '已平倉':
+            last = row.get('保利價')
+            confirmed = (f"最後確認 {last:,.0f}（{_model_time_text(row.get('保利更新時間'))}）"
+                         if last is not None else '中斷前未啟動')
+            status += '｜' + confirmed
+        elif state == '模擬持倉' and status == '未啟動':
             status = f"未達 1R（{row.get('保利最大浮盈(R)', 0) or 0:.2f}R）"
     return {'label': '移動保利', 'value': value, 'detail': status,
             'color': '#ffc107' if row and (row.get('資料缺口') or '待確認' in status) else '#40c4ff'}
@@ -8421,17 +8435,17 @@ def render_short_wave_status(summary, snapshot, current):
         identity = row.get('原始計畫ID')
         if not identity or not row.get('短波鎖定'):
             continue
-        name = f"{row['代碼']} 微台 短波5分K｜{'多' if row['方向'] == '偏多' else '空'}"
+        name = f"微台5分{'多' if row['方向'] == '偏多' else '空'}"
         messages = []
         if row.get('提醒觸發時間') and row.get('提醒觸發價') is not None:
             messages.append(('提醒', row['提醒觸發時間'],
-                             f"{name}｜可進場 {row['進場價']:,.0f} 點（觸發 {row['提醒觸發價']:,.0f} 點）"))
+                             f"{name}｜可進 {row['進場價']:,.0f}・現 {row['提醒觸發價']:,.0f}"))
         if row.get('模擬進場價') is not None:
             messages.append(('進場', row.get('進場時間'),
-                             f"{name}｜模型已記錄進場 {row['模擬進場價']:,.0f} 點"))
+                             f"{name}｜模擬進場 {row['模擬進場價']:,.0f}"))
         if row.get('狀態') == '訊號失效':
             messages.append(('取消', row.get('訊號失效時間'),
-                             f"{name}｜取消進場（{row.get('訊號失效原因') or '計畫已失效'}）"))
+                             f"{name}｜取消進場"))
         if row.get('狀態') == '已平倉':
             messages.append(('出場', row.get('結案時間'),
                              f"{name}｜模型已出場（{row.get('出場原因', '已結案')}）"))
@@ -8446,7 +8460,7 @@ def render_short_wave_status(summary, snapshot, current):
                                       and not permission and not row.get('進場許可終止時間')
                                       and _safe_number(snapshot.get('live_price')) is not None
                                       and not entry_quality_reason(row, snapshot['live_price'])):
-                    st.toast(message + f"｜計畫 {identity[:10]}", icon='🔔')
+                    st.toast(message, icon='🔔')
     while len(notices) > 128:
         notices.pop(next(iter(notices)))
     status = html.escape(permission or '觀察點位｜待發布短波模型計畫')
@@ -8493,7 +8507,7 @@ def render_short_wave_status(summary, snapshot, current):
         with st.expander('最近三筆短波模型交易'):
             st.dataframe(pd.DataFrame([{
                 '計畫': (row.get('原始計畫ID') or '')[:10], '方向': row['方向'],
-                '進場時間': row.get('進場時間'), '模擬進場': row.get('模擬進場價'),
+                '進場時間': _model_time_text(row.get('進場時間')), '模擬進場': row.get('模擬進場價'),
                 '模擬出場': row.get('模擬出場價'), '狀態': row.get('出場原因') or row['狀態'],
                 '缺口': bool(row.get('資料缺口')),
             } for row in summary['recent']]), hide_index=True, width='stretch')
@@ -8526,7 +8540,7 @@ def render_index_entry_alert(snapshot, protection):
         identity = (spec['代碼'], direction)
         last = old.get('notified', float('-inf')) if old.get('identity') == identity else float('-inf')
         if ready:
-            message = f"{name}｜可進場 {price:,.0f} 點（尚未確認成交）"
+            message = f"微台{kind}｜{'多' if direction == '偏多' else '空'}可進場 {price:,.0f}"
             messages.append(message)
             if now - last >= 20 and (old.get('identity') != identity or not old.get('ready')):
                 st.toast(message, icon='🔔')
@@ -23287,6 +23301,9 @@ def operation_model_samples(specs, api, seconds, now_value=None, after=None):
                  '來源時間': last.get('來源時間', source_time), '休市': not model_market_open(spec, now),
                  '進場許可': spec['進場許可'], '許可方向': spec['方向'], '進場許可時間': last.get('來源時間'), '收盤確認': valid and (
                      dt_time(13, 45) <= source.time() < dt_time(15) or dt_time(5) <= source.time() < dt_time(8, 45))}
+        if (spec.get('計畫來源') == '指數操作計畫' and not disconnected and not valid
+                and last.get('微台成交量') and age is not None and age > 30):
+            quote['等待微台成交'] = True
         if managed:
             quote['短波管理'] = True
             quote['短波許可計畫ID'] = locked_id

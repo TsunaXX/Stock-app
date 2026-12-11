@@ -213,3 +213,26 @@ def test_new_version_labels_keep_legacy_names_and_identify_protection():
                                                  {'策略版本':'V1.1-new','市場':'股票','建立時間':'2026-10-19'}])
     assert labels['stock', 'V1.0-old'] == '原版本'
     assert labels['stock', 'V1.1-new'] == 'V1.1-stock-20261019-保利'
+
+
+def test_micro_index_gap_reference_never_becomes_verified_floor():
+    s = protected_signal(市場='期貨', 代碼='TMFL6', 計畫來源='指數操作計畫', 方向='偏空',
+                         進場價=100., 停損價=110., 跳動點=1, 乘數=10, 期交稅率=.00002)
+    s['目標價'] = 50.
+    holding = advance(new_trade(s), quote(100))
+    broken = advance(holding, quote(98, 1, 有效=False))
+    recovered = advance(broken, quote(80, 2))
+    assert recovered['資料缺口'] and recovered['恢復參考保價'] > 80
+    assert recovered.get('保利價') is None
+    assert advance(recovered, quote(95, 3))['狀態'] == '模擬持倉'
+
+
+def test_quiet_micro_index_session_reconciles_volume_before_marking_gap():
+    s = protected_signal(市場='期貨', 代碼='TMFL6', 計畫來源='指數操作計畫', 乘數=10, 期交稅率=.00002)
+    first = quote(100, 序號=1, 串流識別='micro', 微台成交量=(1, 200))
+    holding = advance(new_trade(s), first)
+    paused = advance(holding, {**first, '等待微台成交': True, '有效': False})
+    assert paused['等待微台成交'] and not paused['資料缺口']
+    resumed = quote(101, 45, 序號=2, 串流識別='micro', 微台成交量=(2, 202))
+    assert not advance(paused, resumed)['資料缺口']
+    assert advance(paused, {**resumed, '微台成交量': (2, 203)})['資料缺口']
