@@ -5546,7 +5546,8 @@ def calculate_short_wave_plan(api, direction, precise=False):
             'rr': (abs(target - entry) / abs(entry - stop)) if entry != stop else None,
             'trigger': trigger, 'momentum_ready': momentum_ready,
             'ema_fast': ema_fast, 'ema_slow': ema_slow, 'volume_ratio': volume_ratio,
-            **({'atr': atr, 'previous_high': float(previous_bar['High']),
+            **({'completed_bar_end': (pd.Timestamp(data.index[-2]) + pd.Timedelta(minutes=5)).isoformat(),
+                'atr': atr, 'previous_high': float(previous_bar['High']),
                 'previous_low': float(previous_bar['Low'])} if precise else {}),
         }
     except Exception:
@@ -8226,12 +8227,22 @@ def prepare_short_wave_spec(specs, active, snapshot, cursors, enabled):
                 return None
         elif not previous.get('reset', False) and previous.get('entry') is not None:
             sign = 1 if direction == '偏多' else -1
-            if sign * (price - previous['entry']) >= 0:
-                snapshot['short_wave_permission'] = '等待原訊號解除，再評估同向計畫'
+            terminal = previous.get('terminal')
+            bar_end = wave.get('completed_bar_end')
+            new_structure = False
+            if terminal and bar_end and draft.get('進場價') != previous['entry']:
+                end = pd.Timestamp(bar_end)
+                closed = pd.Timestamp(terminal)
+                end = end.tz_localize('Asia/Taipei') if end.tzinfo is None else end
+                closed = closed.tz_localize('Asia/Taipei') if closed.tzinfo is None else closed
+                new_structure = end > closed
+            if not new_structure and sign * (price - previous['entry']) >= 0:
+                snapshot['short_wave_permission'] = '等待原訊號解除或新的完整 5 分 K 點位'
                 return None
-            previous['reset'] = True
+            if not new_structure:
+                previous['reset'] = True
     snapshot['short_wave_permission'] = ''
-    return {**draft, '策略版本': draft['策略版本'] + '-短波鎖定2', '短波鎖定': True, '短波管理': True}
+    return {**draft, '策略版本': draft['策略版本'] + '-短波鎖定3', '短波鎖定': True, '短波管理': True}
 
 
 def refresh_index_background_history(api, seed_data):
@@ -23288,11 +23299,19 @@ def record_operation_models(source, specs, api, seconds, tracker=None, cursors=N
         short_context['short_wave_trading_day'] = day
         previous = cursors.get('_short_wave_direction', {})
         contract = (short_context.get('live_snapshot') or {}).get('contract_code')
-        if contract and record_enabled and (previous.get('day'), previous.get('contract')) != (day, contract):
+        changed_contract = (previous.get('day'), previous.get('contract')) != (day, contract)
+        wave = short_context.get('short_wave') or {}
+        bar = wave.get('completed_bar_end')
+        check_terminal = (bar and previous.get('entry') is not None and not previous.get('terminal')
+                          and previous.get('checked_bar') != bar
+                          and not any(row.get('計畫類型') == '短波5分K' and row.get('代碼') == contract for row in active))
+        if contract and record_enabled and (changed_contract or check_terminal):
             recent = tracker.short_wave_summary(contract + '|短波5分K', day).get('current')
             cursors['_short_wave_direction'] = {
                 'day': day, 'contract': contract, 'direction': recent['方向'] if recent else short_context.get('short_wave_direction'),
-                'entry': recent.get('進場價') if recent else None,
+                'entry': recent.get('進場價') if recent else previous.get('entry') if not changed_contract else None,
+                'checked_bar': bar,
+                'terminal': (recent.get('結案時間') or recent.get('訊號失效時間')) if recent else None,
             }
         selected = prepare_short_wave_spec(specs, active, short_context, cursors, record_enabled)
         cursors['_short_wave_monitor'] = bool(selected or any(row.get('計畫類型') == '短波5分K' for row in active))
