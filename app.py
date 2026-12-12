@@ -8322,6 +8322,7 @@ def index_operation_snapshot(seed_data, seconds, *, is_visible=True):
     recording = st.session_state.setdefault('_index_model_recording', threading.Event())
     costs, version = load_model_tracking_costs(), get_operation_model_version('指數操作計畫')
     tracker = get_model_tracker(get_app_secret('gsheet_api_url') or '')
+    st.session_state['_monitor_tracker'] = tracker
     worker = get_intraday_background()
     signature = data_version([id(api), seconds, profile, quantity, costs, version, tracker is not None,
                               st.session_state.get('_index_refresh_generation', 0), recording.is_set()])
@@ -15961,12 +15962,13 @@ def render_shioaji_recovery():
     if restore_shioaji_login() or was_logged_in != bool(st.session_state.get('sj_logged_in')):
         st.rerun()
     api = st.session_state.get('sj_api')
-    if api is not None and _stream_state(api).get('connection_down'):
-        st.caption('行情暫時中斷；自動重連中，保留監控範圍。')
-    elif st.session_state.get('sj_connection_error'):
+    if st.session_state.get('sj_connection_error'):
         st.caption('連線恢復待重試；使用既有登入資料，最長五分鐘退避。')
     if api is not None and st.session_state.get('sj_logged_in'):
-        st.success('✅ 永豐 API 已登入')
+        if _stream_state(api).get('connection_down'):
+            st.warning('永豐 API 已登入，行情中斷')
+        else:
+            st.success('✅ 永豐 API 已登入')
         sample = get_cached_shioaji_usage(api)
         if sample:
             remaining, checked_at = sample
@@ -15974,6 +15976,22 @@ def render_shioaji_recovery():
                        f'（{checked_at:%H:%M:%S} 查詢）')
         else:
             st.caption('📊 API 今日剩餘流量：等待永豐回傳，將自動重試。')
+    from monitoring import enabled, repair_subscriptions, snapshot
+    if enabled('health'):
+        stream = _stream_state(api) if api is not None and st.session_state.get('sj_logged_in') else None
+        tracker = st.session_state.get('_monitor_tracker')
+        if stream or tracker:
+            try:
+                def in_session(contract, now):
+                    session = now - timedelta(days=1) if now.hour < 5 else now
+                    return not is_market_closed_func(session.date()) and _is_contract_stream_session(contract, session)
+                lines = snapshot(stream, st.session_state.get('_intraday_background'), tracker, in_session)
+                if stream and stream.get('subscriptions'):
+                    repair_subscriptions(stream, api, get_public_maintenance_jobs, ensure_market_stream_subscription, in_session)
+                if lines:
+                    st.caption('  \n'.join(lines))
+            except (AttributeError, TypeError, ValueError, KeyError, RuntimeError):
+                st.caption('監控狀態待重新確認')
 
 
 @st.cache_data(ttl=300, max_entries=512)
@@ -22719,6 +22737,7 @@ def background_intraday_rows(room, rows, visible_codes=None, strategy_mode='當�
     scope = room if worker is None else f'{room}_{id(worker)}'
     window_open = intraday_auto_window_open
     tracker = get_model_tracker(get_app_secret('gsheet_api_url') or '')
+    st.session_state['_monitor_tracker'] = tracker
     tracking_config, stock_direction = model_tracking_config(room, stock, direction_choice)
     if stock:
         strategy_mode = '當沖' if st.session_state.get('indep_strategy_mode' if room == 'stock_independent' else 'risk_filter_strategy_mode', '當沖') == '當沖' else '波段'
@@ -23728,6 +23747,7 @@ def record_model_table(room, rows, stock, mode, direction_choice='自動'):
     mode = '當沖' if mode == '當沖' else '波段'
     config, direction = model_tracking_config(room, stock, direction_choice)
     tracker = get_model_tracker(get_app_secret('gsheet_api_url') or '')
+    st.session_state['_monitor_tracker'] = tracker
     scope = job_room + '_' + str(id(worker))
 
     def update(plans):
@@ -24158,6 +24178,7 @@ def render_model_tracking_room():
 - **調成本**　「費用設定」套用於新訊號。模型依成交證據估算滑價、手續費與稅費，不會送出券商委託。
         """)
     tracker = get_model_tracker(get_app_secret('gsheet_api_url') or '')
+    st.session_state['_monitor_tracker'] = tracker
     tracker.last_activity = time.monotonic()
     cols = st.columns(4)
     with cols[0]:

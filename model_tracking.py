@@ -2497,6 +2497,9 @@ class ModelTracker:
                     pending = self.queue.get(timeout=.25)
                 started = time.monotonic()
                 applied_source = self.process(*pending[:2])
+                if applied_source is not False and pending[1]:
+                    self.health.update(最後寫入時間=datetime.now(TZ).strftime('%H:%M:%S'),
+                                       最後提交時鐘=time.monotonic(), 寫入異常=False)
                 if len(pending) == 3:
                     pending[2].set_result(applied_source is not False)
                 self.health['記錄耗時'] = time.monotonic()-started
@@ -2506,6 +2509,7 @@ class ModelTracker:
             except queue.Empty:
                 pass
             except Exception as exc:
+                self.health['寫入異常'] = True
                 if database_busy(exc):
                     self.error = busy_message
                     self.stop.wait(.25)
@@ -2524,8 +2528,10 @@ class ModelTracker:
 
     def run_sync(self):
         # Slow HTTP/retries must never stop the ordered local evidence writer.
+        failures = 0
         while not self.stop.is_set():
-            if time.monotonic() - self.last_sync >= self.sync_seconds:
+            delay = max(self.sync_seconds, min(300, self.sync_seconds * 2 ** failures))
+            if time.monotonic() - self.last_sync >= delay:
                 self.last_sync = time.monotonic()
                 try:
                     with closing(self.db()) as db, db:
@@ -2534,7 +2540,9 @@ class ModelTracker:
                         self.sync()
                     if self.archive_requests:
                         self.load_event_archive(sorted(self.archive_requests)[0])
+                    failures = 0
                 except Exception as exc:
+                    failures = min(6, failures + 1)
                     self.error = '本機資料庫忙碌；保留待同步並自動重試' if database_busy(exc) else str(exc)
                     self.status = '待同步／本機保留'
                     try:

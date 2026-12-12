@@ -59,6 +59,8 @@ class IntradayBackground:
     def remove(self, room):
         with self.lock:
             job = self.jobs.pop(room, None)
+            if '_held_' in room:
+                self.stats.pop(room, None)
             if job:
                 job['cancelled'] = True
                 if not job['running']:
@@ -78,6 +80,15 @@ class IntradayBackground:
             for room in list(self.jobs):
                 self.remove(room)
         self.wake.set()
+
+    def recover_timer(self):
+        """Called under the worker lock. Never replace a running or disconnected worker."""
+        if self.closed or not self.jobs or self.thread.is_alive() or not self.alive():
+            return
+        for job in self.jobs.values():
+            job.update(running=False, next=0)
+        self.thread = threading.Thread(target=self._run, name='intraday-background', daemon=True)
+        self.thread.start()
 
     def _run(self):
         disconnected = None
@@ -100,14 +111,16 @@ class IntradayBackground:
                     if self.closed or job['cancelled'] or time.monotonic() < job['next']:
                         continue
                     job['running'] = True
-                started = time.monotonic()
+                    job['started'] = started = time.monotonic()
                 rows, count, error, outside = job['rows'], 0, None, False
                 try:
                     outside = not job['ready']()
                     if not outside:
                         rows, count = job['update'](copy.deepcopy(rows))
+                    version = data_version(rows.to_dict('records') if isinstance(rows, pd.DataFrame) else rows)
                 except Exception as exc:
-                    error = type(exc).__name__
+                    rows, count, error = job['rows'], 0, type(exc).__name__
+                    version = (job.get('result') or {}).get('version')
                 checked = datetime.now().astimezone().isoformat()
                 with self.lock:
                     job['running'] = False
@@ -115,7 +128,6 @@ class IntradayBackground:
                         self._release(job)
                         continue
                     prior = job['result'] or {}
-                    version = data_version(rows.to_dict('records') if isinstance(rows, pd.DataFrame) else rows)
                     changed = count and version != prior.get('version')
                     job['result'] = {'rows': rows, 'count': count, 'error': error,
                                      'outside': outside, 'checked_at': checked,

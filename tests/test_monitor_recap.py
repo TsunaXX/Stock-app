@@ -72,3 +72,50 @@ def test_futures_handoff_uses_retained_alias_and_ordered_ticks(tmp_path):
     assert tracker.records()[0]['出場原因'] == '停利'
     job['update']({})
     assert unsubscribed == ['TMFJ6']
+
+
+def test_health_quiet_market_does_not_create_requests():
+    from monitoring import snapshot, repair_subscriptions
+    from types import SimpleNamespace
+    import threading
+    state = dict(lock=threading.RLock(), subscriptions={'TMF':dict(contract='TMF',status='active')},
+                 strategy_stream_scopes={'index_1':{'TMF'}},
+                 model_tick_buffers={'TMF':[{'來源時間':at(0)}]})
+    check = lambda *args: True
+    assert '正常' in snapshot(state,None,None,check,NOW)[0]
+    assert '30秒' in snapshot(state,None,None,check,NOW+timedelta(seconds=31))[0]
+    assert '休市' in snapshot(state,None,None,lambda *a:False,NOW)[0]
+    repairs = []
+    pool = SimpleNamespace(poll=lambda key, job, interval: job())
+    def repair():
+        repair_subscriptions(state, None, lambda:pool, lambda api, code:repairs.append(code), check)
+    repair()
+    assert not repairs
+    state['subscriptions']['TMF']['status']='error'
+    repair()
+    assert repairs == ['TMF']
+    state['connection_down']=True
+    repair()
+    assert repairs == ['TMF'] and '中斷' in snapshot(state,None,None,check,NOW)[0]
+
+
+def test_worker_restart_only_when_stopped():
+    import threading
+    from market_automation import IntradayBackground
+    from monitoring import job_health
+    worker = IntradayBackground(lambda:True)
+    worker.close()
+    worker.thread.join(2)
+    assert not worker.thread.is_alive()
+    worker.closed = False
+    ran = threading.Event()
+    try:
+        worker.configure('stock', 1, {}, 5, lambda seed:(ran.set() or seed,1),
+                         lambda:True, lambda:None)
+        job_health(worker,0)
+        restarted = worker.thread
+        assert ran.wait(2)
+        job_health(worker,0)
+        assert worker.thread is restarted
+    finally:
+        worker.close()
