@@ -547,7 +547,9 @@ def lifecycle_adapter(tmp_path):
                      目標價=41334 if direction == '偏多' else 41150, 進場許可=rr_ready)
         snapshot = {'fresh': True, 'live_snapshot': {'contract_code': 'TMFJ6'}, 'live_price': price,
                     'short_wave_direction': direction,
-                    'short_wave': {'atr': 50., 'ema_fast': 41251., 'previous_high': 41272., 'previous_low': 41231.}}
+                    'hourly': {'direction': direction},
+                    'intraday_state': {'is_up_bar': direction == '偏多', 'is_down_bar': direction == '偏空'},
+                    'short_wave': {'atr': 50., 'ema_slow': 41251., 'ema_fast': 41251., 'previous_high': 41272., 'previous_low': 41231.}}
         ns['record_operation_models']('指數操作計畫', [draft], object(), 1, tracker=tracker,
                                       cursors=cursor, short_context=snapshot, record_enabled=enabled)
         return snapshot
@@ -589,7 +591,7 @@ def test_short_wave_tracks_buffered_touch_and_exit_and_uses_one_id(tmp_path):
     assert row['出場原因'] == '停損' and row['提醒觸發價'] == 41254
     assert row['提醒觸發時間'] == row['進場時間']
     assert row['發布至提醒秒數'] == .5 and row['提醒後有效秒數'] == 1.
-    assert row['手動進場檢查'] == {'3': '失效', '5': '失效', '10': '失效'}
+    assert row['手動進場檢查'] == {'2': '失效', '3': '失效', '5': '失效', '10': '失效'}
     summary = tracker.short_wave_summary('TMFJ6|短波5分K', NOW.date().isoformat())
     assert summary['recent'][0]['原始計畫ID'] == row['原始計畫ID']
     assert summary['confirmed'] == summary['valid'] == 1 and not summary['open']
@@ -709,4 +711,4 @@ def test_short_wave_replans_after_new_completed_structure():
     snapshot['short_wave']['completed_bar_end'] = '2026-12-11T10:05:00'
     assert prepare([{**draft, '進場價': 36590}], [], snapshot, cursors, True) is None
     assert prepare([{**draft, '進場許可': False}], [], snapshot, cursors, True) is None
-    assert prepare([draft], [], snapshot, cursors, True)['策略版本'].endswith('短波鎖定3')
+    assert prepare([draft], [], snapshot, cursors, True)['策略版本'].endswith('短波鎖定4')
