@@ -22449,7 +22449,7 @@ def stop_intraday_background(room):
         worker.remove(room + '_model')
 
 
-def retain_open_model_positions(api, source, stock=False):
+def retain_open_model_positions(api, source, stock=False, futures=False):
     """Transfer already-subscribed evidence before leaving a page that can publish entries."""
     worker = st.session_state.get('_intraday_background')
     if not st.session_state.get('sj_logged_in', False):
@@ -22457,8 +22457,8 @@ def retain_open_model_positions(api, source, stock=False):
     state = _stream_state(api)
     with state['lock']:
         scopes = state.get('strategy_stream_scopes', {})
-        if stock:
-            rooms = ('stock', 'stock_independent')
+        if stock or futures:
+            rooms = ('stock', 'stock_independent') if stock else ('futures', 'futures_independent')
             names = set(rooms) | {f'{room}{suffix}_{id(worker)}' for room in rooms for suffix in ('', '_model')}
         elif source == '指數操作計畫':
             names = {scope for scope in scopes if scope.startswith(f'index_{id(worker)}_')}
@@ -22476,10 +22476,19 @@ def retain_open_model_positions(api, source, stock=False):
     now = datetime.now(pytz.timezone('Asia/Taipei'))
     day = now.date().isoformat() if stock else get_futures_trading_date(now).date().isoformat()
     try:
-        positions = tracker.open_stock_positions(available | subscribed_codes.keys(), day) if stock else {
-            row['交易ID']: row for row in tracker.active_plans(source, day)
-            if row.get('模擬進場價') is not None and row.get('模擬出場價') is None and not row.get('到期未確認')
-        }
+        if futures:
+            if not hasattr(tracker, 'open_futures_positions'):
+                return
+            positions = {}
+            for row in tracker.open_futures_positions(day):
+                code = state.get('model_futures_codes', {}).get(row['商品鍵']) or row.get('觸發商品')
+                if code:
+                    positions[row['交易ID']] = {**row, '觸發商品': code, '股期持倉': True}
+        else:
+            positions = tracker.open_stock_positions(available | subscribed_codes.keys(), day) if stock else {
+                row['交易ID']: row for row in tracker.active_plans(source, day)
+                if row.get('模擬進場價') is not None and row.get('模擬出場價') is None and not row.get('到期未確認')
+            }
     except OperationalError:
         return  # A temporarily busy model database must not interrupt navigation.
 
@@ -22492,7 +22501,7 @@ def retain_open_model_positions(api, source, stock=False):
     worker = get_intraday_background()
     if worker is None:
         return
-    prefix = 'stock_held_' if stock else 'operation_held_'
+    prefix = 'stock_held_' if stock else 'futures_held_' if futures else 'operation_held_'
     with worker.lock:
         existing = set().union(*(job['signature'] for name, job in worker.jobs.items() if name.startswith(prefix)))
         positions = {trade_id: row for trade_id, row in positions.items()
@@ -22633,7 +22642,8 @@ def held_model_quotes(positions, state, api, stock, day, now, cursors):
                 if stock and (tick['來源時間'][:10] != day or not '09:00:00' <= tick['來源時間'][11:19] <= '13:30:00'):
                     continue
                 observed.append(tick)
-                if not stock or (after and tick['串流識別'] == after['stream'] and tick['序號'] <= after['sequence']):
+                if (not stock and not row.get('股期持倉')) or (
+                        after and tick['串流識別'] == after['stream'] and tick['序號'] <= after['sequence']):
                     break
         if not observed:
             continue
@@ -22645,10 +22655,11 @@ def held_model_quotes(positions, state, api, stock, day, now, cursors):
                   'allowed': False, 'direction': row.get('方向')}
         if cursor == after:
             continue
-        if stock:
+        if stock or row.get('股期持倉'):
             quote = {**last, '成交證據': list(reversed(observed)), '交易日': day, '更新秒數': 5,
                      '休市銜接': bool(after and after['time'][:10] != day)}
-            quote.pop('股票成交量', None)
+            if not stock:
+                quote['收盤確認'] = dt_time(13, 45) <= source.time() < dt_time(15) or dt_time(5) <= source.time() < dt_time(8, 45)
         else:
             spec = {**row, '新訊號': False, '進場許可': False}
             _, sampled = operation_model_samples([spec], api, 5, now_value=now, after=cursors)
@@ -23368,6 +23379,11 @@ def operation_model_samples(specs, api, seconds, now_value=None, after=None):
                 tick['權利金證據'] = premiums
                 tick['串流識別'] += ':' + data_version([premiums.get(code, {}).get('串流識別') for code in positions])[:10]
             evidence.append(tick)
+        if managed and str(spec.get('策略版本', '')).endswith('-短波鎖定4'):
+            from monitoring import enabled
+            if enabled('handoff'):
+                from short_wave_v4 import apply_evidence_ema
+                apply_evidence_ema(state, spec['觸發商品'], evidence)
         last = evidence[-1] if evidence else {}
         source = parse_strategy_data_time(last.get('來源時間') or spec.get('觀察時間'))
         age = (now.replace(tzinfo=None) - source.to_pydatetime()).total_seconds() if source is not None else None
@@ -23564,6 +23580,11 @@ def model_tracking_samples(rows, stock, mode, direction_choice, config, seconds,
         if api is not None:
             state_cache = _stream_state(api)
             with state_cache['lock']:
+                if not stock and contract is not None:
+                    mapping = state_cache.setdefault('model_futures_codes', {})
+                    if key not in mapping and len(mapping) >= 200:
+                        mapping.pop(next(iter(mapping)))
+                    mapping[key] = stream_code
                 stream_code = state_cache.get('aliases', {}).get(stream_code, stream_code)
                 buffers = state_cache.setdefault('model_tick_buffers', {})
                 if stream_code not in buffers and len(buffers) < 200:
@@ -23619,6 +23640,8 @@ def model_tracking_samples(rows, stock, mode, direction_choice, config, seconds,
             tick, multiplier, tax_rate = get_tick_size(price) if price else None, 1, None
             indicators = {k: _safe_number(row.get(v)) for k,v in {'VWAP':'_daytrade_vwap', '均線':'_ma5', '動能斜率':'_risk_ma20_slope', 'ATR':'_risk_atr14', '量能':'_daytrade_volume_ratio'}.items()}
         else:
+            if api is not None and contract is not None:
+                setup_fields['觸發商品'] = str(contract.code)
             direction = str(row.get('方向', '觀望'))
             state = str(row.get('訊號狀態', ''))
             eligible = not bool(row.get('_intraday_history_pending', False))
@@ -26456,6 +26479,9 @@ with tab1:
             stop_intraday_background('stock_independent')
             sync_strategy_stream_scope(st.session_state.sj_api, [], 'stock_independent')
         if not tab1.open or not futures_strategy_tab.open:
+            from monitoring import enabled as monitoring_enabled
+            if monitoring_enabled('handoff'):
+                retain_open_model_positions(st.session_state.sj_api, '股期戰略室', futures=True)
             stop_intraday_background('futures')
             sync_strategy_stream_scope(st.session_state.sj_api, [], 'futures')
             stop_intraday_background('futures_independent')

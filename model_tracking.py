@@ -1530,6 +1530,18 @@ class ModelTracker:
                                            '串流識別': stream, '最後序號': seq, '來源時間': source}
         return positions
 
+    def open_futures_positions(self, day):
+        with closing(self.db()) as db:
+            return [json.loads(body) for body, in db.execute("""
+                SELECT json_remove(body,'$.事件') FROM trades
+                WHERE state IN ('模擬持倉','監控中斷','資料不足')
+                AND json_extract(body,'$.計畫來源')='股期戰略室'
+                AND json_extract(body,'$.市場')='期貨'
+                AND json_extract(body,'$.模擬進場價') IS NOT NULL
+                AND json_extract(body,'$.模擬出場價') IS NULL
+                AND (json_extract(body,'$.策略')='波段' OR json_extract(body,'$.交易日')=?)
+                AND NOT COALESCE(json_extract(body,'$.到期未確認'),0)""", (day,))]
+
     def still_held(self, ids):
         if not ids:
             return set()

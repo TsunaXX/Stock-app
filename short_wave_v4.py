@@ -90,3 +90,70 @@ def floor_distance(peak, risk, cost):
         if peak >= threshold * risk:
             return max(cost, floor * risk)
     return -.3 * risk
+
+
+def apply_evidence_ema(state, contract, evidence):
+    """As-of EMA5 using the same 30 five-minute closes for visible and retained positions.
+
+    Keep only the previous completed bars per stream and the latest observed price
+    per bucket. Never read a later close into an earlier buffered tick.
+    """
+    if not evidence:
+        return
+    from datetime import datetime
+    from math import isfinite
+
+    def bucket(dt):
+        return dt.toordinal() * 288 + dt.hour * 12 + dt.minute // 5
+
+    with state['lock']:
+        aliases = state.get('aliases', {})
+        code = aliases.get(contract, contract)
+        epoch = state.get('model_stream_epoch', 0)
+        history = next((v.get('data') for k, v in reversed(state.get('strategy_histories', {}).items())
+                        if k[1] == 'futures' and aliases.get(k[0], k[0]) == code
+                        and v.get('epoch', 0) == epoch and v.get('data') is not None
+                        and not v['data'].empty), None)
+        cache = state.setdefault('wave_closes', {})
+        key = (code, epoch)
+        if key not in cache and len(cache) >= 4:
+            cache.pop(next(iter(cache)))
+        bars = cache.setdefault(key, {})
+        saved = dict(bars)
+    closes = {}
+    # The price history is replaced, never mutated by the stream callback.
+    if history is not None and 'Close' in history:
+        for dt, close in history['Close'].tail(160).items():
+            if not pd.isna(close) and isfinite(close) and close > 0:
+                closes[bucket(dt)] = float(close)
+    closes.update({b: item[1] for b, item in saved.items()})
+    updates = {}
+    previous, baseline = None, None
+    for tick in evidence:
+        tick['短波EMA5'] = None
+        if not tick.get('有效') or not tick.get('價格'):
+            continue
+        dt = datetime.fromisoformat(tick['來源時間'])
+        b = bucket(dt)
+        if b != previous:
+            previous = b
+            keys = sorted(k for k in closes if k < b)[-29:]
+            baseline = None
+            if len(keys) >= 14:
+                baseline = closes[keys[0]]
+                for k in keys[1:]:
+                    baseline += (closes[k] - baseline) / 3
+        price = float(tick['價格'])
+        if baseline is not None:
+            tick['短波EMA5'] = baseline + (price - baseline) / 3
+        order = (dt.timestamp(), tick.get('序號') or 0)
+        if order >= updates.get(b, ((0, 0),))[0]:
+            updates[b] = (order, price)
+            closes[b] = price
+    with state['lock']:
+        for b, item in updates.items():
+            if item[0] >= bars.get(b, ((0, 0),))[0]:
+                bars[b] = item
+        if len(bars) > 32:
+            for b in sorted(bars)[:-32]:
+                bars.pop(b)
