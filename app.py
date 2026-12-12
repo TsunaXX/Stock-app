@@ -8751,7 +8751,7 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
             st.caption(
                 "以最近 6 根 5 分 K、EMA5 與前根收盤計算；短波停損為日 ATR 的 "
                 f"{_format_compact_number(short_risk_ratio, 2)} 倍。"
-                "短波可先於日線進場許可觸發，但只適合小部位快進快出。"
+                "短波獨立判斷。計畫結束後，價格回穿原進場點，或新收完的 5 分 K 形成不同進場點，才重新評估同向計畫。"
             )
         elif short_wave_direction:
             st.info("5 分 K 資料尚未就緒，暫不提供短波點位；目前僅有觀察方向，不代表進場條件已通過。")
@@ -16383,24 +16383,20 @@ def render_stock_strategy_explanation():
     """股票戰略室的靜態說明，與操作設定分開並預設折疊。"""
     with st.expander("📖 股票戰略室說明", expanded=False):
         st.markdown("""
-- **① 取得標的**：使用官方週轉率排行、上傳 CSV 或快速查詢，再按「執行分析」。
-- **② 選擇模式**：當沖看分 K、VWAP、開盤區間與量能；隔日／波段看日 K、均線與前高前低。系統會逐檔判斷多空。
-- **③ 依序判讀**：先看`方向`與`訊號狀態`，再看`進出場預判`、`支撐壓力`及`進場信心`。`進／停／目`分別是觀察進場、失效離場與第一目標。
-- **④ 控制風險**：信心分是條件一致度，**不是勝率**；`注意累計 N 次`表示近期連續／累計達注意標準的次數。若已公告下個交易日開始處置，會標示`下個開盤日處置`並依原進場條件判斷；`未查核`代表官方名單尚未完整取得。
-- **⑤ 更新資料**：重抓日 K、更新盤中條件或更新注意／處置名單時，會一併更新可取得的即時報價。原排行與表格順序不會因此改變。
-- **即時成交價**：「即時更新最新成交價」只更新`收盤價`欄，不重算戰略備註、策略、指標或策略驗證紀錄。
+- **選股**　用週轉率排行、CSV 或快速查詢加入股票，選好模式後按「執行分析」。
+- **看訊號**　先看方向和訊號狀態。盤前點位供開盤參考，盤中再看成交、VWAP 和量能。逆勢突破離均價較遠時，多單等回測守穩，空單等反彈遇壓。
+- **看風險**　信心分表示條件一致程度。「下個開盤日處置」是預告，「未查核」表示官方名單尚未齊全。
+- **追蹤**　登入永豐後，在「選股條件與進場信心設定」開啟主表自動更新。
+- **報價**　重抓日 K、更新盤中條件或更新注意／處置名單時，會一併更新可取得的即時報價。只看價格可按「即時更新最新成交價」。
         """)
 
 def render_futures_strategy_explanation():
     """期貨戰略室的靜態說明，預設折疊避免占用表格空間。"""
     with st.expander("📖 期貨戰略室說明", expanded=False):
         st.markdown("""
-- **① 選商品**：主表預設按當日成交口數排序；「只顯示小型股票期貨」只保留小型個股期，不含小台、微台與 ETF 期貨。
-- **② 更新**：盤後資料按「更新成交量／保證金」；盤中或夜盤先登入 Shioaji，再按「即時更新報價與分析」。
-- **③ 看訊號**：`🔴 偏多` 等突破壓力，`🟢 偏空` 等跌破支撐；`進／停／目` 是觀察進場、失效離場、第一目標。
-- **成交與風險**：成交量、未平倉量高，且買賣價差較小，通常較容易進出。進場信心是條件一致度，**不是勝率**。
-- **交易時段**：`日盤+夜盤` 表示商品有夜盤；策略只採查詢當下的同一時段資料，避免把兩段行情混成一根 K 棒。
-- 股票戰略室中的股期會依股票順序附加在排行後方；隱藏與月份篩選仍會套用。
+- **選商品**　在「期貨篩選、策略與顯示設定」快速新增或篩選契約。「只顯示小型股票期貨」會排除小台、微台及 ETF 期貨。
+- **看月份**　排名以近月為主，下個開盤日逢結算才加入遠月。先核對契約月份，再看方向與進出場點位。
+- **看夜盤**　登入永豐後可開啟主表自動更新。夜盤只顯示可交易的夜盤商品，關閉自動更新可還原原清單。
         """)
 
 @st.cache_data(ttl=300, max_entries=1)
@@ -24103,15 +24099,13 @@ def render_model_tracking_room():
     st.caption('依股期進出場預判、指數操作計畫與選擇權操作計畫自動記錄；不讀取帳戶交易。只有成交證據完整的已平倉模擬交易會計入勝率。')
     st.caption('待進場／觸價＝尚未成交；已進場＝模型持倉；已出場(利／損／保／收)＝停利／停損／保利／收盤。⚠表示證據待確認，已保存進出場與損益者另列缺口參考；2次代表第二次獨立進場。')
     with st.expander('📘 模型勝率追蹤使用說明', expanded=False):
-        st.markdown(
-            '開啟股期戰略室或指數／選擇權操作計畫並登入 Shioaji 後，系統會依畫面原有串流自動記錄，不需另外啟動追蹤。\n\n'
-            '- 訊號依序追蹤「等待進場、模擬持倉、已平倉」；未進場、資料不足或行情中斷會保留狀態，不補造成交。\n'
-            '- 只有進出場證據完整的已平倉紀錄納入勝率；損益已估算手續費、稅費與滑價。\n'
-            '- 上方看有效交易數、勝率、累積模擬損益、獲利因子與最大回撤；下方可比較策略、方向、指標並檢視每筆事件。\n'
-            '- 日期、市場、策略、方向、計畫來源、版本及商品可篩選；指標分析呈現交易當時的條件，不代表單一指標造成結果。\n'
-            '- 成本可在交易損益室的「費用設定」修改，只影響新訊號；歷史紀錄保留原成交與成本。這是模擬分析，不會送出委託。'
-            '\n- V1.1 均衡保利：達 1R 啟動、保留 1R 回撤，最低保護成本；選擇權以實際權利金淨損益追蹤。跳空仍按觀察成交價模擬，不保證保價成交。'
-        )
+        st.markdown("""
+- **開始記錄**　登入永豐，開啟股期戰略室自動更新。指數與選擇權請在各自的操作計畫開啟「記錄新交易」。
+- **查交易**　預設查今天。調整「日期區間」，再依來源、版本和商品篩選。展開歷史明細可查進出場時間與原因。
+- **看績效**　完整驗證只計入證據齊全、已確認的平倉交易。缺口參考另列有進出場與損益的缺口交易，合併參考包含兩組。
+- **看保價**　1R 是進場時的風險。浮盈達 1R 後啟動保利，保留 1R 回撤。微台恢復後的參考保價只供查看。
+- **調成本**　「費用設定」套用於新訊號。模型依成交證據估算滑價、手續費與稅費，不會送出券商委託。
+        """)
     tracker = get_model_tracker(get_app_secret('gsheet_api_url') or '')
     tracker.last_activity = time.monotonic()
     cols = st.columns(4)
@@ -25355,7 +25349,7 @@ def render_futures_strategy_room():
                 '未平倉量': st.column_config.NumberColumn(format='%d', width=content_width('未平倉量', 56, 100), disabled=True),
                 '方向': st.column_config.TextColumn(width=content_width('方向', 48, 86), disabled=True),
                 '支撐壓力': st.column_config.TextColumn(width=content_width('支撐壓力', 80), disabled=True),
-                '進出場點位': st.column_config.TextColumn(width=content_width('進出場點位', 108, full_content=True), disabled=True, help='進＝條件成立後觀察價；停＝失效點；目＝第一目標。待進場／觸價＝尚未成交；已進場＝模型持倉；已出場(利／損／保／收)＝已平倉及原因。⚠＝證據待確認；後續進場另列次數。保＝達1R後移動保利，最低保護成本。開盤參考取自近七日同商品、同模式的計畫；保 ≈ 為依原點位估算的 1R 啟動價，實際保價依成交與費用計算。'),
+                '進出場點位': st.column_config.TextColumn(width=content_width('進出場點位', 108, full_content=True), disabled=True, help='進＝進場價、目＝目標價、停＝停損價、保＝移動保價。保 ≈ 是預估啟動價。待進場或觸價仍需確認成交，已進場代表模型持倉。⚠ 表示證據待確認。'),
                 '觸發條件': st.column_config.TextColumn(width=content_width('觸發條件', 72), disabled=True, help='條件成立後才評估進場；未成立時不以預判價直接下單。'),
                 '當日漲停價': st.column_config.NumberColumn(format='%.12g', width=content_width('當日漲停價', 54, 96), disabled=True, help='依期交所漲跌資料反推參考價後估算；實際限制以期交所與券商下單畫面為準。'),
                 '當日跌停價': st.column_config.NumberColumn(format='%.12g', width=content_width('當日跌停價', 54, 96), disabled=True, help='依期交所漲跌資料反推參考價後估算；實際限制以期交所與券商下單畫面為準。'),
@@ -27281,13 +27275,13 @@ if tab1.open and stock_strategy_tab.open:
                             "開盤區間": st.column_config.TextColumn(width=stock_content_width('開盤區間', 80, 150), disabled=True, help="09:00–09:15 顯示形成中的即時低點－高點；09:15 後固定為完整開盤區間。"),
                             "量能": st.column_config.TextColumn(width=stock_content_width('量能', 52, 96), disabled=True, help="目前累積量相對最近交易日同時段平均量。"),
                             "盤中觸發": st.column_config.TextColumn(width=stock_content_width('盤中觸發', 72), disabled=True, help="僅在盤中條件同時成立時提供觀察提示，不是自動買賣指令。"),
-                            "進出場預判": st.column_config.TextColumn(width=prediction_width, disabled=True, help="通過條件後，以開盤區間與 VWAP 推估進場、策略失效離場與第一目標；僅供觀察與回測；待進場／觸價＝尚未成交；已進場＝模型持倉；已出場(利／損／保／收)＝已平倉及原因。⚠＝證據待確認；後續進場另列次數。保＝達1R後移動保利，最低保護成本。開盤參考取自近七日同商品、同模式的計畫；保 ≈ 為依原點位估算的 1R 啟動價，實際保價依成交與費用計算。"),
+                            "進出場預判": st.column_config.TextColumn(width=prediction_width, disabled=True, help="進＝進場價、目＝目標價、停＝停損價、保＝移動保價。保 ≈ 是預估啟動價。待進場或觸價仍需確認成交，已進場代表模型持倉。⚠ 表示證據待確認。"),
                         })
                     else:
                         risk_column_config.update({
                             "乖離": st.column_config.TextColumn(width=stock_content_width('乖離', 52, 96), disabled=True, help="收盤價相對 20 日線的 ATR 距離；數值越大越不宜追價或追空。"),
                             "隔日規則": st.column_config.TextColumn(width=stock_content_width('隔日規則', 72), disabled=True, help="僅在隔日條件成真時才列入評估，不是自動買賣指令。"),
-                            "進出場預判": st.column_config.TextColumn(width=prediction_width, disabled=True, help="通過條件後，以昨高／昨低與 ATR 推估進場、策略失效離場與第一目標；僅供觀察與回測；待進場／觸價＝尚未成交；已進場＝模型持倉；已出場(利／損／保／收)＝已平倉及原因。⚠＝證據待確認；後續進場另列次數。保＝達1R後移動保利，最低保護成本。開盤參考取自近七日同商品、同模式的計畫；保 ≈ 為依原點位估算的 1R 啟動價，實際保價依成交與費用計算。"),
+                            "進出場預判": st.column_config.TextColumn(width=prediction_width, disabled=True, help="進＝進場價、目＝目標價、停＝停損價、保＝移動保價。保 ≈ 是預估啟動價。待進場或觸價仍需確認成交，已進場代表模型持倉。⚠ 表示證據待確認。"),
                         })
 
                 stock_table_signature = abs(hash((
@@ -29156,7 +29150,7 @@ with tab_fibo:
         with page:
             st.subheader(source)
             record_enabled = st.toggle('記錄新交易', value=st.session_state.get(record_key + '_saved', False),
-                key=record_key, help='開啟後才記錄此頁的新交易計畫。切離分頁或關閉後，伺服器仍會追蹤已進場的部位至出場。')
+                key=record_key, help='開啟後記錄本頁新計畫。切換分頁或關閉此開關後，已進場部位仍由背景追蹤，需保持連線。')
         st.session_state[record_key + '_saved'] = record_enabled
     previous_source = st.session_state.get('_operation_record_source')
     next_source = source if record_enabled else None
