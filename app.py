@@ -15980,6 +15980,8 @@ def render_shioaji_recovery():
     if enabled('health'):
         stream = _stream_state(api) if api is not None and st.session_state.get('sj_logged_in') else None
         tracker = st.session_state.get('_monitor_tracker')
+        if tracker is not None and not hasattr(tracker, 'open_futures_positions'):
+            st.caption('舊版追蹤程序仍在執行，重啟後套用新版持倉交接。')
         if stream or tracker:
             try:
                 calendar = {}
@@ -23402,8 +23404,13 @@ def operation_model_samples(specs, api, seconds, now_value=None, after=None):
         if managed and str(spec.get('策略版本', '')).endswith('-短波鎖定4'):
             from monitoring import enabled
             if enabled('handoff'):
-                from short_wave_v4 import apply_evidence_ema
-                apply_evidence_ema(state, spec['觸發商品'], evidence)
+                import short_wave_v4 as wave4
+                if hasattr(wave4, 'apply_evidence_ema'):
+                    wave4.apply_evidence_ema(state, spec['觸發商品'], evidence)
+                else:
+                    # No stale publication EMA when an older worker is still draining.
+                    for tick in evidence:
+                        tick['短波EMA5'] = None
         last = evidence[-1] if evidence else {}
         source = parse_strategy_data_time(last.get('來源時間') or spec.get('觀察時間'))
         age = (now.replace(tzinfo=None) - source.to_pydatetime()).total_seconds() if source is not None else None

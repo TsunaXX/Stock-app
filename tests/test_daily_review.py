@@ -45,3 +45,10 @@ render_review(st, """ + repr([trade(),trade(交易日='2026-12-10',資料缺口=
     app.selectbox[0].select('2026-12-10').run()
     assert not app.exception and not app.dataframe
     assert '尚無完整驗證' in app.caption[-1].value
+
+
+def test_hot_reload_with_previous_model_module(monkeypatch):
+    import model_tracking
+    monkeypatch.delattr(model_tracking, 'verified_close')
+    r = review([trade(), trade(同步確認=False), trade(資料缺口=True)], DAY)
+    assert r['count'] == 1 and r['net'] == -12
