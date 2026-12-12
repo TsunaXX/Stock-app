@@ -17,6 +17,8 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import requests
 
+import short_wave_v4 as wave4
+
 logger = logging.getLogger(__name__)
 
 VERSION = 'V1.2'
@@ -560,7 +562,8 @@ def restore_profit_protection(row):
             row.setdefault('保利啟動時間', item['時間'])
             row['保利更新時間'] = max(row.get('保利更新時間', ''), item['時間'])
     if row.get('保利價') is not None or row.get('保利淨額') is not None:
-        row['保利狀態'] = '保利中'
+        row['保利狀態'] = ('縮減風險' if wave4.enabled(row) and
+                         row.get('保利最大浮盈', 0) < row.get('初始風險', 0) else '保利中')
     if row.get('初始風險', 0) > 0:
         row['保利最大浮盈(R)'] = round(row.get('保利最大浮盈', 0) / row['初始風險'], 4)
 
@@ -591,7 +594,8 @@ def update_profit_protection(row, price, text, pnl=None):
             return
         row['保利最大浮盈'] = peak
         row['保利最大浮盈(R)'] = round(peak / risk, 4)
-        if peak < risk:
+        staged = wave4.enabled(row)
+        if peak < (.7 * risk if staged else risk):
             return
         slip = row['跳動點'] * row['成本設定']['slippage_ticks']
         # Solve the exact existing fee/tax definition, including adverse exit slippage.
@@ -606,7 +610,8 @@ def update_profit_protection(row, price, text, pnl=None):
                 hi = distance
             else:
                 lo = distance
-        candidate = entry + sign * max(hi, peak - risk)
+        distance = wave4.floor_distance(peak, risk, hi) if staged else max(hi, peak - risk)
+        candidate = entry + sign * distance
         step = Decimal(str(protection_tick(row, candidate)))
         candidate = float((Decimal(str(candidate)) / step).to_integral_value(rounding=ROUND_CEILING if sign > 0 else ROUND_FLOOR) * step)
         # A cost floor beyond the observed market is not an executable protection level.
@@ -616,11 +621,12 @@ def update_profit_protection(row, price, text, pnl=None):
         old = row.get('保利價')
         row['保利價'] = candidate if old is None else (max(old, candidate) if sign > 0 else min(old, candidate))
         changed = old != row['保利價']
-    row['保利狀態'] = '保利中'
+    row['保利狀態'] = '縮減風險' if wave4.enabled(row) and peak < risk else '保利中'
     if changed:
         row.setdefault('保利啟動時間', text)
         row['保利更新時間'] = text
-        event(row, '模擬持倉', text, '保利啟動' if old is None else '保利移動')
+        event(row, '模擬持倉', text, '縮減風險' if row['保利狀態'] == '縮減風險' else
+              '保利啟動' if old is None else '保利移動')
 
 
 SHORT_WAVE_CHECKPOINTS = (3, 5, 10)
@@ -652,10 +658,16 @@ def short_wave_observe(row, quote, ts, price, *, closed=False):
                short_wave_permission_reason(row, quote, price) or ('模型已出場' if closed else ''))
     elapsed = (ts - started).total_seconds()
     checkpoints = row.setdefault('手動進場檢查', {})
-    for seconds in SHORT_WAVE_CHECKPOINTS:
+    staged = wave4.enabled(row)
+    if staged and not failure:
+        for delay in (2, 3, 5):
+            if elapsed >= delay:
+                row.setdefault('延遲成交觀察', {}).setdefault(str(delay), {'價格': price, '時間': ts.isoformat()})
+    for seconds in ((2, *SHORT_WAVE_CHECKPOINTS) if staged else SHORT_WAVE_CHECKPOINTS):
         if str(seconds) not in checkpoints and (failure or elapsed >= seconds):
             checkpoints[str(seconds)] = (
-                '待確認' if unknown else '失效' if failure and elapsed <= seconds else '仍有效')
+                '待確認' if unknown or (staged and failure and elapsed > seconds) else
+                '失效' if failure and elapsed <= seconds else '仍有效')
     if failure:
         row['進場許可終止時間'] = ts.isoformat()
         row['進場許可終止原因'] = failure
@@ -817,6 +829,20 @@ def advance(record, quote):
                 and (published := stamp(quote.get('進場品質時間'))) is not None and ts >= published):
             event(row, '訊號失效', text, '原型態已失效，等待新計畫重新確認')
             return row
+        if wave4.enabled(row):
+            if row.get('資料缺口'):
+                event(row, '訊號失效', text, '進場前行情不連續，重新確認計畫')
+                return row
+            if (seq is None or not stream or quote.get('短波許可計畫ID') != row.get('原始計畫ID')
+                    or (published := stamp(row.get('計畫發布時間'))) is None or ts <= published):
+                return row
+            if sign * (price + sign * slip - target) >= 0:
+                event(row, '訊號失效', text, '未進場已越過目標')
+                return row
+            stage = wave4.retest(row, quote, sign * (price - entry), tick)
+            if stage:
+                waiting(row, text, '策略未放行', stage)
+                return row
         if sign * (price - entry) < 0:
             waiting(row, text, '未觸價', '尚未觸及原進場價')
             return row
@@ -839,6 +865,8 @@ def advance(record, quote):
             return row
         quality_reason = entry_quality_reason(row, price)
         if quality_reason:
+            if wave4.enabled(row) and sign * (price - entry) > abs(entry - stop) * .25:
+                row['回測階段'] = '等回測'
             # Keep the original levels and wait; do not relabel an old loss or move the target.
             waiting(row, text, '品質檢查不符', quality_reason)
             return row
@@ -911,9 +939,16 @@ def advance(record, quote):
     cutoff = ts.time()
     reached_close = (cutoff.hour == 13 and cutoff.minute >= (30 if row['市場'] == '股票' else 45)) or (row['市場'] == '期貨' and cutoff.hour == 5)
     close_session = quote.get('收盤確認', False) and reached_close and row['策略'] == '當沖'
+    early = ''
+    if wave4.enabled(row):
+        if protected and (stopped or row.get('保利狀態') == '縮減風險'):
+            stopped, protected = True, False
+        if not (stopped or targeted or protected or close_session):
+            early = wave4.weakness(row, quote, ts, price, sign)
+    closing_now = bool(stopped or targeted or protected or close_session or early)
     if row.get('短波鎖定'):
-        short_wave_observe(row, quote, ts, price, closed=stopped or targeted or protected or close_session)
-    if stopped or targeted or protected or close_session:
+        short_wave_observe(row, quote, ts, price, closed=closing_now)
+    if closing_now:
         if close_session and not option_legs and not (stopped or targeted or protected):
             exit_price = price
             pnl = trade_pnl(row, exit_price)
@@ -931,7 +966,7 @@ def advance(record, quote):
             row['保利狀態'] = '保利出場'
         row.update({**pnl, '模擬出場價': exit_price, '結案時間': text,
                     '結果(R)': round(sign * (price - trigger_fill) / risk, 4) if option_legs else round(sign * (exit_price - fill) / risk, 4),
-                    '出場原因': '保利' if protected else ('停損' if stopped else ('停利' if targeted else '收盤'))})
+                    '出場原因': early or ('保利' if protected else ('停損' if stopped else ('停利' if targeted else '收盤')))})
         row.pop('暫定收盤', None)
         event(row, '已平倉', text)
     elif row.get('保利規則') == PROTECTION_POLICY:
@@ -961,6 +996,27 @@ def short_wave_operability(records):
         values = [n for row in alerts if (n := number(row.get(label))) is not None]
         metric['平均' + label] = sum(values) / len(values) if values else None
         metric[label + '樣本數'] = len(values)
+    staged = [row for row in alerts if wave4.enabled(row)]
+    for delay in (2, 3, 5) if staged else ():
+        nets = []
+        for row in staged:
+            observed = row.get('延遲成交觀察', {}).get(str(delay))
+            if (not observed or row.get('資料缺口') or row['狀態'] != '已平倉'
+                    or not row.get('同步確認') or row.get('模擬出場價') is None):
+                continue
+            sign = 1 if row['方向'] == '偏多' else -1
+            fill = observed['價格'] + sign * row['跳動點'] * row['成本設定']['slippage_ticks']
+            result = trade_pnl({**row, '模擬進場價': fill}, row['模擬出場價'])
+            if result:
+                nets.append(result['模擬損益'])
+        metric[f'四版延遲{delay}秒樣本'] = len(nets)
+        metric[f'四版延遲{delay}秒同出場均損益'] = sum(nets) / len(nets) if nets else None
+    if staged:
+        metric['四版2秒有效率(%)'] = None
+        known_two = [r.get('手動進場檢查', {}).get('2') for r in staged]
+        two = [v for v in known_two if v in ('仍有效', '失效')]
+        if two:
+            metric['四版2秒有效率(%)'] = two.count('仍有效') / len(two) * 100
     for seconds in SHORT_WAVE_CHECKPOINTS:
         outcomes = [row.get('手動進場檢查', {}).get(str(seconds)) for row in alerts]
         known = sum(value in ('仍有效', '失效') for value in outcomes)
@@ -1598,6 +1654,7 @@ class ModelTracker:
         entered_gaps = sum(bool(row.get('資料缺口')) for row in entered)
         unentered_gaps = sum(bool(row.get('資料缺口')) for row in rows if row.get('模擬進場價') is None)
         return {
+            **wave4.streak(entered),
             'confirmed': len(entered),
             'valid': len(complete) - pending_sync,
             'open': sum(row['狀態'] in ACTIVE for row in entered),
@@ -1730,6 +1787,17 @@ class ModelTracker:
                         AND state IN ('等待進場','模擬持倉','監控中斷','資料不足')
                         AND json_extract(body,'$.交易日')=? LIMIT 1""",
                         (prefix, prefix + '\\uffff', row['交易日'])).fetchone() is not None
+                if not existing and not same_open and wave4.enabled(row):
+                    # Another session may have closed a trade since this producer last read the ledger.
+                    latest = [dict(狀態='已平倉', 結案時間=end, 出場原因=reason) for end, reason in db.execute(
+                        """SELECT json_extract(body,'$.結案時間'),json_extract(body,'$.出場原因')
+                           FROM trades WHERE slot>=? AND slot<? AND state='已平倉'
+                           AND json_extract(body,'$.交易日')=? ORDER BY 1 DESC LIMIT 3""",
+                        (prefix, prefix + chr(65535), row['交易日']))]
+                    published = stamp(row.get('計畫發布時間'))
+                    if (published is None or (latest and (not latest[0]['結案時間'] or published <= stamp(latest[0]['結案時間'])))
+                            or wave4.cooldown(wave4.streak(latest), published, row)):
+                        continue
                 if not existing and not same_open:
                     self.store(db, row)
                     self.revision += 1
@@ -1738,11 +1806,28 @@ class ModelTracker:
                 market, product = key.split('|', 1)
                 prefix = product + '|' + market + '|'
                 active_rows.extend(db.execute("SELECT body FROM trades WHERE slot>=? AND slot<? AND state IN ('等待進場','模擬持倉','監控中斷','資料不足')", (prefix, prefix + '\uffff')).fetchall())
-            for raw in active_rows:
-                row = json.loads(raw[0])
+            active_models = [json.loads(raw[0]) for raw in active_rows]
+            occupied = {(r['商品鍵'], r['交易日']) for r in active_models
+                        if r.get('短波鎖定') and r.get('模擬進場價') is not None}
+            # A remote sync can restore another pending ID. Keep the earliest publication only.
+            first = {}
+            for item in active_models:
+                if item.get('短波鎖定') and item.get('模擬進場價') is None:
+                    key = (item['商品鍵'], item['交易日'])
+                    order = (item.get('計畫發布時間') or item['來源時間'], item['交易ID'])
+                    first[key] = min(first.get(key, order), order)
+            for row in active_models:
                 quote = quotes.get(row['市場'] + '|' + row['商品鍵'])
                 if (quote is None or (quote.get('休市') and not quote.get('收盤確認') and not quote.get('短波撤銷原因'))
                         or row['狀態'] not in ACTIVE):
+                    continue
+                lane = (row['商品鍵'], row['交易日'])
+                if (row.get('短波鎖定') and row.get('模擬進場價') is None
+                        and (lane in occupied or first[lane][1] != row['交易ID'])):
+                    event(row, '訊號失效', max(row['來源時間'], quote['來源時間']),
+                          '同契約已有短波持倉' if lane in occupied else '同契約已有較早發布的短波計畫')
+                    self.store(db, row)
+                    self.revision += 1
                     continue
                 held_ids = quote.get('僅追蹤持倉')
                 if held_ids is not None and (row['交易ID'] not in held_ids or row.get('模擬進場價') is None):
@@ -1794,6 +1879,8 @@ class ModelTracker:
                 if not evidence or not quote.get('有效') or quote.get('短波撤銷原因'):
                     updated = advance(updated, quote)
                 if updated != row:
+                    if updated.get('短波鎖定') and updated.get('模擬進場價') is not None:
+                        occupied.add(lane)
                     self.store(db, updated)
                     self.revision += 1
             entry_quotes = {key: quote for key, quote in quotes.items() if '僅追蹤持倉' not in quote}
