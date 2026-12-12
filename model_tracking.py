@@ -2565,6 +2565,7 @@ class ModelTracker:
                     self.error = '資料缺口記錄待重試：' + type(exc).__name__
 
     def run_sync(self):
+        from monitoring import enabled
         # Slow HTTP/retries must never stop the ordered local evidence writer.
         failures = 0
         while not self.stop.is_set():
@@ -2580,7 +2581,7 @@ class ModelTracker:
                         self.load_event_archive(sorted(self.archive_requests)[0])
                     failures = 0
                 except Exception as exc:
-                    failures = min(6, failures + 1)
+                    failures = min(6, failures + 1) if enabled('health') else 0
                     self.error = '本機資料庫忙碌；保留待同步並自動重試' if database_busy(exc) else str(exc)
                     self.status = '待同步／本機保留'
                     try:

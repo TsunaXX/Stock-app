@@ -67,6 +67,7 @@ def snapshot(state, worker, tracker, market_open, now=None):
             finally:
                 state['lock'].release()
             failed, slow, quiet, opened = [], [], [], 0
+            newest = None
             for code, contract, status, last in entries:
                 if status in ('error', 'reconnect', 'capacity') or contract is None:
                     failed.append(code)
@@ -78,7 +79,10 @@ def snapshot(state, worker, tracker, market_open, now=None):
                     quiet.append(code)
                     continue
                 dt = datetime.fromisoformat(last) if isinstance(last, str) else last
-                age = (now - (dt if dt.tzinfo else dt.replace(tzinfo=now.tzinfo))).total_seconds()
+                dt = dt.astimezone(now.tzinfo) if dt.tzinfo else dt.replace(tzinfo=now.tzinfo)
+                age = (now - dt).total_seconds()
+                if age >= 0 and (newest is None or dt > newest):
+                    newest = dt
                 if not 0 <= age <= 30:
                     slow.append(code)
             if down:
@@ -93,6 +97,8 @@ def snapshot(state, worker, tracker, market_open, now=None):
                 lines.append('🟢 行情正常')
             else:
                 lines.append('⚪ 休市待機' if entries else '⚪ 無監控標的')
+            if newest:
+                lines.append(f'最近行情 {newest:%H:%M:%S}')
             if groups:
                 lines.append('｜'.join(f'{k} {len(v)}' for k, v in sorted(groups.items()) if v))
     issues = job_health(worker, clock)
@@ -112,7 +118,10 @@ def snapshot(state, worker, tracker, market_open, now=None):
         lines.append(f"{label} {last or ''}｜排隊 {pending}")
         if health.get('重複持倉隔離'):
             lines.append(f"🟠 已隔離重複持倉 {health['重複持倉隔離']} 筆")
-        lines.append('雲端 ' + str(tracker.status))
+        cloud = str(tracker.status)
+        if tracker.synced_at:
+            cloud += '（' + str(tracker.synced_at)[-8:] + '）'
+        lines.append('雲端 ' + cloud)
     return lines
 
 

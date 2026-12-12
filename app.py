@@ -15982,9 +15982,14 @@ def render_shioaji_recovery():
         tracker = st.session_state.get('_monitor_tracker')
         if stream or tracker:
             try:
+                calendar = {}
                 def in_session(contract, now):
                     session = now - timedelta(days=1) if now.hour < 5 else now
-                    return not is_market_closed_func(session.date()) and _is_contract_stream_session(contract, session)
+                    if not _is_contract_stream_session(contract, session):
+                        return False
+                    if session.date() not in calendar:
+                        calendar[session.date()] = not is_market_closed_func(session.date())
+                    return calendar[session.date()]
                 lines = snapshot(stream, st.session_state.get('_intraday_background'), tracker, in_session)
                 if stream and stream.get('subscriptions'):
                     repair_subscriptions(stream, api, get_public_maintenance_jobs, ensure_market_stream_subscription, in_session)
@@ -23641,7 +23646,9 @@ def model_tracking_samples(rows, stock, mode, direction_choice, config, seconds,
             indicators = {k: _safe_number(row.get(v)) for k,v in {'VWAP':'_daytrade_vwap', '均線':'_ma5', '動能斜率':'_risk_ma20_slope', 'ATR':'_risk_atr14', '量能':'_daytrade_volume_ratio'}.items()}
         else:
             if api is not None and contract is not None:
-                setup_fields['觸發商品'] = str(contract.code)
+                from monitoring import enabled as monitor_enabled
+                if monitor_enabled('handoff'):
+                    setup_fields['觸發商品'] = str(contract.code)
             direction = str(row.get('方向', '觀望'))
             state = str(row.get('訊號狀態', ''))
             eligible = not bool(row.get('_intraday_history_pending', False))
@@ -23670,7 +23677,7 @@ def model_tracking_samples(rows, stock, mode, direction_choice, config, seconds,
                                '計畫可執行性':quality.get('計畫可執行性', '未通過' if reason else '通過'), **setup_fields}
         quote['進場品質許可'] = bool(eligible and None not in levels.values() and (not execution_policy or (signal_valid and not quote['休市'])))
         quote.update(setup_fields)
-        if setup_fields:
+        if stock and setup_fields:
             quote['進場型態版本'] = config.get('rules_version', MODEL_VERSION)
         quote['進場品質方向'] = direction
         quote['進場品質時間'] = quote['來源時間']
@@ -24391,7 +24398,12 @@ def render_model_tracking_room():
                 st.dataframe(_model_display_frame(history_frame), hide_index=True, width='stretch',
                              column_config=_model_column_config(history_frame))
                 if show_evidence:
-                    evidence_columns = [column for column in ('交易ID', '策略版本', '指標快照', '條件快照', '事件數') if column in view]
+                    fields = ('交易ID', '策略版本', '指標快照', '條件快照', '事件數')
+                    if enabled('evidence'):
+                        fields = ('原始計畫ID', '進場次數', '交易執行ID', '交易ID', '策略版本',
+                                  '計畫發布時間', '提醒觸發時間', '進場時間', '結案時間', '成交證據識別',
+                                  '資料缺口', '同步確認', '重複持倉隔離', '指標快照', '條件快照', '事件數')
+                    evidence_columns = [column for column in fields if column in view]
                     if evidence_columns:
                         evidence = view[evidence_columns]
                         st.dataframe(_model_display_frame(evidence), hide_index=True, width='stretch',

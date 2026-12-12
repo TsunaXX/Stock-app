@@ -137,3 +137,25 @@ def test_concurrent_confirmed_positions_keep_first_evidence(tmp_path):
     assert isolated['事件'][:-1] == later['事件'] and isolated.get('模擬損益') is None
     assert trade_display(isolated)['交易狀態'] == '重複持倉已隔離'
     assert tracker.health['重複持倉隔離'] == 1
+
+
+def test_status_nonblocking_and_feature_rollback(tmp_path, monkeypatch):
+    import monitoring
+    import threading
+    from model_tracking import ModelTracker
+    tracker = ModelTracker(tmp_path / 'receipt.sqlite', start=False)
+    tracker.synced_at = '2026/12/11 15:13:02'
+    tracker.status = '尚有 2 筆待同步'
+    state = dict(lock=threading.Lock())
+    with state['lock']:
+        lines = monitoring.snapshot(state, None, tracker, lambda *a:True, NOW)
+    assert lines[0] == '行情檢查中'
+    assert '尚有 2 筆待同步' in lines[-1] and '15:13:02' in lines[-1]
+    monkeypatch.setattr(monitoring, '_DISABLED', {'evidence'})
+    cursors = {}
+    monitoring.submit_batch(tracker, [], {'股票|2330':{}}, cursors, {'stock':1})
+    assert cursors == {'stock':1} and len(tracker.queue.get_nowait()) == 2
+    monitoring.submit_batch(tracker, [], {'期貨|TMF':{}}, cursors, {'index':1}, index=True)
+    assert not monitoring.ready(cursors) and 'index' not in cursors
+    tracker.queue.get_nowait()[2].set_result(True)
+    assert monitoring.ready(cursors) and cursors['index'] == 1
