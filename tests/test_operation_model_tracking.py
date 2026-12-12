@@ -352,7 +352,12 @@ def test_active_option_continues_exit_when_recommendation_waits_and_storage_is_s
     ns['st'] = SimpleNamespace(session_state={'sj_logged_in':True})
     ns['get_model_tracker'] = lambda url:phone
     ns['get_app_secret'] = lambda key:''
-    phone.submit=lambda signals,quotes: (calls.append(signals),phone.process(signals,quotes))
+    def submit_confirmed(signals, quotes):
+        calls.append(signals)
+        done = Future()
+        done.set_result(phone.process(signals, quotes) is not False)
+        return done
+    phone.submit_confirmed = submit_confirmed
     ns['record_operation_models']('選擇權操作計畫', [], object(), 5)
     assert calls == [[]] and phone.records()[0]['狀態'] == '已平倉'
     assert phone.active_plans('選擇權操作計畫','2026-10-12') == []

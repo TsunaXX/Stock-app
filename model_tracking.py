@@ -148,6 +148,28 @@ def plan_id(signal):
     return hashlib.sha256(('plan-v2|' + json.dumps(fields, ensure_ascii=False, sort_keys=True, separators=(',', ':'))).encode()).hexdigest()
 
 
+def overlapping_positions(rows):
+    """Existing short-wave lane or same plan execution only. Never merge unrelated legs."""
+    groups = {}
+    for row in rows:
+        if (row.get('模擬進場價') is None or row.get('模擬出場價') is not None
+                or row.get('暫定收盤') or row.get('到期未確認') or not row.get('進場時間')):
+            continue
+        if row.get('短波鎖定'):
+            identity = ('wave', row['商品鍵'], row['交易日'])
+        elif row.get('原始計畫ID') and row.get('進場次數'):
+            identity = (trade_slot(row), row['原始計畫ID'], row['進場次數'])
+        else:
+            continue
+        groups.setdefault(identity, {})[row['交易ID']] = row
+    for group in groups.values():
+        if len(group) < 2 or any(stamp(r['進場時間']) is None for r in group.values()):
+            continue
+        first, *others = sorted(group.values(), key=lambda r: (stamp(r['進場時間']), r['交易ID']))
+        for row in others:
+            yield row, first['交易ID']
+
+
 def trade_slot(row):
     fields = [str(row.get(key, '')) for key in ('商品鍵', '市場', '策略', '策略版本', '方向')]
     if row.get('識別版本') == 2:
@@ -297,6 +319,8 @@ def trade_display(record):
         confirmed = not gap and (row.get('識別版本') != 2 or row.get('同步確認')) and number(row.get('模擬損益')) is not None
         result = '已納入績效' if confirmed else ('績效未確認，不納入勝率與累積損益' if gap else '待同步確認，暫不納入績效')
         detail = cause + '出場｜' + (f'模擬淨損益 {amount} 元；' if pnl is not None else '') + result
+    elif row.get('重複持倉隔離'):
+        status, detail = '重複持倉已隔離', reason
     elif entered and preview:
         status = '已收盤（待核對）'
         detail = '永豐收盤成交｜' + (f'模擬淨損益 {amount} 元；' if pnl is not None else '') + '待官方收盤價核對'
@@ -1035,14 +1059,18 @@ def short_wave_operability(records):
     return metric, reasons
 
 
+def verified_close(r):
+    return bool(r.get('狀態') == '已平倉' and not r.get('資料缺口')
+              and (r.get('識別版本') != 2 or r.get('同步確認'))
+              and number(r.get('模擬損益')) is not None)
+
+
 def performance(records, state=None):
     data = pd.DataFrame([trade_display(row) for row in records])
     if {'停損淨損益', '模擬損益', '出場原因'}.issubset(data.columns):
         difference = pd.to_numeric(data['模擬損益'], errors='coerce') - pd.to_numeric(data['停損淨損益'], errors='coerce')
         data['停損淨額差異'] = difference.where(data['出場原因'].eq('停損'))
-    closed = [r for r in records if r.get('狀態') == '已平倉' and not r.get('資料缺口')
-              and (r.get('識別版本') != 2 or r.get('同步確認'))
-              and number(r.get('模擬損益')) is not None]
+    closed = [r for r in records if verified_close(r)]
     closed.sort(key=lambda r: (r.get('結案時間', ''), r.get('交易ID', '')))
     # Only newly completed trades are folded. Cloud corrections/removals rebuild this filtered view.
     state = {} if state is None else state
@@ -1530,6 +1558,18 @@ class ModelTracker:
                                            '串流識別': stream, '最後序號': seq, '來源時間': source}
         return positions
 
+    def open_futures_positions(self, day):
+        with closing(self.db()) as db:
+            return [json.loads(body) for body, in db.execute("""
+                SELECT json_remove(body,'$.事件') FROM trades
+                WHERE state IN ('模擬持倉','監控中斷','資料不足')
+                AND json_extract(body,'$.計畫來源')='股期戰略室'
+                AND json_extract(body,'$.市場')='期貨'
+                AND json_extract(body,'$.模擬進場價') IS NOT NULL
+                AND json_extract(body,'$.模擬出場價') IS NULL
+                AND (json_extract(body,'$.策略')='波段' OR json_extract(body,'$.交易日')=?)
+                AND NOT COALESCE(json_extract(body,'$.到期未確認'),0)""", (day,))]
+
     def still_held(self, ids):
         if not ids:
             return set()
@@ -1807,6 +1847,16 @@ class ModelTracker:
                 prefix = product + '|' + market + '|'
                 active_rows.extend(db.execute("SELECT body FROM trades WHERE slot>=? AND slot<? AND state IN ('等待進場','模擬持倉','監控中斷','資料不足')", (prefix, prefix + '\uffff')).fetchall())
             active_models = [json.loads(raw[0]) for raw in active_rows]
+            if len(active_models) > 1:
+                from monitoring import enabled
+                if enabled('evidence'):
+                    for duplicate, kept_id in overlapping_positions(active_models):
+                        duplicate['重複持倉隔離'] = kept_id
+                        event(duplicate, '訊號失效', duplicate['來源時間'],
+                              '重複持倉已隔離，保留原成交證據，另追蹤 ' + kept_id[:10])
+                        self.store(db, duplicate)
+                        self.revision += 1
+                        self.health['重複持倉隔離'] = self.health.get('重複持倉隔離', 0) + 1
             occupied = {(r['商品鍵'], r['交易日']) for r in active_models
                         if r.get('短波鎖定') and r.get('模擬進場價') is not None}
             # A remote sync can restore another pending ID. Keep the earliest publication only.
@@ -2485,6 +2535,9 @@ class ModelTracker:
                     pending = self.queue.get(timeout=.25)
                 started = time.monotonic()
                 applied_source = self.process(*pending[:2])
+                if applied_source is not False and pending[1]:
+                    self.health.update(最後寫入時間=datetime.now(TZ).strftime('%H:%M:%S'),
+                                       最後提交時鐘=time.monotonic(), 寫入異常=False)
                 if len(pending) == 3:
                     pending[2].set_result(applied_source is not False)
                 self.health['記錄耗時'] = time.monotonic()-started
@@ -2494,6 +2547,7 @@ class ModelTracker:
             except queue.Empty:
                 pass
             except Exception as exc:
+                self.health['寫入異常'] = True
                 if database_busy(exc):
                     self.error = busy_message
                     self.stop.wait(.25)
@@ -2511,9 +2565,12 @@ class ModelTracker:
                     self.error = '資料缺口記錄待重試：' + type(exc).__name__
 
     def run_sync(self):
+        from monitoring import enabled
         # Slow HTTP/retries must never stop the ordered local evidence writer.
+        failures = 0
         while not self.stop.is_set():
-            if time.monotonic() - self.last_sync >= self.sync_seconds:
+            delay = max(self.sync_seconds, min(300, self.sync_seconds * 2 ** failures))
+            if time.monotonic() - self.last_sync >= delay:
                 self.last_sync = time.monotonic()
                 try:
                     with closing(self.db()) as db, db:
@@ -2522,7 +2579,9 @@ class ModelTracker:
                         self.sync()
                     if self.archive_requests:
                         self.load_event_archive(sorted(self.archive_requests)[0])
+                    failures = 0
                 except Exception as exc:
+                    failures = min(6, failures + 1) if enabled('health') else 0
                     self.error = '本機資料庫忙碌；保留待同步並自動重試' if database_busy(exc) else str(exc)
                     self.status = '待同步／本機保留'
                     try:
