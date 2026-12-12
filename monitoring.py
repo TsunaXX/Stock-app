@@ -141,3 +141,29 @@ def repair_subscriptions(state, api, schedule, subscribe, session):
                     return
             subscribe(api, sub['contract'])
         schedule().poll(('stream-repair', id(api), code), repair, interval=30)
+
+
+def ready(cursors):
+    pending = cursors.get('_index_evidence_pending')
+    if pending is None:
+        return True
+    receipt, committed = pending
+    if not receipt.done():
+        return False
+    cursors.pop('_index_evidence_pending')
+    if not receipt.cancelled() and receipt.exception() is None and receipt.result():
+        cursors.update(committed)
+    return True
+
+
+def submit_batch(tracker, signals, quotes, cursors, committed, *, index=False):
+    """Only acknowledge locally committed evidence. Never wait on the writer thread."""
+    confirm = getattr(tracker, 'submit_confirmed', None) if index or enabled('evidence') else None
+    if confirm is None:
+        if tracker.submit(signals, quotes):
+            cursors.update(committed)
+        return
+    receipt = confirm(signals, quotes)
+    if receipt is not None:
+        cursors['_index_evidence_pending'] = (receipt, committed)
+        ready(cursors)

@@ -119,3 +119,21 @@ def test_worker_restart_only_when_stopped():
         assert worker.thread is restarted
     finally:
         worker.close()
+
+
+def test_concurrent_confirmed_positions_keep_first_evidence(tmp_path):
+    from model_tracking import ModelTracker, trade_display
+    tracker = ModelTracker(tmp_path / 'duplicate.sqlite', start=False)
+    kept = step(new_trade(draft()), 1, 40000)
+    later = step(new_trade(draft(-1, published=2)), 3, 40000)
+    tracker.merge_synced_rows([later, kept])
+    for seq in (2, 3):
+        tracker.process([], {'期貨|TMFJ6|短波5分K': dict(來源時間=at(seq+3), 交易日=at(0)[:10],
+                        有效=True, 串流識別='stream', 序號=seq, 價格=40000, 進場許可=False)})
+    rows = {r['交易ID']:r for r in tracker.records()}
+    isolated = rows[later['交易ID']]
+    assert rows[kept['交易ID']]['狀態'] == '模擬持倉'
+    assert isolated['重複持倉隔離'] == kept['交易ID']
+    assert isolated['事件'][:-1] == later['事件'] and isolated.get('模擬損益') is None
+    assert trade_display(isolated)['交易狀態'] == '重複持倉已隔離'
+    assert tracker.health['重複持倉隔離'] == 1

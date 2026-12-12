@@ -88,7 +88,12 @@ def test_stock_tab_switch_keeps_entered_trade_but_never_fills_waiting_plan(tmp_p
     tick(state, '2330', exit_price, 1, epoch='api:1:1' if expected_gap else 'api:0:1')
     assert job['update']({}) == ({}, 1)
     assert job['update']({}) == ({}, 0)
-    tracker.process(*tracker.queue.get_nowait())
+    signals, quotes, receipt = tracker.queue.get_nowait()
+    receipt.set_result(False)
+    assert job['update']({}) == ({}, 1)
+    signals, replayed, receipt = tracker.queue.get_nowait()
+    assert replayed == quotes
+    receipt.set_result(tracker.process(signals, replayed) is not False)
     trades = {row['狀態']: row for row in tracker.records()}
     assert set(trades) == {'已平倉', '等待進場'}
     assert trades['已平倉']['出場原因'] == ('停利' if exit_price == 110. else '停損')
@@ -139,9 +144,9 @@ def test_operation_handoff_keeps_original_contracts_and_real_exit_evidence(tmp_p
     tick(state, stream_code, 20201., 1, epoch='api:0:1')
     job = next(iter(worker.jobs.values()))
     assert job['update']({}) == ({}, 1)
-    signals, quotes = tracker.queue.get_nowait()
+    signals, quotes, receipt = tracker.queue.get_nowait()
     assert not signals and next(iter(quotes.values()))['僅追蹤持倉'] == (entered['交易ID'],)
-    tracker.process(signals, quotes)
+    receipt.set_result(tracker.process(signals, quotes) is not False)
     closed, = tracker.records()
     assert closed['交易ID'] == entered['交易ID']
     assert closed['出場原因'] == '停利' and not closed['資料缺口']

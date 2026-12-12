@@ -148,6 +148,28 @@ def plan_id(signal):
     return hashlib.sha256(('plan-v2|' + json.dumps(fields, ensure_ascii=False, sort_keys=True, separators=(',', ':'))).encode()).hexdigest()
 
 
+def overlapping_positions(rows):
+    """Existing short-wave lane or same plan execution only. Never merge unrelated legs."""
+    groups = {}
+    for row in rows:
+        if (row.get('模擬進場價') is None or row.get('模擬出場價') is not None
+                or row.get('暫定收盤') or row.get('到期未確認') or not row.get('進場時間')):
+            continue
+        if row.get('短波鎖定'):
+            identity = ('wave', row['商品鍵'], row['交易日'])
+        elif row.get('原始計畫ID') and row.get('進場次數'):
+            identity = (trade_slot(row), row['原始計畫ID'], row['進場次數'])
+        else:
+            continue
+        groups.setdefault(identity, {})[row['交易ID']] = row
+    for group in groups.values():
+        if len(group) < 2 or any(stamp(r['進場時間']) is None for r in group.values()):
+            continue
+        first, *others = sorted(group.values(), key=lambda r: (stamp(r['進場時間']), r['交易ID']))
+        for row in others:
+            yield row, first['交易ID']
+
+
 def trade_slot(row):
     fields = [str(row.get(key, '')) for key in ('商品鍵', '市場', '策略', '策略版本', '方向')]
     if row.get('識別版本') == 2:
@@ -297,6 +319,8 @@ def trade_display(record):
         confirmed = not gap and (row.get('識別版本') != 2 or row.get('同步確認')) and number(row.get('模擬損益')) is not None
         result = '已納入績效' if confirmed else ('績效未確認，不納入勝率與累積損益' if gap else '待同步確認，暫不納入績效')
         detail = cause + '出場｜' + (f'模擬淨損益 {amount} 元；' if pnl is not None else '') + result
+    elif row.get('重複持倉隔離'):
+        status, detail = '重複持倉已隔離', reason
     elif entered and preview:
         status = '已收盤（待核對）'
         detail = '永豐收盤成交｜' + (f'模擬淨損益 {amount} 元；' if pnl is not None else '') + '待官方收盤價核對'
@@ -1819,6 +1843,16 @@ class ModelTracker:
                 prefix = product + '|' + market + '|'
                 active_rows.extend(db.execute("SELECT body FROM trades WHERE slot>=? AND slot<? AND state IN ('等待進場','模擬持倉','監控中斷','資料不足')", (prefix, prefix + '\uffff')).fetchall())
             active_models = [json.loads(raw[0]) for raw in active_rows]
+            if len(active_models) > 1:
+                from monitoring import enabled
+                if enabled('evidence'):
+                    for duplicate, kept_id in overlapping_positions(active_models):
+                        duplicate['重複持倉隔離'] = kept_id
+                        event(duplicate, '訊號失效', duplicate['來源時間'],
+                              '重複持倉已隔離，保留原成交證據，另追蹤 ' + kept_id[:10])
+                        self.store(db, duplicate)
+                        self.revision += 1
+                        self.health['重複持倉隔離'] = self.health.get('重複持倉隔離', 0) + 1
             occupied = {(r['商品鍵'], r['交易日']) for r in active_models
                         if r.get('短波鎖定') and r.get('模擬進場價') is not None}
             # A remote sync can restore another pending ID. Keep the earliest publication only.

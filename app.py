@@ -22552,6 +22552,9 @@ def retain_open_model_positions(api, source, stock=False, futures=False):
 
         def update(seed):
             nonlocal held, retained, checked_revision
+            from monitoring import ready, submit_batch
+            if not ready(cursors):
+                return seed, 0
             now_tw = datetime.now(pytz.timezone('Asia/Taipei'))
             today = now_tw.date().isoformat() if stock else get_futures_trading_date(now_tw).date().isoformat()
             revision = tracker.revision
@@ -22577,10 +22580,10 @@ def retain_open_model_positions(api, source, stock=False, futures=False):
                 if retry:
                     sync_strategy_stream_scope(api, retry, scope, retained_codes=current)
             quotes = held_model_quotes(active, state, api, stock, today, now_tw, cursors)
-            if quotes and tracker.submit([], quotes):
-                for quote in quotes.values():
-                    code = quote['持倉成交代碼']
-                    cursors[code] = quote['持倉成交游標']
+            if quotes:
+                submit_batch(tracker, [], quotes, cursors, {
+                    q['持倉成交代碼']: q['持倉成交游標'] for q in quotes.values()
+                })
             return seed, len(quotes)
 
         worker.configure(room, frozenset(positions), {}, 5, update, lambda: True,
@@ -22589,14 +22592,9 @@ def retain_open_model_positions(api, source, stock=False, futures=False):
 
 def update_index_held_evidence(tracker, api, state, scope, display_contracts, cursors):
     """Continue confirmed index positions without calculating or publishing a plan."""
-    pending = cursors.get('_index_evidence_pending')
-    if pending is not None:
-        receipt, committed = pending
-        if not receipt.done():
-            return 0  # Keep the existing subscription and uncommitted ticks intact.
-        cursors.pop('_index_evidence_pending')
-        if receipt.result():
-            cursors.update(committed)
+    from monitoring import ready, submit_batch
+    if not ready(cursors):
+        return 0
     now = datetime.now(pytz.timezone('Asia/Taipei'))
     day = get_futures_trading_date(now).date().isoformat()
     # On a busy read, let the worker retry without changing the retained scope.
@@ -22627,11 +22625,9 @@ def update_index_held_evidence(tracker, api, state, scope, display_contracts, cu
     sync_strategy_stream_scope(api, list(contracts.values()), scope, retained_codes=retained)
     quotes = held_model_quotes(positions, state, api, False, day, now, cursors)
     if quotes:
-        receipt = tracker.submit_confirmed([], quotes)
-        if receipt is not None:
-            cursors['_index_evidence_pending'] = (receipt, {
-                quote['持倉成交代碼']: quote['持倉成交游標'] for quote in quotes.values()
-            })
+        submit_batch(tracker, [], quotes, cursors, {
+            q['持倉成交代碼']: q['持倉成交游標'] for q in quotes.values()
+        }, index=True)
     return len(quotes)
 
 
@@ -23451,16 +23447,9 @@ def record_operation_models(source, specs, api, seconds, tracker=None, cursors=N
     active = tracker.active_plans(source, day)
     cursors = st.session_state.setdefault('_operation_model_cursors', {}) if cursors is None else cursors
     # Do not advance evidence/permissions past a batch until SQLite confirms it.
-    # Other pages keep their existing producer contract.
-    submit_confirmed = getattr(tracker, 'submit_confirmed', None) if source == '指數操作計畫' else None
-    pending = cursors.get('_index_evidence_pending')
-    if pending is not None:
-        receipt, committed = pending
-        if not receipt.done():
-            return
-        cursors.pop('_index_evidence_pending')
-        if receipt.result():
-            cursors.update(committed)
+    from monitoring import ready, submit_batch
+    if not ready(cursors):
+        return
     if short_context is not None:
         short_context['short_wave_trading_day'] = day
         previous = cursors.get('_short_wave_direction', {})
@@ -23542,15 +23531,7 @@ def record_operation_models(source, specs, api, seconds, tracker=None, cursors=N
                                   short_id=quote.get('短波許可計畫ID'),
                                   time=quote.get('進場許可時間') or quote['來源時間'])
                 committed[spec['商品鍵']] = cursor
-        if submit_confirmed is not None:
-            receipt = submit_confirmed(signals, quotes)
-            if receipt is not None:
-                if not receipt.done():
-                    cursors['_index_evidence_pending'] = (receipt, committed)
-                elif receipt.result():
-                    cursors.update(committed)
-        elif tracker.submit(signals, quotes):
-            cursors.update(committed)
+        submit_batch(tracker, signals, quotes, cursors, committed, index=source == '指數操作計畫')
 
 def read_operation_protection(source, keys):
     if not keys or not st.session_state.get('sj_logged_in', False):
