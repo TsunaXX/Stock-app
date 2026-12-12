@@ -1059,14 +1059,18 @@ def short_wave_operability(records):
     return metric, reasons
 
 
+def verified_close(r):
+    return bool(r.get('狀態') == '已平倉' and not r.get('資料缺口')
+              and (r.get('識別版本') != 2 or r.get('同步確認'))
+              and number(r.get('模擬損益')) is not None)
+
+
 def performance(records, state=None):
     data = pd.DataFrame([trade_display(row) for row in records])
     if {'停損淨損益', '模擬損益', '出場原因'}.issubset(data.columns):
         difference = pd.to_numeric(data['模擬損益'], errors='coerce') - pd.to_numeric(data['停損淨損益'], errors='coerce')
         data['停損淨額差異'] = difference.where(data['出場原因'].eq('停損'))
-    closed = [r for r in records if r.get('狀態') == '已平倉' and not r.get('資料缺口')
-              and (r.get('識別版本') != 2 or r.get('同步確認'))
-              and number(r.get('模擬損益')) is not None]
+    closed = [r for r in records if verified_close(r)]
     closed.sort(key=lambda r: (r.get('結案時間', ''), r.get('交易ID', '')))
     # Only newly completed trades are folded. Cloud corrections/removals rebuild this filtered view.
     state = {} if state is None else state

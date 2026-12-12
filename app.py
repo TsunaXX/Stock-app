@@ -24280,6 +24280,10 @@ def render_model_tracking_room():
                 col.markdown(_model_metric_card_html(key, metrics[key]), unsafe_allow_html=True)
             for col, key in zip(st.columns(4), ('勝率(%)', '累積模擬損益', '獲利因子', '最大回撤')):
                 col.markdown(_model_metric_card_html(key, metrics[key]), unsafe_allow_html=True)
+        from monitoring import enabled
+        if enabled('recap'):
+            from daily_review import render_review
+            render_review(st, records)
         from model_tracking import reference_performance_rows
         st.markdown('##### 缺口與合併參考績效')
         st.caption('缺口參考保留已記錄的進出場、成本及損益，不推算中斷期間的成交；合併參考＝完整驗證＋缺口參考，不代表行情缺口已補齊。成交／成本衝突或資料不完整仍待確認。')
