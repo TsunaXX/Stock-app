@@ -3,7 +3,16 @@
 from collections import defaultdict
 from statistics import mean, median
 
-from model_tracking import number, stamp, verified_close
+import model_tracking
+from model_tracking import number, stamp
+
+
+def verified_close(row):
+    # Streamlit can reload the UI before the cached writer module is replaced.
+    check = getattr(model_tracking, 'verified_close', None)
+    if check is not None:
+        return check(row)
+    return model_tracking.trade_display(row)['績效分類'] == '完整驗證'
 
 
 def alignment(row):

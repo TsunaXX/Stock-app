@@ -159,3 +159,14 @@ def test_status_nonblocking_and_feature_rollback(tmp_path, monkeypatch):
     assert not monitoring.ready(cursors) and 'index' not in cursors
     tracker.queue.get_nowait()[2].set_result(True)
     assert monitoring.ready(cursors) and cursors['index'] == 1
+
+
+def test_previous_wave_module_does_not_supply_obsolete_ema(monkeypatch):
+    import short_wave_v4
+    monkeypatch.delattr(short_wave_v4, 'apply_evidence_ema')
+    ns, state = adapter()
+    tick(state, 'TMFJ6', 40000, 0)
+    spec = dict(draft(), 新訊號=False, 短波管理=True, 短波EMA5=39990, 觸發商品='TMFJ6',
+                指標快照={}, 條件快照={}, 進場許可=False)
+    _, quotes = ns['operation_model_samples']([spec], object(), 5, now_value=NOW, after={})
+    assert next(iter(quotes.values()))['成交證據'][-1]['短波EMA5'] is None
