@@ -162,3 +162,34 @@ def test_large_trade_is_not_dropped_and_next_batch_continues(monkeypatch, tmp_pa
     assert len(state['posts'][0]['model_trades']) == 1 and dirty(tracker) == 1
     tracker.sync()
     assert len(remote) == 2 and dirty(tracker) == 0
+
+
+def test_full_readback_after_lost_response_skips_second_post(monkeypatch, tmp_path):
+    t = ModelTracker(tmp_path/'lost.sqlite', 'fake', start=False)
+    remote, state = cloud(monkeypatch, t)
+    t.sync()
+    t.process([signal()], {'股票|2330': quote(100)})
+    state['fail'] = True
+    with pytest.raises(TimeoutError):
+        t.sync()
+    state['fail'] = False
+    t.sync()
+    assert dirty(t) == 0 and len(state['posts']) == 1
+    assert t.health['免重送'] == 1
+
+
+def test_reading_derived_labels_does_not_echo_back_to_cloud(tmp_path):
+    t = ModelTracker(tmp_path/'view.sqlite', 'fake', start=False)
+    row = new_trade(signal())
+    row.pop('事件數', None)
+    row.pop('計畫來源', None)
+    for _ in range(3):
+        t.merge_synced_rows([row])
+    assert dirty(t) == 0 and t.records()[0]['計畫來源'] == '股期戰略室'
+
+
+def test_unindexed_readback_does_not_clear_dirty(tmp_path):
+    t = ModelTracker(tmp_path/'partial.sqlite', 'fake', start=False)
+    t.process([signal()], {'股票|2330': quote(100)})
+    t.merge_synced_rows(t.records())
+    assert dirty(t) == 1
