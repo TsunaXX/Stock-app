@@ -121,6 +121,8 @@ def snapshot(state, worker, tracker, market_open, now=None):
         cloud = str(tracker.status)
         if tracker.synced_at:
             cloud += '（' + str(tracker.synced_at)[-8:] + '）'
+        if health.get('免重送'):
+            cloud += f"｜免重送 {health['免重送']}"
         lines.append('雲端 ' + cloud)
     return lines
 
@@ -176,3 +178,34 @@ def submit_batch(tracker, signals, quotes, cursors, committed, *, index=False):
     if receipt is not None:
         cursors['_index_evidence_pending'] = (receipt, committed)
         ready(cursors)
+
+
+def entry_hint(row, plan, levels, stock):
+    """Return display text and an alert state. Never grant execution permission."""
+    state = str(row.get('訊號狀態', ''))
+    if not str(row.get('資料狀態', '')).startswith('🟢') or any(
+            word in plan for word in ('已進場','已出場','取消','失效','保利中','開盤參考','沿用','不追價','已過','追蹤','待確認')):
+        return '', ''
+    if row.get('_預判僅追蹤', False) or state.startswith(('⛔', '⚪ 資料', '⚪ 待')) or str(row.get('可交易性', '')).startswith(('⛔','🔴')):
+        return '', ''
+    missing = row.get('_進場缺項') if stock else ''
+    missing = missing if isinstance(missing, str) else ''
+    if state in ('✅ 已觸發', '🔵 回測確認'):
+        if row.get('_附加可記錄', row.get('_indep_eligible', False)) and not missing:
+            return '', state
+        return missing or '待確認', ''
+    if any(levels.get(k) is None for k in ('entry','stop','target')):
+        return missing, ''
+    entry, stop, target = levels['entry'], levels['stop'], levels['target']
+    try:
+        price = float(str(row.get('收盤價')).replace(',', ''))
+    except (ValueError, TypeError):
+        return missing, ''
+    side = 1 if stop < entry < target else -1 if target < entry < stop else 0
+    distance = side * (entry - price)
+    if not 0 < distance <= abs(entry - stop) * .5:
+        return missing, ''
+    label = f"距進 {distance:,.4f}".rstrip('0').rstrip('.')
+    if missing:
+        label += '·' + missing
+    return label, '🟡 接近觸發'

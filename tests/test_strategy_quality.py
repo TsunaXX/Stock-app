@@ -127,7 +127,7 @@ def test_signal_notification_names_do_not_change_event_identity():
     fn = ns['notify_signal_state_changes']
     fn('stocks', {'2330': '等待'}, True, {'2330': '台積電（2330）'})
     fn('stocks', {'2330': '✅ 已觸發'}, True, {'2330': '台積電（2330）'})
-    assert messages == ['條件提醒：台積電（2330） ✅ 已觸發（尚未確認成交）']
+    assert messages == ['條件觸發｜台積電（2330）']
     fn('stocks', {'2330': '✅ 已觸發'}, True, {'2330': '台積公司（2330）'})
     assert len(messages) == 1
     fn('futures', {'TXF 202610': '等待'}, True)
@@ -149,3 +149,29 @@ def test_opening_counter_ma5_requires_volume_confirmation():
         assert evaluate({**row, '_daytrade_volume_ratio': 1}, direction)['eligible']
         aligned_ma5 = 2 * price - ma5
         assert evaluate({**row, '_ma5': aligned_ma5, '_daytrade_volume_ratio': .91}, direction)['eligible']
+
+
+def test_entry_hint_display_does_not_change_eligibility():
+    import pandas as pd
+    ns = load_app_symbols('display_trade_plan_levels','parse_trade_plan_numbers')
+    for stock in (True,False):
+        col = '進出場預判' if stock else '進出場點位'
+        original = '待進場｜進 100｜停 98｜目 103'
+        row = {col:original, '資料狀態':'🟢 即時','訊號狀態':'🟡 等待',
+               '收盤價':99.5, '_進場缺項':'缺量', '_附加可記錄':False}
+        frame = pd.DataFrame([row,dict(row,資料狀態='🔴 資料過期'),dict(row,收盤價=95),
+                              {**row,col:'已進場｜'+original}])
+        ns['display_trade_plan_levels'](frame,col,hints=True)
+        assert frame.at[0,col].startswith('距進 0.5')
+        assert ('缺量' in frame.at[0,col]) == stock
+        assert frame['_提示狀態'].tolist() == ['🟡 接近觸發','','','']
+        assert not frame['_附加可記錄'].any()
+
+
+def test_approach_then_trigger_only_once():
+    ns = load_app_symbols('notify_signal_state_changes')
+    messages = []
+    ns['st'] = SimpleNamespace(session_state={}, toast=lambda m,**kw:messages.append(m))
+    for state in ['等待','🟡 接近觸發','🟡 接近觸發','✅ 已觸發','✅ 已觸發']:
+        ns['notify_signal_state_changes']('stocks',{'A':state},True)
+    assert messages == ['接近進場｜A','條件觸發｜A']

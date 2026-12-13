@@ -13498,14 +13498,13 @@ def notify_signal_state_changes(scope, current_states, enabled, names=None):
     state_key = f'_strategy_signal_states_{scope}'
     previous_states = st.session_state.get(state_key, {})
     if enabled and previous_states:
-        changed = [
-            key for key, state in current_states.items()
-            if state in ('✅ 已觸發', '🔵 回測確認') and previous_states.get(key) != state
-        ]
-        if changed:
-            shown = '、'.join(f'{(names or {}).get(key, key)} {current_states[key]}' for key in changed[:5])
-            suffix = f' 等 {len(changed)} 檔' if len(changed) > 5 else ''
-            st.toast(f'條件提醒：{shown}{suffix}（尚未確認成交）', icon='🔔')
+        for states, title in ((('✅ 已觸發','🔵 回測確認'), '條件觸發'), (('🟡 接近觸發',), '接近進場')):
+            changed = [key for key, state in current_states.items()
+                       if state in states and previous_states.get(key) != state]
+            if changed:
+                shown = '、'.join(str((names or {}).get(key, key)) for key in changed[:2])
+                suffix = f' 等{len(changed)}檔' if len(changed) > 2 else ''
+                st.toast(f'{title}｜{shown}{suffix}', icon='🔔')
     st.session_state[state_key] = dict(current_states)
 
 def render_strategy_validation_room():
@@ -21048,9 +21047,22 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
             eligible = False
             rule = '觀察：逆勢延伸突破，等待回測守穩' if is_long else '觀察：逆勢延伸跌破，等待反測遇壓'
     data_source = str(row.get('_daytrade_source', '—'))
+    missing = []
+    if not vwap_aligned:
+        missing.append('VWAP')
+    if not range_broken:
+        missing.append('價位')
+    if opening_volume_unconfirmed or (not (local_breakout or steady_volume) and (
+            (volume_ratio is not None and volume_ratio < minimum_volume_ratio)
+            or (volume_ratio is None and setup and setup.get('entry') and setup.get('kind') != '趨勢突破型'))):
+        missing.append('量')
+    if confirmation_missing:
+        missing.append('分K')
+    if guard_reason or row.get('_daytrade_guard_ready') is False or '逆勢延伸' in rule:
+        missing.append('守價' if '逆勢延伸' in rule else '確認')
     return {
         'score': score, 'rule': rule, 'eligible': eligible, 'stock_setup': setup,
-        'preview_only': preview,
+        'preview_only': preview, 'missing': missing,
         'breakout_high': breakout_high, 'breakout_low': breakout_low,
         'vwap_status': (
             '偏多：站上 VWAP' if close > vwap
@@ -23134,7 +23146,7 @@ def _model_notice_amount_text(value):
     return '0' if text in ('-0', '+0') else text
 
 
-def display_trade_plan_levels(rows, column):
+def display_trade_plan_levels(rows, column, hints=False):
     """Normalize the rendered copy after strategy and tracking logic have read the original."""
     if column not in rows:
         return
@@ -23162,6 +23174,18 @@ def display_trade_plan_levels(rows, column):
         return '｜'.join(parts)
 
     rows[column] = rows[column].map(display)
+    if hints and '訊號狀態' in rows:
+        import monitoring
+        entry_hint = getattr(monitoring, 'entry_hint', None)
+        if entry_hint is None:  # Streamlit may retain the pre-upgrade module.
+            return
+        for i, row in rows.iterrows():
+            plan = str(row.get(column, ''))
+            label, state = entry_hint(row, plan, parse_trade_plan_numbers(plan), column == '進出場預判')
+            rows.at[i, '_提示狀態'] = state
+            rows.at[i, '_提示摘要'] = ' ' + label if state and label else ''
+            if label:
+                rows.at[i, column] = label + '｜' + plan
 
 
 def apply_model_protection(rows, stock, mode, room=None):
@@ -25323,7 +25347,7 @@ def render_futures_strategy_room():
         apply_retained_futures_levels(display_rows, strategy_mode)
         apply_model_protection(display_rows, False, strategy_mode)
         apply_opening_reference(display_rows, False, strategy_mode)
-        display_trade_plan_levels(display_rows, '進出場點位')
+        display_trade_plan_levels(display_rows, '進出場點位', hints=strategy_mode == '當沖')
 
         def style_futures_row(row, source_frame=None):
             styles = [''] * len(row)
@@ -25496,11 +25520,11 @@ def render_futures_strategy_room():
 
         if enhanced_layer and not display_rows.empty:
             signal_states = {
-                f"{row['期貨代碼']} {row['契約月份']}": str(row.get('訊號狀態', ''))
+                f"{row['期貨代碼']} {row['契約月份']}": str(row.get('_提示狀態', row.get('訊號狀態', '')))
                 for _, row in display_rows.iterrows()
             }
             notify_signal_state_changes('futures', signal_states, futures_notify, {
-                f"{row['期貨代碼']} {row['契約月份']}": f"{row['名稱']}（{row['期貨代碼']} {row['契約月份']}）"
+                f"{row['期貨代碼']} {row['契約月份']}": f"{row['名稱']}（{row['期貨代碼']} {row['契約月份']}）{row.get('_提示摘要', '')}"
                 for _, row in display_rows.iterrows()
             })
 
@@ -25627,7 +25651,7 @@ def render_futures_strategy_room():
         apply_retained_futures_levels(independent_rows, strategy_mode)
         apply_model_protection(independent_rows, False, strategy_mode, 'futures_independent')
         apply_opening_reference(independent_rows, False, strategy_mode)
-        display_trade_plan_levels(independent_rows, '進出場點位')
+        display_trade_plan_levels(independent_rows, '進出場點位', hints=strategy_mode == '當沖')
         if not independent_rows.empty:
             if enhanced_layer:
                 independent_source_columns = (
@@ -27226,7 +27250,7 @@ if tab1.open and stock_strategy_tab.open:
                                 df_display.at[i, '隔日規則'] = result['rule']
                         result['trade_plan'] = trade_plan
                         result['direction_info'] = direction_info
-                        df_display.at[i, '建議方向'] = direction_info['label']
+                        df_display.at[i, '建議方向'] = direction_info['label'].replace('建議', '')
                         df_display.at[i, '方向依據'] = direction_info['basis']
                         df_display.at[i, '_系統方向'] = row_direction
                         set_futures_row_values(df_display, i, {'_計畫可執行性': trade_plan.get('execution', {})})
@@ -27255,6 +27279,11 @@ if tab1.open and stock_strategy_tab.open:
                             data_health, market_alignment, result.get('detail', '')
                         )
                         result['confidence'] = confidence
+                        if is_daytrade_mode:
+                            missing = list(result.get('missing', []))
+                            if confidence['score'] < risk_min_score:
+                                missing.append('分數')
+                            df_display.at[i, '_進場缺項'] = '缺' + '、'.join(missing[:2]) if missing else ''
                         eligible_with_score = result['eligible'] and confidence['score'] >= risk_min_score
                         df_display.at[i, '訊號狀態'] = signal_state
                         df_display.at[i, '信心分'] = confidence['score']
@@ -27268,13 +27297,6 @@ if tab1.open and stock_strategy_tab.open:
                             bool(trade_plan.get('valid')) and eligible_with_score
                             and signal_state in ('✅ 已觸發', '🔵 回測確認')
                         )
-
-                    notify_signal_state_changes(
-                        'stocks',
-                        {str(row['代號']): str(row.get('訊號狀態', '')) for _, row in df_display.iterrows()},
-                        stock_notify,
-                        {str(row['代號']): f"{row['名稱']}（{row['代號']}）" for _, row in df_display.iterrows()},
-                    )
 
                     if risk_show_only_eligible:
                         df_display = df_display[df_display['_risk_eligible']].reset_index(drop=True)
@@ -27320,7 +27342,11 @@ if tab1.open and stock_strategy_tab.open:
                     if fallback:
                         st.caption(f'{fallback} 檔的分析日 K 未由永豐取得，採備援歷史資料。')
                 table_display = render_stock_auction_prices(df_display, 'stock', strategy_mode, st.session_state.get('risk_filter_direction', '系統自動'))
-                display_trade_plan_levels(table_display, '進出場預判')
+                display_trade_plan_levels(table_display, '進出場預判', hints=risk_preview_enabled and is_daytrade_mode)
+                if risk_preview_enabled:
+                    notify_signal_state_changes('stocks', {
+                        str(r['代號']): str(r.get('_提示狀態', r.get('訊號狀態', ''))) for _, r in table_display.iterrows()
+                    }, stock_notify, {str(r['代號']): f"{r['名稱']}（{r['代號']}）{r.get('_提示摘要', '')}" for _, r in table_display.iterrows()})
                 styled_df = table_display[input_cols].style.apply(
                     style_tab1_df, axis=1, source_frame=table_display.copy(),
                 )
@@ -27917,7 +27943,12 @@ if tab1.open and stock_strategy_tab.open:
                                     data_health, market_alignment, result.get('detail', '')
                                 )
                                 result['confidence'] = confidence
-                                df_indep.at[i, '建議方向'] = direction_info['label']
+                                df_indep.at[i, '建議方向'] = direction_info['label'].replace('建議', '')
+                                if indep_is_daytrade:
+                                    missing = list(result.get('missing', []))
+                                    if confidence['score'] < indep_min_score:
+                                        missing.append('分數')
+                                    df_indep.at[i, '_進場缺項'] = '缺' + '、'.join(missing[:2]) if missing else ''
                                 df_indep.at[i, '方向依據'] = direction_info['basis']
                                 set_futures_row_values(df_indep, i, {'_計畫可執行性': trade_plan.get('execution', {})})
                                 df_indep.at[i, '進出場預判'] = trade_plan['summary']
@@ -27977,7 +28008,7 @@ if tab1.open and stock_strategy_tab.open:
                                 df_indep[col] = df_indep[col].map(_blank_display_text)
 
                         df_indep = render_stock_auction_prices(df_indep, 'stock_independent', indep_strategy_mode, indep_direction)
-                        display_trade_plan_levels(df_indep, '進出場預判')
+                        display_trade_plan_levels(df_indep, '進出場預判', hints=indep_is_daytrade)
                         # 套用與主表格完全一致的顏色邏輯
                         styled_indep = df_indep[input_cols].style.apply(
                             lambda row: style_tab1_df(row, df_indep), axis=1,

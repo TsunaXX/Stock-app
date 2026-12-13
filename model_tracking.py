@@ -2420,7 +2420,7 @@ class ModelTracker:
         self.synced_at = datetime.now(TZ).strftime('%Y/%m/%d %H:%M:%S')
         self.status, self.error = '已回讀驗證', ''
 
-    def merge_synced_rows(self, rows, sent=None):
+    def merge_synced_rows(self, rows, sent=None, *, indexed=False):
         sent = sent or {}
         for row in rows:
             if not isinstance(row, dict) or new_trade(row)['交易ID'] != row.get('交易ID') or row.get('狀態') not in ACTIVE | {'已平倉','訊號失效'}:
@@ -2438,7 +2438,7 @@ class ModelTracker:
         for offset in range(0, len(rows), 20):
             with self.write_db() as db:
                 for row in rows[offset:offset + 20]:
-                    raw = db.execute('SELECT body FROM trades WHERE id=?', (row['交易ID'],)).fetchone()
+                    raw = db.execute('SELECT body,dirty FROM trades WHERE id=?', (row['交易ID'],)).fetchone()
                     current = json.loads(raw[0]) if raw else None
                     if current and row.get('事件封存') and not current.get('事件封存'):
                         reference = row['事件封存']
@@ -2455,10 +2455,18 @@ class ModelTracker:
                                 raise ValueError('舊事件與封存證據不一致；保留本機待同步')
                         current.update({'事件封存': reference, '事件格式': 2, '事件': list(hot.values())})
                     merged = merge_trades([row], [current] if current else [])[0]
-                    missing_labels = any(row.get(key) != merged.get(key) for key in (
-                        '計畫來源', '計畫類型', '最後進場等待原因', '訊號失效原因', '訊號失效時間', '事件數', '事件'))
-                    self.store(db, merged, dirty=int(missing_labels))
-                    if current == sent.get(row['交易ID']) and merged == row:
+                    # A full refresh can prove a timed-out POST succeeded. Compare
+                    # against the in-transaction local copy, never a stale sent image.
+                    # Labels/counts reconstructed from the same events are local views.
+                    identical = current == row and merged == row
+                    if not identical:
+                        remote_events = {e['事件ID']: e for e in row.get('事件', []) if e.get('事件ID')}
+                        changed_events = current is not None and any(
+                            remote_events.get(e.get('事件ID')) != e for e in merged.get('事件', []))
+                        self.store(db, merged, dirty=int(changed_events))
+                    if identical and indexed and raw[1]:
+                        self.health['免重送'] = self.health.get('免重送', 0) + 1
+                    if (identical and indexed and raw[1]) or (row['交易ID'] in sent and current == sent[row['交易ID']] and merged == row):
                         db.execute('UPDATE trades SET dirty=0 WHERE id=?', (row['交易ID'],))
             self.revision += 1
 
@@ -2471,7 +2479,10 @@ class ModelTracker:
                 remote = self.remote_get(scope)
                 if not isinstance(remote.get('model_trades', []), list):
                     raise ValueError('Google Sheet 交易紀錄格式無效')
-                self.merge_synced_rows(remote.get('model_trades', []))
+                version = str(remote.get('model_version', ''))
+                indexed = (month in catalog.get('model_months', []) and version.isdigit()
+                           and version == str(versions.get(month, '')))
+                self.merge_synced_rows(remote.get('model_trades', []), indexed=indexed)
                 self.month_versions[month] = remote.get('model_version') or versions.get(month)
             with closing(self.db()) as db, db:
                 # Rotate across dirty rows so frequently changing positions cannot starve later trades.
