@@ -121,8 +121,18 @@ def snapshot(state, worker, tracker, market_open, now=None):
         cloud = str(tracker.status)
         if tracker.synced_at:
             cloud += '（' + str(tracker.synced_at)[-8:] + '）'
-        if health.get('免重送'):
-            cloud += f"｜免重送 {health['免重送']}"
+        started = health.get('同步開始')
+        if started is not None:
+            cloud += f"｜同步中 {max(0, time.monotonic()-started):.0f}s"
+        elif '同步耗時' in health:
+            if cloud.startswith('已回讀驗證') and '待同步' not in cloud:
+                cloud += '｜待同步 0'
+            cloud += f"｜{health['同步耗時']:.1f}s"
+        for field, label in (('同內容重送','重送'), ('免重送','免重送'), ('回讀差異','差異'), ('同步逾時','逾時')):
+            if health.get(field):
+                cloud += f"｜{label} {health[field]}"
+        if health.get('觀察異常'):
+            cloud += '｜未進場觀察異常'
         lines.append('雲端 ' + cloud)
     return lines
 

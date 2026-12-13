@@ -193,3 +193,25 @@ def test_unindexed_readback_does_not_clear_dirty(tmp_path):
     t.process([signal()], {'股票|2330': quote(100)})
     t.merge_synced_rows(t.records())
     assert dirty(t) == 1
+
+
+def test_sync_diagnostics_identical_posts_and_recovery(monkeypatch, tmp_path):
+    import requests
+    from monitoring import snapshot
+    from datetime import datetime, timezone
+    t = ModelTracker(tmp_path/'diag.sqlite','fake',start=False)
+    remote, state = cloud(monkeypatch,t)
+    t.sync()
+    t.process([signal()], {'股票|2330':quote(100)})
+    state['damage'] = True
+    with pytest.raises(ValueError):
+        t.sync()
+    assert t.health['回讀差異']==1 and dirty(t)==1
+    t._sync_transport_error(requests.ReadTimeout())
+    remote.clear()
+    state['version']=''
+    state['damage']=False
+    t.sync()
+    assert t.health['同內容重送']==1 and t.health['同步耗時']>=0 and dirty(t)==0
+    line = snapshot(None, None, t, lambda *a:False, datetime.now(timezone.utc))[-1]
+    assert all(part in line for part in ('待同步 0','重送 1','差異 1','逾時 1'))

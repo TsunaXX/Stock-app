@@ -709,6 +709,42 @@ def _gap_quote_context(row, quote, text, price):
     }
 
 
+def observe_miss(watch, prior, row, sample):
+    # Read-only shadow of accepted, ordered waiting ticks. Never mutate trade evidence.
+    if (watch.get('結果') or prior['狀態'] != '等待進場' or row.get('模擬進場價') is not None
+            or row.get('資料缺口') or not sample.get('有效') or sample.get('試撮')
+            or row.get('最新價') != sample.get('價格') or row['來源時間'] == prior['來源時間']):
+        return
+    price = number(sample.get('價格'))
+    if price is None:
+        return
+    side = 1 if row['方向'] in ('多頭', '偏多') else -1
+    entry, stop, target = (float(row[k]) for k in ('進場價','停損價','目標價'))
+    distance = side * (entry - price)
+    ts = row['來源時間']
+    if not watch:
+        if not 0 <= distance <= abs(entry - stop) * .5 or row['狀態'] != '等待進場':
+            return
+        watch.update({'接近時間':ts, '主要缺項':'未觸價'})
+    if distance <= 0 and not watch.get('觸價時間'):
+        if side*(price-target) >= 0:
+            watch.update({'結果':'跳過進場至目標', '結果時間':ts})
+            return
+        reason = row.get('未進場分類') or '未確認'
+        if reason == '品質檢查不符':
+            text = row.get('最後進場等待原因','')
+            reason = '追價超限' if '追價' in text else '品質檢查不符'
+        if reason == '策略未放行':
+            published = stamp(sample.get('進場品質時間'))
+            if published is not None and stamp(ts) is not None and published <= stamp(ts):
+                reason = sample.get('進場缺項') or reason
+        watch.update({'觸價時間':ts, '主要缺項':reason})
+    if side*(price-stop) <= 0:
+        watch.update({'結果':'先碰停損' if watch.get('觸價時間') else '未觸價先碰停損', '結果時間':ts})
+    elif side*(price-target) >= 0 and watch.get('觸價時間') and ts != watch['觸價時間']:
+        watch.update({'結果':'先碰目標', '結果時間':ts})
+
+
 def advance(record, quote):
     """Only ordered observed prices establish fills. Gaps never count as verified wins."""
     row = json.loads(json.dumps(record, ensure_ascii=False))
@@ -1320,6 +1356,7 @@ class ModelTracker:
         self.last_sync = 0
         self.month_versions = {}
         self.sync_positions = {}
+        self._sent_digests = {}
         self.hydrated = not bool(url)
         self.history_months = frozenset()
         self.archive_requests = frozenset()
@@ -1337,6 +1374,7 @@ class ModelTracker:
             db.execute('CREATE INDEX IF NOT EXISTS model_plans_scope ON model_plans(scope)')
             db.execute('CREATE TABLE IF NOT EXISTS model_candidate_events (id TEXT PRIMARY KEY, day TEXT, scope TEXT, body TEXT)')
             db.execute('CREATE INDEX IF NOT EXISTS model_candidate_events_day ON model_candidate_events(day,scope)')
+            db.execute('CREATE TABLE IF NOT EXISTS missed_entries (id TEXT PRIMARY KEY, body TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS model_diagnostics (day TEXT, scope TEXT, body TEXT, PRIMARY KEY(day,scope))')
             db.execute("CREATE INDEX IF NOT EXISTS trades_replan ON trades(json_extract(body,'$.重新觸發來源ID'))")
             db.execute('CREATE TABLE IF NOT EXISTS model_event_archives (id TEXT PRIMARY KEY, sha TEXT, body TEXT)')
@@ -1756,6 +1794,8 @@ class ModelTracker:
                 with self.write_db() as db:
                     self.record_diagnostics(db, [], preopen)
                 return
+        from monitoring import enabled
+        track_misses = enabled('missed')
         selected = {}
         now = time.monotonic()
         for key, quote in quotes.items():
@@ -1892,6 +1932,18 @@ class ModelTracker:
                         self.revision += 1
                     continue
                 updated = row
+                observe = (track_misses and row.get('計畫來源') == '股期戰略室' and row.get('策略') == '當沖'
+                           and row.get('模擬進場價') is None and not row.get('資料缺口')
+                           and row.get('交易日') == quote.get('交易日') and quote.get('有效')
+                           and not quote.get('暫停記錄新交易') and not quote.get('休市'))
+                if observe:
+                    try:
+                        raw_watch = db.execute('SELECT body FROM missed_entries WHERE id=?', (row['交易ID'],)).fetchone()
+                        watch = json.loads(raw_watch[0]) if raw_watch else {}
+                        before = watch.copy()
+                    except (sqlite3.Error, ValueError, AttributeError):
+                        observe = False
+                        self.health['觀察異常'] = True
                 evidence = quote.get('成交證據', [])
                 quote = dict(quote)
                 prior_time, prior_price = row.get('來源時間'), row.get('最新價', row.get('訊號價'))
@@ -1924,10 +1976,22 @@ class ModelTracker:
                     # A new decision applies from its publication time, never to earlier observed fills.
                     tick_time = stamp(tick.get('來源時間')) if continuous and updated.get('模擬進場價') is None else None
                     if tick_time is not None and permission_time <= tick_time < current_time:
-                        sample.update({field: permission.get(field) for field in ('進場品質許可', '進場品質方向', '進場品質時間', '進場型態識別', '進場型態版本')})
+                        sample.update({field: permission.get(field) for field in ('進場缺項', '進場品質許可', '進場品質方向', '進場品質時間', '進場型態識別', '進場型態版本')})
+                    previous = updated
                     updated = advance(updated, sample)
+                    if observe:
+                        observe_miss(watch, previous, updated, sample)
                 if not evidence or not quote.get('有效') or quote.get('短波撤銷原因'):
+                    previous = updated
                     updated = advance(updated, quote)
+                    if observe:
+                        observe_miss(watch, previous, updated, quote)
+                if observe and watch != before and updated.get('模擬進場價') is None:
+                    try:
+                        db.execute('INSERT OR REPLACE INTO missed_entries VALUES (?,?)',
+                                   (row['交易ID'], json.dumps(watch, ensure_ascii=False)))
+                    except sqlite3.Error:
+                        self.health['觀察異常'] = True
                 if updated != row:
                     if updated.get('短波鎖定') and updated.get('模擬進場價') is not None:
                         occupied.add(lane)
@@ -1950,7 +2014,7 @@ class ModelTracker:
                 current_time = stamp(quote['進場品質時間'])
                 if current_time is not None and (previous_time is None or current_time >= previous_time):
                     self.entry_permissions[identity] = {
-                        field: quote.get(field) for field in ('進場品質許可', '進場品質方向', '進場品質時間', '進場型態識別', '進場型態版本',
+                        field: quote.get(field) for field in ('進場缺項', '進場品質許可', '進場品質方向', '進場品質時間', '進場型態識別', '進場型態版本',
                                                            '有效', '交易日', '串流識別', '候選已重估', '候選計畫')}
         return applied_source
 
@@ -2265,6 +2329,27 @@ class ModelTracker:
         with closing(self.db()) as db:
             return [json.loads(raw[0]) for raw in db.execute('SELECT body FROM model_diagnostics WHERE day>=? AND day<=?',(start,end))]
 
+    def missed_entries(self, records):
+        # Only requested by the opt-in report. Never scan unrelated historical events.
+        chosen = {r['交易ID']: r for r in records if r.get('模擬進場價') is None
+                  and r.get('計畫來源') == '股期戰略室' and r.get('策略') == '當沖'}
+        ids = list(chosen)
+        details = []
+        with closing(self.db()) as db:
+            for start in range(0, len(ids), 400):
+                batch = ids[start:start+400]
+                query = 'SELECT id,body FROM missed_entries WHERE id IN (' + ','.join('?' * len(batch)) + ')'
+                for key, body in db.execute(query, batch):
+                    r, w = chosen[key], json.loads(body)
+                    outcome = w.get('結果', '尚無結論')
+                    if r.get('資料缺口') or r.get('狀態') in ('監控中斷','資料不足'):
+                        outcome = '缺口未確認'
+                    details.append({'交易日': r['交易日'], '商品': str(r['商品鍵'])+' '+str(r.get('名稱','')),
+                                    '方向': r['方向'], '接近時間': w['接近時間'], '觸價時間': w.get('觸價時間'),
+                                    '主要缺項': w['主要缺項'], '後續觀察': outcome, '結果時間': w.get('結果時間'),
+                                    '進': r['進場價'], '目': r['目標價'], '停': r['停損價'], '策略版本': r['策略版本']})
+        return sorted(details, key=lambda item: item['接近時間'], reverse=True)
+
     def diagnostic_events(self, start, end, scopes):
         if not scopes:
             return []
@@ -2307,6 +2392,7 @@ class ModelTracker:
                 response.raise_for_status()
                 payload = response.json()
             except requests.RequestException as exc:
+                self._sync_transport_error(exc)
                 if not sheet_transport_is_retryable(exc):
                     raise
                 reason = f'HTTP {exc.response.status_code}' if exc.response is not None else type(exc).__name__
@@ -2335,6 +2421,7 @@ class ModelTracker:
                                                     'updated_at': datetime.now(TZ).isoformat()}, timeout=(12, 35))
             response.raise_for_status()
         except requests.RequestException as exc:
+            self._sync_transport_error(exc)
             if not sheet_transport_is_retryable(exc):
                 raise
             # The server may have committed before the connection dropped. Let sync verify the evidence.
@@ -2370,6 +2457,23 @@ class ModelTracker:
     def sync(self):
         if not self.url:
             return
+        started = time.monotonic()
+        self.health['同步開始'] = started
+        try:
+            self._sync_once()
+        except Exception as exc:
+            if '回讀' in str(exc) or '驗證失敗' in str(exc):
+                self.health['回讀差異'] = self.health.get('回讀差異', 0) + 1
+            raise
+        finally:
+            self.health['同步耗時'] = time.monotonic() - started
+            self.health.pop('同步開始', None)
+
+    def _sync_transport_error(self, exc):
+        if isinstance(exc, (requests.Timeout, TimeoutError)) or 'timed out' in str(exc).lower():
+            self.health['同步逾時'] = self.health.get('同步逾時', 0) + 1
+
+    def _sync_once(self):
         catalog = self.remote_get('strategy_signals')
         if catalog.get('model_schema') != 1:
             raise ValueError('Apps Script 尚未部署策略追蹤原子合併 V1.0；資料保留待同步')
@@ -2418,7 +2522,9 @@ class ModelTracker:
             self.month_versions[month] = versions.get(month)
         self.hydrated = True
         self.synced_at = datetime.now(TZ).strftime('%Y/%m/%d %H:%M:%S')
-        self.status, self.error = '已回讀驗證', ''
+        with closing(self.db()) as db:
+            remaining = db.execute('SELECT COUNT(*) FROM trades WHERE dirty=1').fetchone()[0]
+        self.status, self.error = (f'已回讀驗證；尚有 {remaining} 筆待同步' if remaining else '已回讀驗證'), ''
 
     def merge_synced_rows(self, rows, sent=None, *, indexed=False):
         sent = sent or {}
@@ -2519,6 +2625,14 @@ class ModelTracker:
             if not batch:
                 continue
             sent = {row['交易ID']: row for _, row in batch}
+            # Bounded, process-local diagnostics. Never suppress a POST based on a digest.
+            for key, record in sent.items():
+                digest = hashlib.sha256(json.dumps(record, sort_keys=True, ensure_ascii=False).encode()).digest()
+                if self._sent_digests.pop(key, None) == digest:
+                    self.health['同內容重送'] = self.health.get('同內容重送', 0) + 1
+                self._sent_digests[key] = digest
+                if len(self._sent_digests) > 512:
+                    self._sent_digests.pop(next(iter(self._sent_digests)))
             actual = self.remote_save(scope, {'model_schema': 1, 'model_trades': list(sent.values())}, delta=True)
             saved = actual.get('model_trades', [])
             if not isinstance(saved, list):
