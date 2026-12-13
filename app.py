@@ -23658,6 +23658,8 @@ def model_tracking_samples(rows, stock, mode, direction_choice, config, seconds,
                 result = (calculate_daytrade_filter_result({**row, '_stock_market_bias': config.get('market_bias')}, direction, *args[3:], costs=config.get('costs', DEFAULT_COSTS))
                           if mode == '當沖' and isinstance(row.get('_stock_daily_pattern'), dict) else
                           calculate_daytrade_filter_result({**row, '_stock_market_bias': config.get('market_bias')}, direction, *args[3:]) if mode == '當沖' else daily)
+                if mode == '當沖':
+                    quote['進場缺項'] = ('盤前門檻' if not daily['eligible'] else '、'.join(result.get('missing', ())))
                 if mode == '當沖' and not daily['eligible']:
                     result['eligible'] = False
                     result['rule'] = '盤前門檻未通過（' + daily['rule'] + '）'
@@ -24185,6 +24187,20 @@ def render_trading_cost_settings():
         st.caption('設定已立即保存；Google Sheet 尚未回讀確認，背景同步會自動重試。')
 
 
+def render_missed_entries(items):
+    st.caption('股期當沖｜距進場 ≤ 0.5R 或直接觸價，僅觀察至原計畫失效。先碰目標或停損須先觸價，非模擬損益。')
+    if not items:
+        st.caption('目前篩選下沒有本機觀察樣本，舊紀錄不回推。')
+        return
+    frame = pd.DataFrame(items)
+    outcomes = frame['後續觀察'].value_counts()
+    reasons = frame.loc[frame['後續觀察'] != '缺口未確認', '主要缺項'].str.split('、').explode().value_counts()
+    top = '、'.join(f'{k} {v}' for k, v in reasons.head(3).items())
+    st.caption(f"未進場 {len(items)}｜先碰目標 {outcomes.get('先碰目標',0)}｜先碰停損 {outcomes.get('先碰停損',0)}"
+               f"｜缺口 {outcomes.get('缺口未確認',0)}｜常見原因 {top or '—'}")
+    st.dataframe(_model_display_frame(frame), hide_index=True, width='stretch')
+
+
 def render_model_tracking_room():
     st.caption('依股期進出場預判、指數操作計畫與選擇權操作計畫自動記錄；不讀取帳戶交易。只有成交證據完整的已平倉模擬交易會計入勝率。')
     st.caption('待進場／觸價＝尚未成交；已進場＝模型持倉；已出場(利／損／保／收)＝停利／停損／保利／收盤。⚠表示證據待確認，已保存進出場與損益者另列缺口參考；2次代表第二次獨立進場。')
@@ -24384,6 +24400,8 @@ def render_model_tracking_room():
             if diagnostics:
                 diagnostic_frame = pd.DataFrame(diagnostics).drop(columns=['狀態識別','狀態變更次數','診斷範圍'],errors='ignore')
                 st.dataframe(_model_display_frame(diagnostic_frame), hide_index=True, width='stretch', column_config=_model_column_config(diagnostic_frame))
+            if hasattr(tracker, 'missed_entries') and st.toggle('查看接近未進場', key='model_missed'):
+                render_missed_entries(tracker.missed_entries(records))
             if st.toggle('查看候選診斷事件（最多500筆）',key='model_candidate_events'):
                 candidate_events = tracker.diagnostic_events(period[0].isoformat(),period[1].isoformat(),[r['診斷範圍'] for r in diagnostics])
                 if candidate_events:
