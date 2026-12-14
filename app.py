@@ -8236,6 +8236,17 @@ def prepare_short_wave_spec(specs, active, snapshot, cursors, enabled):
     if draft is None or not available or not draft.get('進場許可'):
         snapshot['short_wave_permission'] = (draft or {}).get('未建立原因') or '等待有效短波條件'
         return None
+    night = (hasattr(wave4, 'night_session') and str(contract).startswith('TMF')
+             and wave4.night_session(snapshot.get('decision_time')))
+    if night:
+        # Check only unpublished candidates. Published plans still require ordered ticks.
+        sign = 1 if direction == '偏多' else -1
+        if sign * (price - draft['停損價']) <= 0:
+            snapshot['short_wave_permission'] = '已觸停損，等新點位'
+            return None
+        if sign * (draft['目標價'] - price) <= 0:
+            snapshot['short_wave_permission'] = '已達目標，等新點位'
+            return None
     previous = cursors.get('_short_wave_direction', {})
     if previous.get('contract') == contract and previous.get('day') == snapshot.get('short_wave_trading_day'):
         pause = wave4.cooldown(previous, snapshot.get('decision_time'), context)
@@ -8263,8 +8274,7 @@ def prepare_short_wave_spec(specs, active, snapshot, cursors, enabled):
             if not new_structure:
                 previous['reset'] = True
     snapshot['short_wave_permission'] = ''
-    version = ('-短波鎖定5' if hasattr(wave4, 'night_session') and str(contract).startswith('TMF')
-               and wave4.night_session(snapshot.get('decision_time')) else '-短波鎖定4')
+    version = '-短波鎖定5' if night else '-短波鎖定4'
     return {**draft, **context, '策略版本': draft['策略版本'] + version, '短波鎖定': True, '短波管理': True}
 
 
