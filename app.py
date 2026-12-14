@@ -8551,7 +8551,7 @@ def render_short_wave_status(summary, snapshot, current):
         "<div style='white-space:nowrap;overflow-x:auto'>"
         f"{status}　<span style='color:#67e8f9'>今日模型</span> "
         f"進場 {summary.get('confirmed', 0)}｜持倉 {summary.get('open', 0)}</div>"
-        f"<div>已確認有效 {summary.get('valid', 0)}｜完整待同步 {summary.get('pending_sync', 0)}｜"
+        f"<div class='index-wave-counts'>已確認有效 {summary.get('valid', 0)}｜完整待同步 {summary.get('pending_sync', 0)}｜"
         f"已進場缺口 {summary.get('entered_gaps', 0)}｜未進場缺口 {summary.get('unentered_gaps', 0)}"
         f"（缺口合計 {summary.get('gaps', 0)}）{notice}</div></div>",
         unsafe_allow_html=True,
@@ -11791,6 +11791,10 @@ st.markdown("""
     }
     .st-key-index-plan-live :is(.index-plan-main-value, .compact-metric-value) {
         font-variant-numeric: tabular-nums;
+    }
+    @media(max-width: 700px) {
+        .st-key-index-plan-clock p,
+        .st-key-index-plan-live .index-wave-counts { min-height: 3lh; }
     }
     /* Keep the last rendered strategy grid readable while its fragment updates. */
     :is(.st-key-stock-strategy-grid, .st-key-stock-independent-grid,
@@ -29442,7 +29446,11 @@ with tab_fibo:
                 )
                 if snapshot and (snapshot.get('outside') or snapshot.get('error') or not snapshot.get('fresh', True)):
                     timer_text += '｜等待最新串流或更新時段；保留最近完整分析與來源時間。'
-                st.caption(timer_text)
+                if option_page:
+                    st.caption(timer_text)
+                else:
+                    with st.container(key='index-plan-clock'):
+                        st.caption(timer_text)
                 render_operation_plan(thermometer_data, option_page, seconds, snapshot, record_enabled)
             if option_page:
                 render_active_operation_plan()
