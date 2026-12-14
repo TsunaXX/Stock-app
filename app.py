@@ -8498,6 +8498,7 @@ def render_short_wave_status(summary, snapshot, current):
                     st.toast(message, icon='🔔')
     while len(notices) > 128:
         notices.pop(next(iter(notices)))
+    notice = ''
     status = html.escape(permission or '觀察點位｜待發布短波模型計畫')
     if current and current.get('短波鎖定'):
         identity = html.escape(current['原始計畫ID'][:10])
@@ -8539,20 +8540,20 @@ def render_short_wave_status(summary, snapshot, current):
                   f"｜{state} {current['進場價']:,.0f}{html.escape(detail)}｜計畫 {identity}{distance}")
         if current.get('提醒觸發價') is not None:
             display = '已結束' if current.get('進場許可終止時間') or not fresh else '已觸發'
-            st.caption(f"手動進場提醒（{display}）｜原點位 {current['進場價']:,.0f}｜觸發價 {current['提醒觸發價']:,.0f} 點")
+            notice = f"｜手動進場提醒（{display}）｜原點位 {current['進場價']:,.0f}｜觸發價 {current['提醒觸發價']:,.0f} 點"
         if current.get('模擬進場價') is None and price is not None and not reason and fresh:
             if (price - current['進場價']) * (1 if current['方向'] == '偏多' else -1) >= 0:
                 reason = entry_quality_reason(current, price)
         if reason or not fresh:
-            st.caption(reason or '等待最新串流')
+            notice += f"｜<span style='color:#ffc107'>{html.escape(str(reason or '等待最新串流'))}</span>"
     st.markdown(
         "<div style='font-size:.78rem;color:#cbd5e1'>"
         "<div style='white-space:nowrap;overflow-x:auto'>"
         f"{status}　<span style='color:#67e8f9'>今日模型</span> "
         f"進場 {summary.get('confirmed', 0)}｜持倉 {summary.get('open', 0)}</div>"
-        f"<div>已確認有效 {summary.get('valid', 0)}｜完整待同步 {summary.get('pending_sync', 0)}｜"
+        f"<div class='index-wave-counts'>已確認有效 {summary.get('valid', 0)}｜完整待同步 {summary.get('pending_sync', 0)}｜"
         f"已進場缺口 {summary.get('entered_gaps', 0)}｜未進場缺口 {summary.get('unentered_gaps', 0)}"
-        f"（缺口合計 {summary.get('gaps', 0)}）</div></div>",
+        f"（缺口合計 {summary.get('gaps', 0)}）{notice}</div></div>",
         unsafe_allow_html=True,
     )
     if summary.get('recent'):
@@ -8671,6 +8672,8 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
         ('short_wave_direction', 'short_direction_note', 'short_wave'))
     if live_snapshot:
         st.caption('來源時間：' + _stream_datetime(live_snapshot['updated']).strftime('%Y/%m/%d %H:%M:%S'))
+    elif not option_page:
+        st.caption('來源時間：等待最新串流')
     if not option_page:
         position_count = st.selectbox(
             "預計進場口數",
@@ -8694,7 +8697,8 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
                 st.session_state['_short_wave_panel'] = cached
             short_summary = cached['summary']
         protection = read_operation_protection('指數操作計畫', model_keys[1:] if lifecycle else model_keys)
-        render_index_entry_alert(snapshot, protection)
+        with st.container(key='index-plan-alerts'):
+            render_index_entry_alert(snapshot, protection)
         short_model = short_summary.get('current') if lifecycle else protection.get(model_keys[0]) if model_keys else None
         main_model = protection.get(model_keys[1]) if model_keys else None
         short_protection = index_plan_protection_card(short_model)
@@ -8723,76 +8727,79 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
             f"#### ⚡ 短波當沖（5 分 K） <span style='font-size:15px;color:{short_color};font-weight:700'>　{short_recommendation}</span>",
             unsafe_allow_html=True,
         )
-        if lifecycle:
-            render_short_wave_status(short_summary, snapshot, short_model)
-        else:
-            st.caption('短波沿用已成交的模擬計畫。' if held_short else short_direction_note)
-        if short_wave:
-            cost_plan = short_model if short_model and (lifecycle or recorded_short) else next((item for item in snapshot.get('model_specs', [])
-                                                                if item['計畫類型'] == '短波5分K'), None)
-            net_rr = entry_economics(cost_plan, cost_plan['進場價']).get('淨RR') if cost_plan else None
-            short_rr = net_rr if lifecycle else short_wave['rr']
-            short_rr_color = '#40c4ff' if (short_rr or 0) >= 1 else '#ffc107'
-            render_index_plan_metric_cards([
-                {
-                    'label': '短波進場點', 'label_color': '#40c4ff',
-                    'value': _format_compact_number(short_wave['entry'], 0),
-                    'color': short_color,
-                },
-                {
-                    'label': '短波停損', 'label_color': '#ffc107',
-                    'value': _format_compact_number(short_wave['stop'], 0),
-                    'color': '#ffc107',
-                },
-                {
-                    'label': '短波目標', 'label_color': '#40c4ff',
-                    'value': _format_compact_number(short_wave['target'], 0),
-                    'color': short_color,
-                },
-                {
-                    'label': '短波淨風報比' if lifecycle else '短波風報比', 'label_color': '#40c4ff',
-                    'value': (
-                        f"1 : {_format_compact_number(short_rr, 2)}"
-                        if short_rr is not None else "—"
-                    ),
-                    'color': short_rr_color,
-                },
-            ])
-            st.info(f"**快速進場條件：** {short_wave['trigger']}")
-            if held_short:
-                momentum_label = '已記錄模擬進場'
-            elif recorded_short and short_model.get('最後進場等待原因'):
-                momentum_label = short_model['最後進場等待原因']
-            elif lifecycle:
-                momentum_label = snapshot.get('short_wave_permission') or ('等待微台觸價' if recorded_short else '觀察點位，待發布計畫')
+        with st.container(key='index-wave-status'):
+            if lifecycle:
+                render_short_wave_status(short_summary, snapshot, short_model)
             else:
-                reason = next((spec.get('未建立原因') for spec in snapshot.get('model_specs', [])
-                               if spec and spec.get('計畫類型') == '短波5分K'), '')
-                if short_wave.get('tracking_ready') and record_enabled:
-                    momentum_label = reason or '等待微台逐筆成交觸價'
+                st.caption('短波沿用已成交的模擬計畫。' if held_short else short_direction_note)
+        # Varying short-wave availability cannot remount the 15/60 minute cards.
+        with st.container(key='index-wave-cards'):
+            if short_wave:
+                cost_plan = short_model if short_model and (lifecycle or recorded_short) else next((item for item in snapshot.get('model_specs', [])
+                                                                    if item['計畫類型'] == '短波5分K'), None)
+                net_rr = entry_economics(cost_plan, cost_plan['進場價']).get('淨RR') if cost_plan else None
+                short_rr = net_rr if lifecycle else short_wave['rr']
+                short_rr_color = '#40c4ff' if (short_rr or 0) >= 1 else '#ffc107'
+                render_index_plan_metric_cards([
+                    {
+                        'label': '短波進場點', 'label_color': '#40c4ff',
+                        'value': _format_compact_number(short_wave['entry'], 0),
+                        'color': short_color,
+                    },
+                    {
+                        'label': '短波停損', 'label_color': '#ffc107',
+                        'value': _format_compact_number(short_wave['stop'], 0),
+                        'color': '#ffc107',
+                    },
+                    {
+                        'label': '短波目標', 'label_color': '#40c4ff',
+                        'value': _format_compact_number(short_wave['target'], 0),
+                        'color': short_color,
+                    },
+                    {
+                        'label': '短波淨風報比' if lifecycle else '短波風報比', 'label_color': '#40c4ff',
+                        'value': (
+                            f"1 : {_format_compact_number(short_rr, 2)}"
+                            if short_rr is not None else "—"
+                        ),
+                        'color': short_rr_color,
+                    },
+                ])
+                st.info(f"**快速進場條件：** {short_wave['trigger']}")
+                if held_short:
+                    momentum_label = '已記錄模擬進場'
+                elif recorded_short and short_model.get('最後進場等待原因'):
+                    momentum_label = short_model['最後進場等待原因']
+                elif lifecycle:
+                    momentum_label = snapshot.get('short_wave_permission') or ('等待微台觸價' if recorded_short else '觀察點位，待發布計畫')
                 else:
-                    momentum_label = reason or ('已達觸發點位' if short_wave['momentum_ready'] else '等待微台觸價')
-            momentum_color = '#ff4b4b' if short_wave_direction == '偏多' else '#00c853'
-            st.markdown(
-                f"<div style='font-size:14px;font-weight:700;color:{momentum_color}'>即時狀態：{html.escape(momentum_label)}｜"
-                f"EMA5 {short_wave['ema_fast']:,.0f}｜量比 {_format_compact_number(short_wave['volume_ratio'], 2)}</div>",
-                unsafe_allow_html=True,
-            )
-            short_risk_ratio = render_index_plan_risk_cards(
-                short_wave['risk'], short_wave['reward'], plan['atr'], position_count,
-                '短波風險點數', '短波盈利點數', short_protection,
-            )
-            st.caption(
-                "以最近 6 根 5 分 K、EMA5 與前根收盤計算；短波停損為日 ATR 的 "
-                f"{_format_compact_number(short_risk_ratio, 2)} 倍。"
-                "日盤四版 0.7R 減風險。夜盤五版需兩筆續強、突破至少兩跳，0.5R 起嘗試保利。未共振先等回測。"
-            )
-        elif short_wave_direction:
-            st.info("5 分 K 資料尚未就緒，暫不提供短波點位；目前僅有觀察方向，不代表進場條件已通過。")
-        else:
-            st.info("尚未形成可辨識的盤中方向；短波暫不啟用，避免在區間中段雙向追價。")
-        if not short_wave:
-            render_compact_metric_card_grid([short_protection], columns=4)
+                    reason = next((spec.get('未建立原因') for spec in snapshot.get('model_specs', [])
+                                   if spec and spec.get('計畫類型') == '短波5分K'), '')
+                    if short_wave.get('tracking_ready') and record_enabled:
+                        momentum_label = reason or '等待微台逐筆成交觸價'
+                    else:
+                        momentum_label = reason or ('已達觸發點位' if short_wave['momentum_ready'] else '等待微台觸價')
+                momentum_color = '#ff4b4b' if short_wave_direction == '偏多' else '#00c853'
+                st.markdown(
+                    f"<div style='font-size:14px;font-weight:700;color:{momentum_color}'>即時狀態：{html.escape(momentum_label)}｜"
+                    f"EMA5 {short_wave['ema_fast']:,.0f}｜量比 {_format_compact_number(short_wave['volume_ratio'], 2)}</div>",
+                    unsafe_allow_html=True,
+                )
+                short_risk_ratio = render_index_plan_risk_cards(
+                    short_wave['risk'], short_wave['reward'], plan['atr'], position_count,
+                    '短波風險點數', '短波盈利點數', short_protection,
+                )
+                st.caption(
+                    "以最近 6 根 5 分 K、EMA5 與前根收盤計算；短波停損為日 ATR 的 "
+                    f"{_format_compact_number(short_risk_ratio, 2)} 倍。"
+                    "日盤四版 0.7R 減風險。夜盤五版需兩筆續強、突破至少兩跳，0.5R 起嘗試保利。未共振先等回測。"
+                )
+            elif short_wave_direction:
+                st.info("5 分 K 資料尚未就緒，暫不提供短波點位；目前僅有觀察方向，不代表進場條件已通過。")
+            else:
+                st.info("尚未形成可辨識的盤中方向；短波暫不啟用，避免在區間中段雙向追價。")
+            if not short_wave:
+                render_compact_metric_card_grid([short_protection], columns=4)
         st.divider()
         confirmation_text = intraday_state['confirmation_text']
         display_direction, direction_color = {
@@ -11776,6 +11783,19 @@ st.markdown("""
     .holiday-tag { font-size: 0.85em; margin-bottom: 2px; color: #ffeb3b; background-color: rgba(0,0,0,0.5); border-radius: 3px; padding: 1px;}
     .today-border { border: 3px solid #ffff00 !important; }
     div[data-testid="stDataFrame"], div[data-testid="stDataEditor"] { font-size:0.84rem; }
+    /* Keep the index fragment readable while the next snapshot is rendered.
+       Only visual fading is suppressed. Connection and quote warnings stay visible. */
+    .st-key-index-plan-live [data-stale="true"] {
+        opacity: 1 !important;
+        transition: none !important;
+    }
+    .st-key-index-plan-live :is(.index-plan-main-value, .compact-metric-value) {
+        font-variant-numeric: tabular-nums;
+    }
+    @media(max-width: 700px) {
+        .st-key-index-plan-clock p,
+        .st-key-index-plan-live .index-wave-counts { min-height: 3lh; }
+    }
     /* Keep the last rendered strategy grid readable while its fragment updates. */
     :is(.st-key-stock-strategy-grid, .st-key-stock-independent-grid,
         .st-key-futures-strategy-grid, .st-key-futures-independent-grid) [data-stale="true"] {
@@ -29418,16 +29438,26 @@ with tab_fibo:
                 checked_at = datetime.now(pytz.timezone('Asia/Taipei')).strftime('%Y/%m/%d %H:%M:%S')
                 if snapshot is not None:
                     checked_at = _stream_datetime(snapshot['updated_at']).strftime('%Y/%m/%d %H:%M:%S') if snapshot.get('updated_at') else '等待資料'
-                st.caption(
+                timer_text = (
                     f'⏰ 休市待機：每 {interval} 秒檢查開盤｜保留最近分析｜自動更新時間：{checked_at}'
                     if interval and interval != seconds else
                     f'⏰ 全頁自動更新：每 {seconds} 秒｜分析與即時點位同步更新｜自動更新時間：{checked_at}'
                     if interval else '⏰ 自動追蹤：等待 Shioaji 登入；保留最近完整資料。'
                 )
                 if snapshot and (snapshot.get('outside') or snapshot.get('error') or not snapshot.get('fresh', True)):
-                    st.caption('等待最新串流或更新時段；保留最近完整分析與來源時間。')
+                    timer_text += '｜等待最新串流或更新時段；保留最近完整分析與來源時間。'
+                if option_page:
+                    st.caption(timer_text)
+                else:
+                    with st.container(key='index-plan-clock'):
+                        st.caption(timer_text)
                 render_operation_plan(thermometer_data, option_page, seconds, snapshot, record_enabled)
-            render_active_operation_plan()
+            if option_page:
+                render_active_operation_plan()
+            else:
+                # Keep the wrapper outside the fragment so it survives each timer tick.
+                with st.container(key='index-plan-live'):
+                    render_active_operation_plan()
 
     with tab_fibo_thermometer:
         title_col, refresh_col = st.columns([6, 1])
