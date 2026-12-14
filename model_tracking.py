@@ -592,7 +592,7 @@ def restore_profit_protection(row):
             row.setdefault('保利啟動時間', item['時間'])
             row['保利更新時間'] = max(row.get('保利更新時間', ''), item['時間'])
     if row.get('保利價') is not None or row.get('保利淨額') is not None:
-        row['保利狀態'] = ('縮減風險' if wave4.enabled(row) and
+        row['保利狀態'] = ('縮減風險' if wave4.enabled(row) and not wave4.night(row) and
                          row.get('保利最大浮盈', 0) < row.get('初始風險', 0) else '保利中')
     if row.get('初始風險', 0) > 0:
         row['保利最大浮盈(R)'] = round(row.get('保利最大浮盈', 0) / row['初始風險'], 4)
@@ -625,7 +625,7 @@ def update_profit_protection(row, price, text, pnl=None):
         row['保利最大浮盈'] = peak
         row['保利最大浮盈(R)'] = round(peak / risk, 4)
         staged = wave4.enabled(row)
-        if peak < (.7 * risk if staged else risk):
+        if peak < (.5 * risk if wave4.night(row) else .7 * risk if staged else risk):
             return
         slip = row['跳動點'] * row['成本設定']['slippage_ticks']
         # Solve the exact existing fee/tax definition, including adverse exit slippage.
@@ -641,6 +641,8 @@ def update_profit_protection(row, price, text, pnl=None):
             else:
                 lo = distance
         distance = wave4.floor_distance(peak, risk, hi) if staged else max(hi, peak - risk)
+        if wave4.night(row):
+            distance = wave4.night_floor(peak, risk, hi, row['跳動點'])
         candidate = entry + sign * distance
         step = Decimal(str(protection_tick(row, candidate)))
         candidate = float((Decimal(str(candidate)) / step).to_integral_value(rounding=ROUND_CEILING if sign > 0 else ROUND_FLOOR) * step)
@@ -651,7 +653,7 @@ def update_profit_protection(row, price, text, pnl=None):
         old = row.get('保利價')
         row['保利價'] = candidate if old is None else (max(old, candidate) if sign > 0 else min(old, candidate))
         changed = old != row['保利價']
-    row['保利狀態'] = '縮減風險' if wave4.enabled(row) and peak < risk else '保利中'
+    row['保利狀態'] = '縮減風險' if wave4.enabled(row) and not wave4.night(row) and peak < risk else '保利中'
     if changed:
         row.setdefault('保利啟動時間', text)
         row['保利更新時間'] = text
@@ -881,6 +883,7 @@ def advance(record, quote):
         # Cross-device continuity compares the price and time of the same observed tick.
         row['最新價'] = price
         if quote.get('暫停記錄新交易'):
+            row.pop('夜盤突破證據', None)
             row['來源時間'] = text
             return row
         invalid = price <= stop if long else price >= stop
@@ -906,6 +909,13 @@ def advance(record, quote):
                 event(row, '訊號失效', text, '未進場已越過目標')
                 return row
             stage = wave4.retest(row, quote, sign * (price - entry), tick)
+            if wave4.night(row):
+                if not quote.get('進場許可'):
+                    stage = stage or '等待進場許可'
+                if stage or short_wave_permission_reason(row, quote, price):
+                    row.pop('夜盤突破證據', None)
+                else:
+                    stage = wave4.night_confirmation(row, quote, ts, sign * (price - entry), tick)
             if stage:
                 waiting(row, text, '策略未放行', stage)
                 return row

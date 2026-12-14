@@ -5314,7 +5314,7 @@ def index_plan_protection_card(row):
                          if last is not None else '中斷前未啟動')
             status += '｜' + confirmed
         elif state == '模擬持倉' and status == '未啟動':
-            threshold = '0.7R' if str(row.get('策略版本', '')).endswith('-短波鎖定4') else '1R'
+            threshold = '0.5R' if str(row.get('策略版本','')).endswith('-短波鎖定5') else '0.7R' if str(row.get('策略版本', '')).endswith('-短波鎖定4') else '1R'
             status = f"未達 {threshold}（{row.get('保利最大浮盈(R)', 0) or 0:.2f}R）"
     return {'label': '移動保利', 'value': value, 'detail': status,
             'color': '#ffc107' if row and (row.get('資料缺口') or '待確認' in status) else '#40c4ff'}
@@ -8263,7 +8263,9 @@ def prepare_short_wave_spec(specs, active, snapshot, cursors, enabled):
             if not new_structure:
                 previous['reset'] = True
     snapshot['short_wave_permission'] = ''
-    return {**draft, **context, '策略版本': draft['策略版本'] + '-短波鎖定4', '短波鎖定': True, '短波管理': True}
+    version = ('-短波鎖定5' if hasattr(wave4, 'night_session') and str(contract).startswith('TMF')
+               and wave4.night_session(snapshot.get('decision_time')) else '-短波鎖定4')
+    return {**draft, **context, '策略版本': draft['策略版本'] + version, '短波鎖定': True, '短波管理': True}
 
 
 def refresh_index_background_history(api, seed_data):
@@ -8500,10 +8502,11 @@ def render_short_wave_status(summary, snapshot, current):
         side_color = '#ff7373' if side == '多' else '#55d6a8'
         reason = current.get('訊號失效原因') if current.get('狀態') == '訊號失效' else permission
         state, detail = ('待進場', '')
-        if str(current.get('策略版本', '')).endswith('-短波鎖定4') and fresh and not current.get('資料缺口'):
+        if str(current.get('策略版本', '')).endswith(('-短波鎖定4','-短波鎖定5')) and fresh and not current.get('資料缺口'):
             warning = ''
             if current.get('狀態') == '等待進場':
-                detail = '｜' + (current.get('回測階段') or ('順勢' if current.get('短波共振') else '等突破回測'))
+                detail = '｜' + ('等續強' if current.get('夜盤突破證據') else
+                                  current.get('回測階段') or ('順勢' if current.get('短波共振') else '等突破回測'))
                 if price is not None and not permission and 0 < delta * (-1 if side == '多' else 1) <= max(
                         1, abs(current['進場價'] - current['停損價']) * .1):
                     warning = '接近計畫價，等確認'
@@ -8772,7 +8775,7 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
             st.caption(
                 "以最近 6 根 5 分 K、EMA5 與前根收盤計算；短波停損為日 ATR 的 "
                 f"{_format_compact_number(short_risk_ratio, 2)} 倍。"
-                "四版順勢可直接觸發，未共振等突破回測。停損後冷卻，動能不足可提前出場。0.7R 縮減風險，1R 起分段保利。"
+                "日盤四版 0.7R 減風險。夜盤五版需兩筆續強、突破至少兩跳，0.5R 起嘗試保利。未共振先等回測。"
             )
         elif short_wave_direction:
             st.info("5 分 K 資料尚未就緒，暫不提供短波點位；目前僅有觀察方向，不代表進場條件已通過。")
@@ -23474,7 +23477,7 @@ def operation_model_samples(specs, api, seconds, now_value=None, after=None):
                 tick['權利金證據'] = premiums
                 tick['串流識別'] += ':' + data_version([premiums.get(code, {}).get('串流識別') for code in positions])[:10]
             evidence.append(tick)
-        if managed and str(spec.get('策略版本', '')).endswith('-短波鎖定4'):
+        if managed and str(spec.get('策略版本', '')).endswith(('-短波鎖定4','-短波鎖定5')):
             from monitoring import enabled
             if enabled('handoff'):
                 import short_wave_v4 as wave4
@@ -23552,6 +23555,7 @@ def record_operation_models(source, specs, api, seconds, tracker=None, cursors=N
             cursors['_short_wave_direction'] = {
                 'day': day, 'contract': contract, 'direction': recent['方向'] if recent else short_context.get('short_wave_direction'),
                 'entry': recent.get('進場價') if recent else previous.get('entry') if not changed_contract else None,
+                'failures': history.get('failures', 0), 'last_failure': history.get('last_failure'),
                 'last_stop': history.get('last_stop'), 'stops': history.get('stops', 0),
                 **({} if recent and recent.get('狀態') in ('模擬持倉', '等待進場', '監控中斷', '資料不足')
                    else {'checked_bar': bar}),
@@ -24029,14 +24033,14 @@ def _model_history_overview(frame):
 def _model_column_config(frame):
     descriptions = {
         '停損淨額差異': '實際模擬淨損益減原訂停損淨損益；負數代表比計畫多虧，兩者均含成本。',
-        '保利價': '微台短波四版 0.7R 起減風險，1R 起分段保利。其他股期／指數達 1R 後移動保護。',
+        '保利價': '微台夜盤五版 0.5R 起嘗試保利，四版 0.7R 減風險、1R 保利。其他股期／指數達 1R 後移動保護。',
         '保利淨額': '選擇權以實際各腿權利金計算的淨損益保護下限（元），不是指數點位。',
         '保利狀態': '未啟動、保利中、保利出場或資料待確認。',
         '初始風險': '進場時固定的 1R；股期／指數為點位距離，選擇權為實際建倉最大風險金額。',
         '初始風險單位': '股期／指數使用點位；選擇權使用實際建倉最大風險金額（元）。',
         '保利最大浮盈(R)': '保利規則使用的最大浮盈倍數；選擇權以各腿扣除費用後的淨浮盈計算。',
         'MFE(R)': '原有標的點位最大浮盈倍數；選擇權的現金保利倍數另見保利最大浮盈(R)。',
-        '保利規則': '短波鎖定4 採分段保護，其餘均衡移動達 1R 啟動。',
+        '保利規則': '短波鎖定4、5 採分段保護，其餘均衡移動達 1R 啟動。',
         '原始RR': '原計畫目標距離／停損距離；股票當沖兩根同向分 K 確認後最低 1.2，其餘股期當沖 1.3。',
         '淨RR': '發布時依相同成本與雙邊滑價計算的淨報酬／淨風險，至少 1；實際成交再驗證。',
         '計畫可執行性': '按原進場價成交是否通過成本檢查；不代表已成交。',
@@ -24259,7 +24263,7 @@ def render_model_tracking_room():
 - **開始記錄**　登入永豐，開啟股期戰略室自動更新。指數與選擇權請在各自的操作計畫開啟「記錄新交易」。
 - **查交易**　預設查今天。調整「日期區間」，再依來源、版本和商品篩選。展開歷史明細可查進出場時間與原因。
 - **看績效**　完整驗證只計入證據齊全、已確認的平倉交易。缺口參考另列有進出場與損益的缺口交易，合併參考包含兩組。
-- **看保價**　1R 是進場時的風險。微台短波四版 0.7R 起減風險，1R 起分段保利。其他策略沿用均衡保利。微台恢復後的參考保價只供查看。
+- **看保價**　1R 是進場時的風險。微台夜盤五版 0.5R 起嘗試保利，四版 0.7R 減風險、1R 保利。其他策略沿用均衡保利。微台恢復後的參考保價只供查看。
 - **調成本**　「費用設定」套用於新訊號。模型依成交證據估算滑價、手續費與稅費，不會送出券商委託。
         """)
     tracker = get_model_tracker(get_app_secret('gsheet_api_url') or '')
