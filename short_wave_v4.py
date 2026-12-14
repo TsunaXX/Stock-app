@@ -3,8 +3,19 @@
 import pandas as pd
 
 
+NIGHT_VERSION = '-短波鎖定5'
+
+
+def night(row):
+    return bool(row.get('短波鎖定') and str(row.get('策略版本')).endswith(NIGHT_VERSION))
+
+
+def night_session(now):
+    return bool(now and (local(now).hour >= 15 or local(now).hour < 5))
+
+
 def enabled(row):
-    return bool(row.get('短波鎖定') and str(row.get('策略版本')).endswith('-短波鎖定4'))
+    return bool(row.get('短波鎖定') and str(row.get('策略版本')).endswith(('-短波鎖定4', NIGHT_VERSION)))
 
 
 def context(snapshot, direction):
@@ -28,7 +39,13 @@ def streak(entered):
         stops += 1
         if stops == 3:
             break
-    return {'stops': stops, 'last_stop': entered[0].get('結案時間') if stops else None}
+    failures = 0
+    for trade in entered[:3]:
+        if trade.get('狀態') != '已平倉' or trade.get('出場原因') not in ('停損','突破失敗','升破EMA5','跌破EMA5'):
+            break
+        failures += 1
+    return {'stops': stops, 'last_stop': entered[0].get('結案時間') if stops else None,
+            'failures': failures, 'last_failure': entered[0].get('結案時間') if failures else None}
 
 
 def local(value):
@@ -38,6 +55,9 @@ def local(value):
 
 def cooldown(history, now, ctx):
     count = history.get('stops', 0)
+    if night_session(now) and history.get('failures', 0) > count:
+        count = history['failures']
+        history = dict(history, last_stop=history.get('last_failure'))
     if not count:
         return ''
     end = local(history['last_stop'])
@@ -67,6 +87,24 @@ def retest(row, quote, delta, tick):
     elif stage == '等再突破' and delta >= tick:
         return ''
     return row['回測階段']
+
+
+def night_confirmation(row, quote, ts, delta, tick):
+    # A second, distinct allowed print must hold the breakout before paying the spread.
+    previous = row.pop('夜盤突破證據', None)
+    if delta < tick or not quote.get('進場許可'):
+        return '等待突破'
+    if previous and delta >= max(2*tick, previous['距離']) and previous['序號'] < quote['序號']:
+        elapsed = (ts-local(previous['時間'])).total_seconds()
+        if 0 <= elapsed <= 5:
+            return ''
+    row['夜盤突破證據'] = {'時間':ts.isoformat(), '距離':delta, '序號':quote['序號']}
+    return '等續強'
+
+
+def night_floor(peak, risk, cost, tick):
+    # Leave room for movement, but never round the cost floor down.
+    return max(cost + tick, peak - (.5 if peak < 1.5*risk else .7) * risk)
 
 
 def weakness(row, quote, ts, price, sign):

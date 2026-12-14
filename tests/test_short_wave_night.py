@@ -1,0 +1,67 @@
+import pytest
+import short_wave_v4 as wave
+from model_tracking import advance, new_trade
+from test_short_wave_v4 import at, draft, step
+from test_core_calculations import load_app_symbols
+
+
+def pending(sign=1,aligned=True):
+    spec = draft(sign,aligned)
+    spec['策略版本'] = 'V1.2-test-短波鎖定5'
+    return new_trade(spec)
+
+
+@pytest.mark.parametrize('sign',[1,-1])
+def test_next_print_required_and_net_floor(sign):
+    first = step(pending(sign),1,40000+sign)
+    assert not first.get('提醒觸發時間') and first['狀態']=='等待進場'
+    dropped = step(first,2,40000)
+    assert not step(dropped,3,40000+sign*2).get('進場時間')
+    assert not step(first,7,40000+sign*2).get('進場時間')
+    assert not step(first,2,40000+sign*30).get('進場時間')
+    held = step(first,2,40000+sign*2)
+    assert held['提醒觸發時間']==held['進場時間']
+    fill=held['模擬進場價']
+    held=step(held,3,fill+sign*50)
+    assert held.get('保利價') is None
+    held=step(held,4,fill+sign*51)
+    floor=held['保利價']
+    assert sign*(floor-fill)>0 and held['保利狀態']=='保利中'
+    out=step(held,5,floor)
+    assert out['出場原因']=='保利' and out['模擬損益']>0
+    raised=step(held,5,fill+sign*105)
+    assert sign*(raised['保利價']-floor)>0
+    gap=step(held,6,fill-sign*130)
+    assert gap['出場原因']=='停損' and gap['模擬損益']<0
+
+
+def test_retest_and_interruption():
+    row=pending(1,False)
+    for sec,delta in enumerate([1,2,0,1],1):
+        row=step(row,sec,40000+delta)
+        assert not row.get('進場時間')
+    assert step(row,5,40002)['進場時間']
+    assert not step(row,5,40002,暫停記錄新交易=True).get('進場時間')
+    interrupted = advance(row,dict(來源時間=at(5),交易日=at(0)[:10],價格=40002,有效=False))
+    assert not interrupted.get('進場時間') and interrupted['資料缺口']
+
+
+def test_night_version_only_for_new_micro_plans():
+    prepare=load_app_symbols('prepare_short_wave_spec','_safe_number')['prepare_short_wave_spec']
+    snap=dict(fresh=True,live_price=40000,live_snapshot={'contract_code':'TMFJ6'},
+              short_wave_direction='偏多',short_wave={'ema_fast':40000})
+    plan=dict(計畫類型='短波5分K',進場許可=True,進場價=40000,策略版本='V1.2')
+    for clock,version in [('14:59',4),('15:00',5),('04:59',5),('05:00',4),('09:30',4)]:
+        snap['decision_time']='2026-12-14T'+clock+':00+08:00'
+        assert prepare([plan],[],snap,{},True)['策略版本'].endswith('短波鎖定'+str(version))
+    snap['decision_time']='2026-12-14T21:00:00+08:00'
+    old=new_trade(draft())
+    assert prepare([plan],[old],snap,{},True)['策略版本']==old['策略版本']
+
+
+def test_night_failed_breakouts_cool_down():
+    end='2026-12-14T21:00:00+08:00'
+    history=wave.streak([dict(結案時間=end,狀態='已平倉',出場原因=r) for r in ['突破失敗','升破EMA5','停損']])
+    assert wave.cooldown(history,'2026-12-14T21:04:00+08:00',{})
+    assert not wave.cooldown(history,'2026-12-14T21:05:01+08:00',dict(短波共振=True,短波完成K='2026-12-14T21:05:00+08:00'))
+    assert not wave.cooldown(history,'2026-12-15T09:05:01+08:00',{})
