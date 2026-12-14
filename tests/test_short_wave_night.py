@@ -86,3 +86,31 @@ def test_night_does_not_publish_already_invalid_levels(sign):
     assert prepare([plan], [], snap, {}, True)['策略版本'].endswith('短波鎖定5')
     snap.update(live_price=37242-sign*53, decision_time='2026-12-14T10:05:21+08:00')
     assert prepare([plan], [], snap, {}, True)['策略版本'].endswith('短波鎖定4')
+
+
+def test_watchdog_preserves_held_market_clock_and_real_gaps(tmp_path):
+    from model_tracking import ModelTracker, verified_close
+
+    tracker = ModelTracker(tmp_path / 'clock.sqlite', start=False)
+    held = step(step(pending(), 1, 40001), 2, 40002)
+    with tracker.write_db() as db:
+        tracker.store(db, held)
+    tracker.mark_gaps()
+    interrupted = tracker.records()[0]
+    assert interrupted['狀態'] == '監控中斷' and interrupted['資料缺口']
+    assert interrupted['來源時間'] == at(2)
+    assert interrupted['事件'][-1]['時間'] != at(2)
+    # Later sequence numbers with genuinely earlier timestamps must still fail.
+    late = step(interrupted, 1.5, 39800)
+    assert '成交時間倒序；觸價先後未確認' in late['資料缺口原因']
+    assert not late.get('結案時間')
+    # Buffered prices after the last print must be processed in order, even
+    # when both were received before the watchdog reported the interruption.
+    ticks = [dict(來源時間=at(sec), 交易日=at(0)[:10], 有效=True, 串流識別='stream',
+                  序號=sec, 價格=price) for sec, price in [(3, 39900), (4, 40301)]]
+    tracker.process([], {'期貨|' + held['商品鍵']: {**ticks[-1], '成交證據': ticks}})
+    closed = tracker.records()[0]
+    assert closed['出場原因'] == '停損' and closed['結案時間'] == at(3)
+    assert closed['模擬損益'] < 0 and closed['資料缺口']
+    assert not verified_close(dict(closed, 同步確認=True))
+    assert not tracker.health.get('時間倒序筆數')

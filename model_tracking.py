@@ -2388,7 +2388,13 @@ class ModelTracker:
                 if any(lease is not None and now - lease[0] <= lease[1] for lease in leases):
                     continue
                 row['資料缺口'] = True
+                # A watchdog timeout is not a trade. Keep its audit timestamp, but
+                # don't move the market cursor past buffered prints for an open V5 position.
+                source = row.get('來源時間')
                 event(row, '監控中斷', datetime.now(TZ).isoformat(), '監控停止、登入中斷或頁面離開；未確認區間不回填')
+                if (wave4.night(row) and row.get('模擬進場價') is not None
+                        and row.get('串流識別') and row.get('最後序號') is not None and source):
+                    row['來源時間'] = source
                 self.store(db,row)
                 self.revision += 1
 
