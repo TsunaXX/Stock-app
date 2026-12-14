@@ -8,17 +8,18 @@
 | 主要倉庫 | TsunaXX/Stock-app |
 | 備份倉庫 | XTsunaX/Stock-app；本檔不代表備份已完成最新同步 |
 | 開發分支 | main |
-| 最近功能程式基準 | c52b7d2（指數操作計畫卡片更新，基於 main 5fc5373） |
+| 最近功能程式基準 | 247ffd7（指數操作計畫卡片更新，基於 main 5fc5373） |
 | 正式 Release | 本次未建立 Release |
 | 正式部署版本 | [PR #147](https://github.com/TsunaXX/Stock-app/pull/147) 於台北時間 2026-12-13 06:01:50 合併至 main 30ac60d。正式站已驗證每日復盤。舊追蹤程序仍運行，程序 SHA 未顯示。 |
-| 電腦本機版本／未提交修改 | main 已快轉至 be3e2e5，未修改原附件與本機快取。 |
+| 電腦本機版本／未提交修改 | main 已快轉至 48c0cd8，未修改原附件與本機快取。 |
 
 ## 當前結果
 
 ### 2026-12-15 指數卡片更新
 
 - 將短波提醒、卡片和交易提醒各自放入固定容器。行情失效提示併入更新時間列，局部更新期間保留正常可讀亮度。維持原訂閱、秒數、模型及策略。
-- tests/test_index_card_refresh.py 使用 Streamlit AppTest 驗證正常、等待與恢復時的提示和卡片順序。待 CI 與頁面驗收。
+- tests/test_index_card_refresh.py 使用 Streamlit AppTest 驗證正常、等待與恢復時的提示和卡片順序。[CI](https://github.com/TsunaXX/Stock-app/actions/runs/49377864051) 在 Python 3.12、3.14 各通過 805 項測試。[PR #154](https://github.com/TsunaXX/Stock-app/pull/154) 於台北時間 2026-12-15 03:59:53 合併至 main 48c0cd8。
+- 2026-12-15 本機 Chrome 模擬每 2 秒切換正常與等待狀態。2560 px 寬度下四張卡片未見位移，390 px 寬度下位移從約 42.36 px 降至約 0.09 px。正式站執行版本未核對，實機與長時間使用待驗收。
 
 
 ### 2026-12-15 五版持倉成交時間
