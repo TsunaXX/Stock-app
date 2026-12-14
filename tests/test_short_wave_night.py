@@ -50,7 +50,7 @@ def test_night_version_only_for_new_micro_plans():
     prepare=load_app_symbols('prepare_short_wave_spec','_safe_number')['prepare_short_wave_spec']
     snap=dict(fresh=True,live_price=40000,live_snapshot={'contract_code':'TMFJ6'},
               short_wave_direction='偏多',short_wave={'ema_fast':40000})
-    plan=dict(計畫類型='短波5分K',進場許可=True,進場價=40000,策略版本='V1.2')
+    plan=dict(計畫類型='短波5分K',進場許可=True,進場價=40000,停損價=39990,目標價=40020,策略版本='V1.2')
     for clock,version in [('14:59',4),('15:00',5),('04:59',5),('05:00',4),('09:30',4)]:
         snap['decision_time']='2026-12-14T'+clock+':00+08:00'
         assert prepare([plan],[],snap,{},True)['策略版本'].endswith('短波鎖定'+str(version))
@@ -65,3 +65,24 @@ def test_night_failed_breakouts_cool_down():
     assert wave.cooldown(history,'2026-12-14T21:04:00+08:00',{})
     assert not wave.cooldown(history,'2026-12-14T21:05:01+08:00',dict(短波共振=True,短波完成K='2026-12-14T21:05:00+08:00'))
     assert not wave.cooldown(history,'2026-12-15T09:05:01+08:00',{})
+
+
+@pytest.mark.parametrize('sign', [1, -1])
+def test_night_does_not_publish_already_invalid_levels(sign):
+    prepare = load_app_symbols('prepare_short_wave_spec', '_safe_number')['prepare_short_wave_spec']
+    direction = '偏多' if sign == 1 else '偏空'
+    snap = dict(fresh=True, live_snapshot={'contract_code': 'TMFL6'},
+                short_wave_direction=direction, short_wave={'ema_fast': 37243},
+                decision_time='2026-12-14T22:05:21+08:00')
+    plan = dict(計畫類型='短波5分K', 方向=direction, 進場許可=True, 進場價=37242,
+                停損價=37242-sign*22, 目標價=37242+sign*124, 策略版本='V1.2')
+    for offset, reason in [(-53, '停損'), (-22, '停損'), (124, '目標'), (125, '目標')]:
+        snap['live_price'] = 37242 + sign * offset
+        assert prepare([plan], [], snap, {}, True) is None
+        assert reason in snap['short_wave_permission']
+        held = dict(plan, 代碼='TMFL6', 短波鎖定=True, 模擬進場價=37242)
+        assert not prepare([plan], [held], snap, {}, True)['新訊號']
+    snap['live_price'] = 37242 - sign * 21
+    assert prepare([plan], [], snap, {}, True)['策略版本'].endswith('短波鎖定5')
+    snap.update(live_price=37242-sign*53, decision_time='2026-12-14T10:05:21+08:00')
+    assert prepare([plan], [], snap, {}, True)['策略版本'].endswith('短波鎖定4')
