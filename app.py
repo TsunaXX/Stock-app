@@ -20642,9 +20642,25 @@ def calculate_daytrade_metrics(intraday_df, live_snapshot=None, now_tw=None, int
     recent = (len(completed) == 2 and completed.index[-1] - completed.index[-2] == timedelta(minutes=1)
               and (datetime.combine(latest_day.date(), cutoff_time)
                    - completed.index[-2].replace(tzinfo=None)).total_seconds() <= 180)
+    early_high = early_low = None
+    if snapshot_opening and recent and minute.hour == 9 and 3 <= minute.minute < 15:
+        # Only use contiguous, traded minutes strictly before the current minute.
+        start = minute.replace(minute=0)
+        for count in (5, 3):
+            if minute.minute < count:
+                continue
+            bars = data.loc[start:start + timedelta(minutes=count-1)]
+            if (len(bars) == count and bars.index.equals(pd.date_range(start, periods=count, freq='min'))
+                    and (bars['Volume'] > 0).all()):
+                early_high, early_low = float(bars['High'].max()), float(bars['Low'].min())
+                break
     confirmation = ('多頭' if recent and (completed['Close'] > vwap).all()
                     else '空頭' if recent and (completed['Close'] < vwap).all() else '')
     return {
+        '_daytrade_adaptive': bool(recent and latest_day.date() == current.date()
+                                   and dt_time(9) <= cutoff_time <= dt_time(13, 30)),
+        '_daytrade_early_high': early_high,
+        '_daytrade_early_low': early_low,
         '_daytrade_recent_volume_ratio': recent_ratio,
         '_daytrade_confirmation': confirmation,
         '_daytrade_first_low': float(completed['Low'].iloc[0]) if recent else None,
@@ -20711,6 +20727,8 @@ def stock_daily_pattern(history, atr, settings=None):
 def stock_pattern_plan(row, direction, opening_price=None, *, reference=False, costs=None, preopen=None):
     """Rank stable daily setups. A regular open can override them for the session."""
     settings = STOCK_PATTERN_RULES if preopen is None else preopen
+    if not reference and row.get('_daytrade_adaptive') == True:
+        settings = dict(settings, minimum_rr=1.2)
     close, atr, high, low, ma5, ma20 = map(_safe_number, (
         row.get('_strategy_close'), row.get('_risk_atr14'), row.get('_plan_prev_high'),
         row.get('_plan_prev_low'), row.get('_ma5'), row.get('_risk_ma20'),
@@ -20799,7 +20817,7 @@ def stock_pattern_plan(row, direction, opening_price=None, *, reference=False, c
             continue
         if rr + 1e-9 < settings['minimum_rr']:
             continue
-        if costs is not None and check_plan_execution({**row, '收盤價': entry}, True, direction,
+        if costs is not None and check_plan_execution({**row, '收盤價': entry, '_rr12': not reference and row.get('_daytrade_adaptive') == True}, True, direction,
                                                      entry, stop, target, costs).get('未建立原因'):
             continue
         # Fit dominates. Comparable setups prefer less distance and more usable room.
@@ -20820,7 +20838,12 @@ def stock_pattern_confirmation(row, setup, direction):
     if None in (close, first, second, high, low) or 'entry' not in setup:
         return False
     if row.get('_daytrade_phase') != '開盤區間完成':
-        return False
+        start_low = _safe_number(row.get('_daytrade_early_low'))
+        start_high = _safe_number(row.get('_daytrade_early_high'))
+        if not (row.get('_daytrade_phase') == '開盤形成中' and row.get('_daytrade_adaptive') == True
+                and row.get('_daytrade_open_confirmed') == True and None not in (start_low, start_high)
+                and 0 < start_low < start_high):
+            return False
     side = 1 if direction == '多頭' else -1
     entry, stop = setup['entry'], setup['stop']
     adverse = low if side > 0 else high
@@ -20847,6 +20870,11 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
     open_price = _as_float(row.get('_daytrade_open'))
     opening_phase = str(row.get('_daytrade_phase', '開盤區間完成'))
     is_opening_micro = opening_phase == '開盤形成中'
+    adaptive = row.get('_daytrade_adaptive') == True
+    early_high = _as_float(row.get('_daytrade_early_high'))
+    early_low = _as_float(row.get('_daytrade_early_low'))
+    early = (adaptive and is_opening_micro and None not in (early_low, early_high)
+             and 0 < early_low < early_high)
     ma5 = _as_float(row.get('_ma5'))
     ma20 = _as_float(row.get('_risk_ma20'))
     ma20_slope = _as_float(row.get('_risk_ma20_slope'))
@@ -20896,21 +20924,27 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
         range_broken = stock_pattern_confirmation(row, setup, direction)
         range_score = 15 if range_broken else 0
     recent_ratio = _as_float(row.get('_daytrade_recent_volume_ratio'))
+    aligned = (adaptive and ma5 is not None and ma5 > 0 and vwap_aligned
+               and (close >= ma5 if is_long else close <= ma5)
+               and row.get('_daytrade_confirmation') == direction)
     local_breakout = (not is_opening_micro and volume_ratio is not None and volume_ratio < 1
-                      and recent_ratio is not None and recent_ratio >= 1.5)
+                      and recent_ratio is not None and recent_ratio >= (1.25 if aligned else 1.5))
     # Once the opening range is fixed, steady participation can confirm a same-direction move.
     against_ma5 = ma5 is not None and ma5 > 0 and (close < ma5 if is_long else close > ma5)
     steady_volume = (
         opening_phase == '開盤區間完成' and ma5 is not None and ma5 > 0 and not against_ma5
-        and volume_ratio is not None and 0.8 <= volume_ratio < 1
-        and recent_ratio is not None and recent_ratio >= 1.1
+        and volume_ratio is not None and (0.65 if aligned else 0.8) <= volume_ratio < 1
+        and recent_ratio is not None and recent_ratio >= (1.05 if aligned else 1.1)
     )
     preview = False
     opening_range_alternative = False
-    if (opening_phase == '開盤區間完成' and setup is not None and not range_broken
+    early_fallback = early and setup is not None and not setup.get('entry')
+    if ((opening_phase == '開盤區間完成' or early_fallback) and setup is not None and not range_broken
             and row.get('_daytrade_open_confirmed') == True and opening_high > opening_low
             and vwap_aligned):
         side = 1 if is_long else -1
+        if early_fallback:
+            opening_high, opening_low = early_high, early_low
         edge = opening_high if is_long else opening_low
         entry = move_tick(edge, side)
         stop = round_to_tick(max(vwap, opening_low) if is_long else min(vwap, opening_high))
@@ -20939,8 +20973,10 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
             setup = {'kind': kind, 'label': label, 'anchor': edge, 'entry': entry, 'stop': stop, 'target': target}
             opening_range_alternative = True
             range_broken = confirmed and side * (entry - close) <= max(get_tick_size(entry), 0.20 * risk) + 1e-9
-            range_score = 15 if range_broken else 0
+            range_score = (12 if is_opening_micro else 15) if range_broken else 0
             preview = not range_broken and side * (entry - close) > 0
+    minimum_volume_ratio = ((0.7 if aligned and early else 0.8) if is_opening_micro
+                            else (0.85 if aligned else 1.0))
     if local_breakout or steady_volume:
         volume_score = 12
     elif volume_ratio is None:
@@ -20949,8 +20985,10 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
         volume_score = 20
     elif volume_ratio >= 1.0:
         volume_score = 12
-    elif is_opening_micro and volume_ratio >= 0.8:
-        volume_score = 8
+    elif volume_ratio >= minimum_volume_ratio:
+        volume_score = 8 if is_opening_micro else 10
+    elif aligned and volume_ratio >= .65:
+        volume_score = 4
     else:
         volume_score = 0
 
@@ -20969,7 +21007,6 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
     risk_blocked = is_disposed or (block_attention and attention_count >= 2)
     # A counter-MA5 opening breakout needs participation from the stock itself.
     opening_volume_unconfirmed = is_opening_micro and against_ma5 and (volume_ratio is None or volume_ratio < 1)
-    minimum_volume_ratio = 0.8 if is_opening_micro else 1.0
     eligible = (
         not risk_blocked and vwap_aligned and range_broken and not opening_volume_unconfirmed
         and (volume_ratio is None or volume_ratio >= minimum_volume_ratio or local_breakout or steady_volume)
@@ -21024,7 +21061,12 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
         elif range_broken and volume_ratio is None and not local_breakout and rule.startswith('觸發'):
             rule = '觀察：等待盤中量能確認'
     preview = preview and not risk_blocked and not guard_reason and row.get('_daytrade_guard_ready') is not False
-    if preview:
+    if (adaptive and not eligible and not risk_blocked and not guard_reason
+            and row.get('_daytrade_guard_ready') is not False and vwap_aligned
+            and row.get('_daytrade_open_confirmed') == True and (not is_opening_micro or early)
+            and (setup is None or setup.get('entry'))):
+        preview = True
+    if preview and opening_range_alternative and not range_broken:
         rule = '觀察：' + setup['label'] + ('，等待兩根同向分 K' if confirmation_missing else '，等待接近觸發價')
     if eligible and local_breakout:
         rule += f'｜近5分放量 {recent_ratio:.2f}倍'
@@ -21094,15 +21136,17 @@ def strategy_execution_terms(row, stock, direction, costs):
 def check_plan_execution(row, stock, direction, entry, stop, target, costs):
     spec = {**strategy_execution_terms(row, stock, direction, costs), '進場價':entry, '停損價':stop, '目標價':target}
     quality = entry_economics(spec, entry)
-    if quality.get('原始RR') is not None and quality['原始RR']<1.3:
-        quality.update({'未建立原因':'原始風報比不足 1.3', '計畫可執行性':'未通過'})
+    minimum = 1.2 if stock and row.get('_rr12') else 1.3
+    spec['最低原始RR'] = minimum
+    if quality.get('原始RR') is not None and quality['原始RR'] + 1e-9 < minimum:
+        quality.update({'未建立原因':f'原始風報比不足 {minimum}', '計畫可執行性':'未通過'})
     quality['可執行進場區間'] = executable_entry_band(spec) if not quality['未建立原因'] else None
     return quality
 
 
 def build_trade_plan(row, direction, is_daytrade_mode, filter_result, costs=None):
     """依已通過的篩選條件建立觀察用進場、停損與目標價，不執行下單。"""
-    minimum_reward_risk = 1.3
+    minimum_reward_risk = 1.2 if is_daytrade_mode and row.get('_daytrade_adaptive') == True else 1.3
     maximum_chase_r = 0.25
     if not filter_result.get('eligible'):
         return {
@@ -21148,7 +21192,7 @@ def build_trade_plan(row, direction, is_daytrade_mode, filter_result, costs=None
         risk_distance = abs(entry - stop)
         reward_distance = abs(target - entry)
         reward_risk = reward_distance / risk_distance if risk_distance > 0 else 0
-        if reward_risk < minimum_reward_risk:
+        if reward_risk + 1e-9 < minimum_reward_risk:
             acceptable_entry = (
                 (target + minimum_reward_risk * stop) / (1 + minimum_reward_risk)
             )
@@ -21191,11 +21235,11 @@ def build_trade_plan(row, direction, is_daytrade_mode, filter_result, costs=None
         if is_daytrade_mode and price is not None:
             executable = max(entry, price) if is_long else min(entry, price)
             remaining_rr = abs(target - executable) / abs(executable - stop) if executable != stop else 0
-            if remaining_rr < minimum_reward_risk:
+            if remaining_rr + 1e-9 < minimum_reward_risk:
                 return {'summary': f'等待｜現價剩餘風報比不足｜停 {fmt_price(stop)}｜目 {fmt_price(target)}',
                         'detail': f'現價剩餘風報比 {remaining_rr:.2f}，等待回測原進場點。',
                         'valid': False, 'reward_risk': round(remaining_rr, 2), 'blocking_reason': '現價剩餘風報比不足'}
-        quality = check_plan_execution(row, True, direction, entry, stop, target, costs) if is_daytrade_mode and costs is not None else {}
+        quality = check_plan_execution({**row, '_rr12': minimum_reward_risk == 1.2}, True, direction, entry, stop, target, costs) if is_daytrade_mode and costs is not None else {}
         if quality.get('未建立原因'):
             return {'summary': '計畫待調整｜扣成本風報比不足', 'detail': quality['未建立原因'],
                     'valid': False, 'reward_risk': round(reward_risk, 2),
@@ -21226,7 +21270,7 @@ def build_trade_plan(row, direction, is_daytrade_mode, filter_result, costs=None
 
         current_price = _as_float(row.get('_daytrade_close'))
         setup = filter_result.get('stock_setup')
-        if setup and setup['kind'] != '趨勢突破型':
+        if setup and setup.get('entry') and setup['kind'] != '趨勢突破型':
             plan = _format_plan(setup['entry'], setup['stop'], setup['target'], filter_result['rule'], current_price)
             if plan['valid']:
                 plan['summary'] = setup['label'] + '｜' + plan['summary']
@@ -21294,6 +21338,9 @@ def build_trade_plan(row, direction, is_daytrade_mode, filter_result, costs=None
 def build_guarded_stock_trade_plan(row, direction, is_daytrade, result, costs=None, room='stock'):
     if is_daytrade and result.get('preview_only') and not bool(row.get('_data_stale', False)):
         candidate = build_trade_plan(row, direction, True, {**result, 'eligible': True}, costs)
+        if candidate['valid'] and row.get('_daytrade_adaptive') == True:
+            return {**candidate, 'valid': False, 'tracking_only': True,
+                    'summary': '候選｜' + candidate['summary'] + '｜保 —'}
         if candidate['valid']:
             label = '多·待突破' if direction == '多頭' else '空·待跌破'
             return {**candidate, 'valid': False, 'tracking_only': True,
@@ -22838,9 +22885,11 @@ def get_model_rules_version(stock):
     functions += (model_tracking_samples, strategy_execution_terms, check_plan_execution, entry_economics, executable_entry_band)
     fingerprint = data_version([PROTECTION_POLICY, *([STOCK_PATTERN_RULES] if stock else []), *[inspect.getsource(f) for f in functions]])[:10]
     # The shared sample adapter changed only for stock patterns. Retain the published futures version.
+    if not stock and fingerprint == '2d397f2aeb':
+        fingerprint = '04786be43f'  # Only stock execution gates changed.
     if not stock and fingerprint == '578502e861':
         fingerprint = '8cd2e45492'
-    return MODEL_VERSION + '-exec2-' + fingerprint
+    return MODEL_VERSION + '-exec2-' + fingerprint + ('-rr12' if stock else '')
 
 
 def model_market_open(row, now_value=None):
@@ -23698,9 +23747,10 @@ def model_tracking_samples(rows, stock, mode, direction_choice, config, seconds,
             terms = strategy_execution_terms(row, stock, direction, {**config.get('fee_schedule', {}), **costs})
             tick, multiplier, tax_rate, costs = (terms[k] for k in ('跳動點','乘數','期交稅率','成本設定'))
             if mode == '當沖' and None not in levels.values() and levels['entry'] != levels['stop']:
-                quality = check_plan_execution(row, stock, direction, levels['entry'], levels['stop'], levels['target'],
+                adaptive = stock and row.get('_daytrade_adaptive') == True and '-rr12' in config.get('rules_version', '')
+                quality = check_plan_execution({**row, '_rr12': adaptive}, stock, direction, levels['entry'], levels['stop'], levels['target'],
                                                {**config.get('fee_schedule', {}), **costs})
-                if quality['未建立原因'] or (quality.get('原始RR') or 0) < 1.3:
+                if quality['未建立原因'] or (quality.get('原始RR') or 0) + 1e-9 < (1.2 if adaptive else 1.3):
                     eligible = False
         reason = (quality.get('未建立原因') or ('策略條件未放行：' + rule if not eligible or None in levels.values() else '')
                   or ('行情不完整或來源過期' if not signal_valid else '') or ('目前休市' if quote['休市'] else ''))
@@ -23987,7 +24037,7 @@ def _model_column_config(frame):
         '保利最大浮盈(R)': '保利規則使用的最大浮盈倍數；選擇權以各腿扣除費用後的淨浮盈計算。',
         'MFE(R)': '原有標的點位最大浮盈倍數；選擇權的現金保利倍數另見保利最大浮盈(R)。',
         '保利規則': '短波鎖定4 採分段保護，其餘均衡移動達 1R 啟動。',
-        '原始RR': '原計畫目標距離／停損距離；新版股期當沖至少 1.3。',
+        '原始RR': '原計畫目標距離／停損距離；股票當沖兩根同向分 K 確認後最低 1.2，其餘股期當沖 1.3。',
         '淨RR': '發布時依相同成本與雙邊滑價計算的淨報酬／淨風險，至少 1；實際成交再驗證。',
         '計畫可執行性': '按原進場價成交是否通過成本檢查；不代表已成交。',
         '可執行進場區間': '在原觸發方向與 0.25R 限制內通過扣成本檢查的參考報價區間。',
@@ -27243,8 +27293,8 @@ if tab1.open and stock_strategy_tab.open:
                             # 日 ATR 乖離與官方風險是當沖的盤前門檻；盤中訊號成立也不放行過度延伸標的。
                             if not daily_risk['eligible']:
                                 result['eligible'] = False
+                                result['preview_only'] = False
                                 if result['rule'].startswith('觸發：'):
-                                    result['preview_only'] = False
                                     result['rule'] = f"不交易：盤前門檻未通過（{daily_risk['rule']}）"
                             df_display.at[i, '風險'] = daily_risk['risk']
                             df_display.at[i, 'VWAP 狀態'] = result['vwap_status']
@@ -27395,7 +27445,7 @@ if tab1.open and stock_strategy_tab.open:
                     if is_daytrade_mode:
                         risk_column_config.update({
                             "VWAP 狀態": st.column_config.TextColumn(width=stock_content_width('VWAP 狀態', 72, 150), disabled=True, help="價格相對成交量加權平均價的位置；上方偏多、下方偏空。"),
-                            "開盤區間": st.column_config.TextColumn(width=stock_content_width('開盤區間', 80, 150), disabled=True, help="09:00–09:15 顯示形成中的即時低點－高點；09:15 後固定為完整開盤區間。"),
+                            "開盤區間": st.column_config.TextColumn(width=stock_content_width('開盤區間', 80, 150), disabled=True, help="早盤優先顯示即時高低點，替代計畫採前 3／5 根完整 1 分 K；09:15 後固定。候選點位僅供觀察。"),
                             "量能": st.column_config.TextColumn(width=stock_content_width('量能', 52, 96), disabled=True, help="目前累積量相對最近交易日同時段平均量。"),
                             "盤中觸發": st.column_config.TextColumn(width=stock_content_width('盤中觸發', 72), disabled=True, help="僅在盤中條件同時成立時提供觀察提示，不是自動買賣指令。"),
                             "進出場預判": st.column_config.TextColumn(width=prediction_width, disabled=True, help="進＝進場價、目＝目標價、停＝停損價、保＝移動保價。保 ≈ 是預估啟動價。待進場或觸價仍需確認成交，已進場代表模型持倉。⚠ 表示證據待確認。"),
@@ -27911,8 +27961,8 @@ if tab1.open and stock_strategy_tab.open:
                                     )
                                     if not daily_risk['eligible']:
                                         result['eligible'] = False
+                                        result['preview_only'] = False
                                         if result['rule'].startswith('觸發：'):
-                                            result['preview_only'] = False
                                             result['rule'] = f"不交易：盤前門檻未通過（{daily_risk['rule']}）"
                                     df_indep.at[i, '風險'] = daily_risk['risk']
                                     df_indep.at[i, 'VWAP 狀態'] = result['vwap_status']
@@ -28052,7 +28102,7 @@ if tab1.open and stock_strategy_tab.open:
                             if indep_is_daytrade:
                                 indep_column_config.update({
                                     "VWAP 狀態": st.column_config.TextColumn(width=indep_content_width('VWAP 狀態', 72, 150), disabled=True, help="偏多：站上 VWAP；偏空：跌破 VWAP。"),
-                                    "開盤區間": st.column_config.TextColumn(width=indep_content_width('開盤區間', 80, 150), disabled=True, help="09:00–09:15 顯示形成中的即時低點－高點；09:15 後固定為完整開盤區間。"),
+                                    "開盤區間": st.column_config.TextColumn(width=indep_content_width('開盤區間', 80, 150), disabled=True, help="早盤優先顯示即時高低點，替代計畫採前 3／5 根完整 1 分 K；09:15 後固定。候選點位僅供觀察。"),
                                     "量能": st.column_config.TextColumn(width=indep_content_width('量能', 52, 96), disabled=True, help="目前累積量相對最近交易日同時段平均量。"),
                                     "盤中觸發": st.column_config.TextColumn(width=indep_content_width('盤中觸發', 72), disabled=True, help="僅為盤中觀察提示，不是自動買賣指令。"),
                                     "進出場預判": st.column_config.TextColumn(width=indep_content_width('進出場預判', 108, full_content=True), disabled=True, help="以開盤區間與 VWAP 推估進場、策略失效離場與第一目標。"),
