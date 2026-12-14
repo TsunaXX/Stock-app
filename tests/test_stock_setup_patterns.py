@@ -330,3 +330,65 @@ def test_preopen_report_compares_cohorts_and_counts_only_available_touch_results
                '盤中放行率(%)', '完整交易勝率(%)')
     assert [summary['振幅不足'][key] for key in metrics] == [0, 100, 100, None, 100, 100]
     assert [summary['未標示振幅不足'][key] for key in metrics] == [100, 0, 0, 0, 0, None]
+
+
+def test_early_and_late_candidates_do_not_grant_permission(patterns, monkeypatch):
+    monkeypatch.setitem(patterns, 'stock_pattern_plan', lambda *a, **kw: {'kind':'跳空應對型','label':'跳空觀察'})
+    evaluate = patterns['calculate_daytrade_filter_result']
+    row = base(代號='2330', 收盤價=104, _daytrade_close=104, _daytrade_adaptive=True,
+               _daytrade_open=101, _daytrade_vwap=100, _daytrade_open_confirmed=True,
+               _daytrade_phase='開盤形成中', _daytrade_confirmation='多頭',
+               _daytrade_or_high=105, _daytrade_or_low=96, _daytrade_guard_ready=True,
+               _daytrade_early_high=104, _daytrade_early_low=96,
+               _daytrade_volume_ratio=.7, _交易日漲停價=115)
+    assert not evaluate(dict(row,_daytrade_early_low=None),'多頭')['eligible']
+    assert evaluate(row,'多頭')['eligible']
+    assert not evaluate(row,'多頭',disposition_codes=['2330'])['preview_only']
+    for phase in ['開盤形成中','開盤區間完成']:
+        thin = dict(row, _daytrade_phase=phase, _daytrade_or_high=104, _daytrade_volume_ratio=.5)
+        result = evaluate(thin,'多頭')
+        assert not result['eligible'] and result['preview_only']
+        plan = patterns['build_guarded_stock_trade_plan'](thin,'多頭',True,result,dict(DEFAULT_COSTS,slippage_ticks=0))
+        assert '候選' in plan['summary'] and '104.5' in plan['summary'] and not plan['valid'] and plan['tracking_only']
+    for ratio, recent in [(.85,None),(.65,1.05),(.52,1.25)]:
+        assert evaluate(dict(thin,_daytrade_volume_ratio=ratio,_daytrade_recent_volume_ratio=recent),'多頭')['eligible']
+    assert not evaluate(dict(thin,_daytrade_volume_ratio=.84,_daytrade_recent_volume_ratio=1.04),'多頭')['eligible']
+
+
+def test_stock_adaptive_rr_gate(patterns):
+    from model_tracking import stock_plan_rr
+    check = patterns['check_plan_execution']
+    row = {'收盤價':100,'_rr12':True}
+    costs = dict(DEFAULT_COSTS,slippage_ticks=0,stock_discount=1)
+    assert not check(row,True,'多頭',100,90,112,costs)['未建立原因']
+    assert check(row,True,'多頭',100,90,111.5,costs)['未建立原因']
+    assert check(row,True,'多頭',100,99,101.2,DEFAULT_COSTS)['未建立原因']
+    assert check({'收盤價':100},True,'多頭',100,90,112,costs)['未建立原因']
+    assert stock_plan_rr(signal(策略版本='V1.2-exec2-test-rr12'))==1.2
+    assert stock_plan_rr(signal())==stock_plan_rr(signal(市場='期貨',策略版本='test-rr12'))==1.3
+
+
+def test_early_windows_exclude_unfinished_bar():
+    from types import SimpleNamespace
+    ns = load_app_symbols('calculate_daytrade_metrics','_is_opening_micro_window','_safe_number','_stream_datetime')
+    ns.update(vwap_guard=lambda *a:{'ready':True}, get_tick_size=lambda p:.5)
+    bars = pd.DataFrame(dict(High=[101,102,103,104,105,199],Low=98,Close=101,Volume=5),
+                        index=pd.date_range('2026-12-14 09:00',periods=6,freq='min'))
+    for minute, expected in [(2,None),(3,103),(4,103),(5,105)]:
+        now = pd.Timestamp(f'2026-12-14 09:0{minute}:05',tz='Asia/Taipei')
+        snap = SimpleNamespace(close=102,open=100,high=105,low=98,avg_price=100,total_volume=25,updated_at=now)
+        result = ns['calculate_daytrade_metrics'](bars,snap,now_tw=now)
+        assert result['_daytrade_early_high']==expected
+
+
+def test_early_pattern_needs_complete_window_and_reclaim(patterns):
+    confirm = patterns['stock_pattern_confirmation']
+    setup = dict(entry=101,stop=98,anchor=100,label='跳空回測')
+    row = dict(_daytrade_phase='開盤形成中',_daytrade_adaptive=True,_daytrade_open_confirmed=True,
+               _daytrade_early_low=99,_daytrade_early_high=103,_daytrade_close=102,
+               _daytrade_completed_first=100.5,_daytrade_completed_second=101.5,
+               _daytrade_completed_low=99.5,_daytrade_completed_high=102)
+    assert confirm(row,setup,'多頭')
+    for change in [dict(_daytrade_early_low=None),dict(_daytrade_completed_low=98),
+                   dict(_daytrade_completed_second=100),dict(_daytrade_open_confirmed=False)]:
+        assert not confirm({**row,**change},setup,'多頭')

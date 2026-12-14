@@ -507,6 +507,11 @@ def entry_economics(row, price):
             '計畫可執行性': '待調整' if reason else '通過', '未建立原因': reason}
 
 
+def stock_plan_rr(row):
+    return (1.2 if row.get('市場') == '股票' and row.get('策略') == '當沖'
+            and '-rr12' in str(row.get('策略版本', '')) else 1.3)
+
+
 def entry_quality_reason(row, price):
     """Check executable prices and both-side costs; never alter an existing position."""
     if not row.get('進場品質檢查') or row.get('選擇權腿') or row.get('策略') != '當沖':
@@ -523,7 +528,8 @@ def executable_entry_band(row):
     sign = 1 if row['方向'] in ('多頭', '偏多') else -1
     if entry_economics(row, entry)['未建立原因']:
         return None
-    lo, hi = 0., min(abs(entry-stop)*.25, max(0., sign*((row['目標價']+1.3*stop)/2.3-entry)))
+    minimum = row.get('最低原始RR', 1.3)
+    lo, hi = 0., min(abs(entry-stop)*.25, max(0., sign*((row['目標價']+minimum*stop)/(1+minimum)-entry)))
     for _ in range(18):
         mid = (lo+hi)/2
         if entry_economics(row, entry+sign*mid)['未建立原因']:
@@ -1843,7 +1849,7 @@ class ModelTracker:
                 row = new_trade(signal)
                 if row.get('失效重觸規則') == 'executable-reset-v1':
                     quality = entry_economics(row, row['進場價'])
-                    if quality['未建立原因'] or (quality.get('原始RR') or 0)<1.3:
+                    if quality['未建立原因'] or (quality.get('原始RR') or 0) + 1e-9 < stock_plan_rr(row):
                         continue
                     row.update(quality)
                 if row.get('識別版本') == 2 and not self.url:
@@ -2243,7 +2249,7 @@ class ModelTracker:
                                 '重新觸發解除證據':cleared, '新訊號觸發狀態':'再次成立', '進場次數':1}
                         seed.pop('前次執行ID', None)
                         quality = entry_economics(seed, seed['進場價'])
-                        if quality['未建立原因'] or (quality.get('原始RR') or 0) < 1.3:
+                        if quality['未建立原因'] or (quality.get('原始RR') or 0) + 1e-9 < stock_plan_rr(seed):
                             continue
                         seed.update(quality)
                         sample = {**quote, **tick, '進場品質許可': allowed,
