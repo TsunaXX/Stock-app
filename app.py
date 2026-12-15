@@ -23103,10 +23103,21 @@ def stock_preopen_reference(row, expected_day, direction_choice, trial_price, co
     return summary, '｜'.join([status, *explanation]), result
 
 
-def render_stock_preopen_reference(rows, room, now, expected_day, direction_choice, trials):
+def render_stock_preopen_reference(rows, room, now, expected_day, direction_choice, trials, *, opening=False):
+    # Opening references are display-only. Never submit them as new pre-market observations.
+    if opening:
+        plans = rows['進出場預判'].fillna('').astype(str)
+        pending = plans.isin(['', '—', '觀望', '等待']) | plans.str.startswith(('觀望｜', '等待｜'))
+        pending &= ~plans.str.contains('停 |進 |失效|不追價|取消|漲跌停價尚未確認')
+        if '盤中觸發' in rows:
+            pending &= ~rows['盤中觸發'].astype(str).str.startswith('不交易')
+        if '訊號狀態' in rows:
+            pending &= ~rows['訊號狀態'].astype(str).str.startswith(('⛔', '✅', '🔵'))
+        if not pending.any():
+            return
     basis_day = pd.Timestamp(expected_day).date()
     target = adjust_to_next_market_day(max(basis_day + timedelta(days=1), now.date()))
-    waiting_close = target == now.date() and now.time() >= dt_time(9)
+    waiting_close = not opening and target == now.date() and now.time() >= dt_time(9)
     if waiting_close:
         target = adjust_to_next_market_day(now.date() + timedelta(days=1))
     prefix = 'indep_risk_' if room == 'stock_independent' else 'risk_filter_'
@@ -23128,6 +23139,10 @@ def render_stock_preopen_reference(rows, room, now, expected_day, direction_choi
         if '已進場' in str(row.get('進出場預判')):
             continue
         code = str(row['代號'])
+        if opening and not pending.at[index]:
+            if code in previous:
+                current[code] = previous[code]
+            continue
         trial = trials.get(code) if dt_time(8, 45) <= now.time() < dt_time(9) else None
         rate = _safe_number(turnover.get(code))
         fields = ('_strategy_data_as_of', '_data_stale', '_strategy_close', '_strategy_change_rate', '_ma5',
@@ -23144,6 +23159,26 @@ def render_stock_preopen_reference(rows, room, now, expected_day, direction_choi
             reference = {**row, '_data_stale': True} if waiting_close else row
             summary, status, diagnostic = stock_preopen_reference(reference, expected_day, direction_choice, trial, config, api, rate)
             current[code] = (identity, (summary, status, diagnostic))
+        if opening:
+            if summary == '—':
+                continue
+            side = diagnostic['方向']
+            live_side = str(row.get('建議方向', ''))
+            if ('空' if side == '多頭' else '多') in live_side:
+                continue
+            price = _safe_number(row.get('_daytrade_close'))
+            stop, target_price = diagnostic['停損價'], diagnostic['目標價']
+            if price and not min(stop, target_price) < price < max(stop, target_price):
+                continue
+            label = '開盤參考' if diagnostic['預判分級'] == '開盤參考' else '開盤參考·候選'
+            rows.at[index, '進出場預判'] = f"{side[0]}·{label}｜{summary}"
+            original = str(row['進出場預判'])
+            reason = original.partition('｜')[2] or str(row.get('訊號狀態') or '待盤中確認').removeprefix('⚪ ')
+            if diagnostic.get('未建立原因'):
+                reason += '｜' + diagnostic['未建立原因']
+            if '訊號狀態' in rows:
+                rows.at[index, '訊號狀態'] = '⚪ ' + reason
+            continue
         rows.at[index, '進出場預判'] = summary
         if '訊號狀態' in rows:
             rows.at[index, '訊號狀態'] = status
@@ -23167,6 +23202,9 @@ def apply_opening_reference(rows, stock, mode, direction_choice='系統自動', 
     now = datetime.now(pytz.timezone('Asia/Taipei'))
     if stock:
         if model_market_open({'市場': '股票'}, now):
+            if mode == '當沖' and room is not None and dt_time(9) <= now.time() < dt_time(9, 15):
+                expected_day = latest_completed_stock_trading_date(now).strftime('%Y/%m/%d')
+                render_stock_preopen_reference(rows, room, now, expected_day, direction_choice, {}, opening=True)
             return
         expected_day = latest_completed_stock_trading_date(now).strftime('%Y/%m/%d')
         if mode == '當沖' and room is not None:
