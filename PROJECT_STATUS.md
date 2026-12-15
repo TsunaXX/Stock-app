@@ -11,14 +11,14 @@
 | 最近功能程式基準 | 3f66306（股票當沖早盤參考，基於 main 33c8f4b） |
 | 正式 Release | 本次未建立 Release |
 | 正式部署版本 | [PR #147](https://github.com/TsunaXX/Stock-app/pull/147) 於台北時間 2026-12-13 06:01:50 合併至 main 30ac60d。正式站已驗證每日復盤。舊追蹤程序仍運行，程序 SHA 未顯示。 |
-| 電腦本機版本／未提交修改 | main 已快轉至 26a18e4，未修改原附件與本機快取。 |
+| 電腦本機版本／未提交修改 | main 已快轉至 120fe7b，未修改原附件與本機快取。 |
 
 ## 當前結果
 
 ### 2026-12-15 股票當沖早盤參考
 
 - 09:00 至 09:15 前，主表及獨立分析等待盤中點位時可顯示完整日 K 參考。既有盤中計畫、進場門檻、提醒及模型流程不變。
-- tests/test_stock_setup_patterns.py 共用畫面模擬時間測試、編譯及 CI 指定靜態檢查通過。完整回歸與正式站早盤驗收待核對。
+- tests/test_stock_setup_patterns.py 共用畫面模擬時間測試、編譯及 CI 指定靜態檢查通過。本機使用獨立暫存目錄通過 811 項。[CI](https://github.com/TsunaXX/Stock-app/actions/runs/49437506495) Python 3.12、3.14 各通過 811 項。[PR #156](https://github.com/TsunaXX/Stock-app/pull/156) 於台北時間 2026-12-15 09:29:34 合併至 main 120fe7b。正式站執行版本及早盤實際行情待驗收。
 
 ### 2026-12-15 股票盤前保利啟動價
 
