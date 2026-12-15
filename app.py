@@ -8144,6 +8144,20 @@ def calculate_operation_snapshot(seed_data, api, entry_profile, state, backgroun
     short_wave_direction, short_direction_note = resolve_short_wave_direction(
         plan, trade_state, intraday_state,
     )
+    # After a night exit the daily bias may lag a genuine reversal. The
+    # publisher still checks the previous 5m extreme and ATR buffer.
+    prior = state.get('wave_cursors', {}).get('_short_wave_direction', {})
+    if (fresh and prior.get('terminal') and prior.get('direction') in ('偏多', '偏空')
+            and prior.get('contract') == live_snapshot.get('contract_code')
+            and not trade_state.get('can_enter') and not str(trade_state.get('permission', '')).startswith('禁止')):
+        now_tw = datetime.now(pytz.timezone('Asia/Taipei'))
+        if ((now_tw.hour >= 15 or now_tw.hour < 5)
+                and prior.get('day') == get_futures_trading_date(now_tw).date().isoformat()):
+            reverse = '偏多' if prior.get('direction') == '偏空' else '偏空'
+            bar_key = 'is_up_bar' if reverse == '偏多' else 'is_down_bar'
+            if intraday_state.get(bar_key) and short_wave_direction == prior.get('direction'):
+                short_wave_direction = reverse
+                short_direction_note = '15 分 K 轉向，等 5 分 K 反向突破確認'
     short_wave = get_cached_short_wave_plan(api, short_wave_direction,
                                            max_age_seconds=2 if micro_plan else 0, precise=micro_plan)
     if micro_plan and (not futures_item or futures_item[4] is None or futures_item[2].empty):
@@ -8264,10 +8278,10 @@ def prepare_short_wave_spec(specs, active, snapshot, cursors, enabled):
         # Check only unpublished candidates. Published plans still require ordered ticks.
         sign = 1 if direction == '偏多' else -1
         if sign * (price - draft['停損價']) <= 0:
-            snapshot['short_wave_permission'] = '已觸停損，等新點位'
+            snapshot['short_wave_permission'] = '候選已觸停損，等新點位'
             return None
         if sign * (draft['目標價'] - price) <= 0:
-            snapshot['short_wave_permission'] = '已達目標，等新點位'
+            snapshot['short_wave_permission'] = '候選已達目標，等新點位'
             return None
     previous = cursors.get('_short_wave_direction', {})
     if previous.get('contract') == contract and previous.get('day') == snapshot.get('short_wave_trading_day'):
@@ -8296,7 +8310,7 @@ def prepare_short_wave_spec(specs, active, snapshot, cursors, enabled):
             if not new_structure:
                 previous['reset'] = True
     snapshot['short_wave_permission'] = ''
-    version = '-n30-短波鎖定5' if night else '-短波鎖定4'
+    version = '-r2-n30-短波鎖定5' if night else '-短波鎖定4'
     return {**draft, **context, '策略版本': draft['策略版本'] + version, '短波鎖定': True, '短波管理': True}
 
 
@@ -8366,8 +8380,8 @@ def index_operation_snapshot(seed_data, seconds, *, is_visible=True):
         visible.set()
     else:
         visible.clear()
-    state = {'include_hourly': True}
     cursors = st.session_state.setdefault('_index_operation_cursors', {})
+    state = {'include_hourly': True, 'wave_cursors': cursors}
     history_jobs = get_public_maintenance_jobs()
     def load_history():
         if worker is not None:
@@ -8522,7 +8536,7 @@ def render_short_wave_status(summary, snapshot, current):
     while len(notices) > 128:
         notices.pop(next(iter(notices)))
     notice = ''
-    status = html.escape(permission or '觀察點位｜待發布短波模型計畫')
+    status = html.escape(('觀察中｜' + permission) if permission else '觀察點位｜待發布短波模型計畫')
     if current and current.get('短波鎖定'):
         identity = html.escape(current['原始計畫ID'][:10])
         price = _safe_number(snapshot.get('live_price'))
@@ -8727,6 +8741,8 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
             render_index_entry_alert(snapshot, protection)
         short_model = short_summary.get('current') if lifecycle else protection.get(model_keys[0]) if model_keys else None
         main_model = protection.get(model_keys[1]) if model_keys else None
+        if lifecycle and short_model and short_model.get('狀態') in ('已平倉', '訊號失效'):
+            short_model = None  # History and toasts remain available in short_summary.
         short_protection = index_plan_protection_card(short_model)
         recorded_short = short_model and short_model.get('狀態') in ('等待進場', '模擬持倉', '監控中斷', '資料不足')
         held_short = recorded_short and short_model.get('模擬進場價') is not None

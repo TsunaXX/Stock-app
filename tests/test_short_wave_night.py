@@ -155,3 +155,41 @@ def test_shared_index_monitor_expiry_and_pending_cursor(tmp_path, monkeypatch):
     assert gap['資料缺口'] and gap['狀態'] == '監控中斷'
     assert gap['來源時間'] == at(2)
     assert '監控逾時' in str(gap['資料缺口原因']) and '頁面離開' not in str(gap['資料缺口原因'])
+
+
+@pytest.mark.parametrize('direction', ['偏多', '偏空'])
+def test_night_reversal_after_three_losses_in_neutral_hour(direction):
+    ns = load_app_symbols('prepare_short_wave_spec', 'short_wave_reversal',
+                          'SHORT_WAVE_REVERSAL_ATR', '_safe_number')
+    history = wave.streak([dict(結案時間='2026-12-15T19:31:24+08:00', 狀態='已平倉', 出場原因=r)
+                           for r in ('突破失敗', '突破失敗', '停損')])
+    sign = 1 if direction == '偏多' else -1
+    day = '2026-12-16'
+    cursors = {'_short_wave_direction': dict(history, contract='TMFL6', day=day,
+                                            direction='偏空' if sign > 0 else '偏多')}
+    plan = dict(計畫類型='短波5分K', 方向=direction, 進場許可=True, 進場價=36000,
+                停損價=36000-sign*30, 目標價=36000+sign*80, 策略版本='V1.2')
+    snap = dict(decision_time='2026-12-15T19:35:02+08:00', short_wave_trading_day=day,
+                live_snapshot={'contract_code':'TMFL6'}, fresh=True, live_price=36000+sign*5,
+                short_wave_direction=direction, hourly={'direction':'盤整'},
+                short_wave=dict(ema_fast=36000, ema_slow=36000-sign, atr=20, previous_high=36004,
+                                previous_low=35996, completed_bar_end='2026-12-15T19:30:00+08:00'),
+                intraday_state=dict(is_up_bar=sign>0, is_down_bar=sign<0))
+
+    def publish():
+        return ns['prepare_short_wave_spec']([plan], [], snap, cursors, True)
+
+    assert publish() is None and '新 5 分' in snap['short_wave_permission']
+    snap['short_wave']['completed_bar_end'] = '2026-12-15T19:35:00+08:00'
+    spec = publish()
+    assert spec['短波雙週期同向'] and not spec['短波共振'] and '-r2-' in spec['策略版本']
+    assert not wave.cooldown(history, snap['decision_time'], spec)
+    snap['hourly'] = None
+    assert publish() is None and '完整 60' in snap['short_wave_permission']
+    snap['hourly'] = {'direction': '偏空' if sign>0 else '偏多'}
+    assert publish() is None and '逆向' in snap['short_wave_permission']
+    snap['hourly'] = {'direction':'盤整'}
+    snap['live_price'] = 36000
+    assert publish() is None and '反向突破' in snap['short_wave_permission']
+    snap['intraday_state'] = {}
+    assert publish() is None and '15 分' in snap['short_wave_permission']

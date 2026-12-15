@@ -26,9 +26,11 @@ def context(snapshot, direction):
     down = intraday.get('bearish_break') or intraday.get('is_down_bar')
     middle = '偏多' if up and not down else '偏空' if down and not up else None
     fast, slow = wave.get('ema_fast'), wave.get('ema_slow')
-    aligned = (direction == snapshot.get('short_wave_direction') == middle == hourly
+    aligned = (direction in ('偏多', '偏空') and direction == snapshot.get('short_wave_direction') == middle
                and fast is not None and slow is not None and (fast >= slow if direction == '偏多' else fast <= slow))
-    return {'短波共振': bool(aligned), '短波EMA5': fast, '短波完成K': wave.get('completed_bar_end')}
+    return {'短波共振': bool(aligned and hourly == direction),
+            '短波雙週期同向': bool(aligned), '短波小時方向': hourly,
+            '短波EMA5': fast, '短波完成K': wave.get('completed_bar_end')}
 
 
 def streak(entered):
@@ -69,8 +71,16 @@ def cooldown(history, now, ctx):
         return '停損冷卻 30 秒'
     if count >= 3:
         bar = ctx.get('短波完成K')
-        if not (bar and end < local(bar) <= current and ctx.get('短波共振')):
-            return '連續停損，等新 5 分 K 與多週期同向'
+        if not (bar and end < local(bar) <= current):
+            return '連續失敗，等出場後新 5 分 K'
+        if not ctx.get('短波共振'):
+            if not night_session(now):
+                return '連續停損，等多週期同向'
+            if not ctx.get('短波雙週期同向'):
+                return '等 5 分與 15 分 K 同向'
+            hourly = ctx.get('短波小時方向')
+            if hourly != '盤整':
+                return '60 分 K 逆向，等轉向或盤整' if hourly else '等完整 60 分 K'
     elif not night_stop and (current - end).total_seconds() < (60 if count == 1 else 180):
         return '停損冷卻 60 秒' if count == 1 else '連續停損冷卻 180 秒'
     return ''
