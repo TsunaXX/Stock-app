@@ -1412,8 +1412,13 @@ class ModelTracker:
             db.execute('CREATE TABLE IF NOT EXISTS model_diagnostics (day TEXT, scope TEXT, body TEXT, PRIMARY KEY(day,scope))')
             db.execute("CREATE INDEX IF NOT EXISTS trades_replan ON trades(json_extract(body,'$.重新觸發來源ID'))")
             db.execute('CREATE TABLE IF NOT EXISTS model_event_archives (id TEXT PRIMARY KEY, sha TEXT, body TEXT)')
+            # Private to this SQLite ledger. Never sync watchdog clocks to Sheets.
+            db.execute('CREATE TABLE IF NOT EXISTS index_monitors (trade_id TEXT PRIMARY KEY, expires REAL NOT NULL)')
+            db.execute('DELETE FROM index_monitors WHERE expires<=?', (time.time(),))
             for raw in db.execute("SELECT body FROM trades WHERE state IN ('等待進場','模擬持倉')").fetchall():
                 row = json.loads(raw[0])
+                if self._index_monitored(db, row):
+                    continue
                 previous_time = row['來源時間']
                 row['資料缺口'] = True
                 event(row, '監控中斷', datetime.now(TZ).isoformat(), '服務重新啟動；未確認區間不回填')
@@ -1965,6 +1970,13 @@ class ModelTracker:
                     continue
                 if quote.get('策略') and quote['策略'] != row['策略'] and row.get('模擬進場價') is None:
                     continue
+                if (row.get('計畫來源') == '指數操作計畫' and quote.get('有效')
+                        and quote.get('交易日') == row['交易日']):
+                    # Commit alongside the observed trade, with no new polling or cloud writes.
+                    expires = time.time() + max(30, float(quote.get('更新秒數', 5)) * 3)
+                    db.execute('''INSERT INTO index_monitors VALUES (?,?)
+                                  ON CONFLICT(trade_id) DO UPDATE SET expires=excluded.expires
+                                  WHERE index_monitors.expires < excluded.expires''', (row['交易ID'], expires))
                 if (quote.get('暖機等待') and row.get('最後序號') is None and row.get('模擬進場價') is None
                         and (not row.get('到期時間') or stamp(quote['來源時間']) < stamp(row['到期時間']))):
                     if row['狀態'] != '資料不足':
@@ -2407,11 +2419,19 @@ class ModelTracker:
                 ','.join('?' for _ in scopes)+') ORDER BY rowid DESC LIMIT 500',(start,end,*scopes)).fetchall()
         return [json.loads(raw[0]) for raw in rows]
 
+    @staticmethod
+    def _index_monitored(db, row):
+        # Another tracker may still be consuming this ID, even during cache recreation.
+        return row.get('計畫來源') == '指數操作計畫' and db.execute(
+            'SELECT 1 FROM index_monitors WHERE trade_id=? AND expires>?',
+            (row['交易ID'], time.time())).fetchone() is not None
+
     def mark_gaps(self):
         if not self.queue.empty():
             return  # Drain already observed evidence before declaring the producer inactive.
         now = time.monotonic()
         with self.write_db() as db:
+            db.execute('DELETE FROM index_monitors WHERE expires<=?', (time.time(),))
             for raw in db.execute("SELECT body FROM trades WHERE state IN ('等待進場','模擬持倉')").fetchall():
                 row = json.loads(raw[0])
                 if row.get('暫定收盤') or (row['策略'] == '波段' and not self.market_open(row)):
@@ -2420,13 +2440,15 @@ class ModelTracker:
                 leases = (self.leases.get(key), self.leases.get((key, row['交易ID'])))
                 if any(lease is not None and now - lease[0] <= lease[1] for lease in leases):
                     continue
+                if self._index_monitored(db, row):
+                    continue
                 row['資料缺口'] = True
-                # A watchdog timeout is not a trade. Keep its audit timestamp, but
-                # don't move the market cursor past buffered prints for an open V5 position.
+                # A watchdog event is not a market print. Preserve the evidence cursor.
                 source = row.get('來源時間')
-                event(row, '監控中斷', datetime.now(TZ).isoformat(), '監控停止、登入中斷或頁面離開；未確認區間不回填')
-                if (wave4.night(row) and row.get('模擬進場價') is not None
-                        and row.get('串流識別') and row.get('最後序號') is not None and source):
+                is_index = row.get('計畫來源') == '指數操作計畫'
+                reason = '監控逾時，未收到有效行情更新' if is_index else '監控停止、登入中斷或頁面離開'
+                event(row, '監控中斷', datetime.now(TZ).isoformat(), reason + '；未確認區間不回填')
+                if is_index and source:
                     row['來源時間'] = source
                 self.store(db,row)
                 self.revision += 1

@@ -114,3 +114,44 @@ def test_watchdog_preserves_held_market_clock_and_real_gaps(tmp_path):
     assert closed['模擬損益'] < 0 and closed['資料缺口']
     assert not verified_close(dict(closed, 同步確認=True))
     assert not tracker.health.get('時間倒序筆數')
+
+
+@pytest.mark.parametrize('count', [1, 2, 3])
+def test_night_stop_30_seconds_and_structure(count):
+    history = dict(stops=count, last_stop='2026-12-15T23:59:40+08:00')
+    aligned = dict(短波完成K='2026-12-16T00:00:00+08:00', 短波共振=True)
+    assert wave.cooldown(history, '2026-12-16T00:00:09+08:00', aligned) == '停損冷卻 30 秒'
+    assert not wave.cooldown(history, '2026-12-16T00:00:10+08:00', aligned)
+    assert bool(wave.cooldown(history, '2026-12-16T00:00:10+08:00', {})) == (count == 3)
+
+
+def test_shared_index_monitor_expiry_and_pending_cursor(tmp_path, monkeypatch):
+    from model_tracking import ModelTracker
+    path = tmp_path / 'shared.sqlite'
+    writer = ModelTracker(path, start=False)
+    observer = ModelTracker(path, start=False)
+    row = pending()
+    with writer.write_db() as db:
+        writer.store(db, row)
+    quote = dict(來源時間=at(1), 交易日=at(0)[:10], 有效=True, 串流識別='stream',
+                 序號=1, 價格=39999, 進場許可=True, 更新秒數=2, 短波許可計畫ID=row['原始計畫ID'])
+    key = '期貨|' + row['商品鍵']
+    clock = [1000]
+    monkeypatch.setattr('model_tracking.time.time', lambda: clock[0])
+    writer.process([], {key: dict(quote, 成交證據=[quote])})
+    for peer in [observer, ModelTracker(path, start=False)]:
+        peer.mark_gaps()
+        current = peer.records()[0]
+        assert current['狀態'] == '等待進場' and not current['資料缺口']
+    clock[0] += 25
+    second = dict(quote, 來源時間=at(2), 序號=2)
+    writer.process([], {key: dict(second, 成交證據=[second])})
+    clock[0] += 29
+    observer.mark_gaps()
+    assert not observer.records()[0]['資料缺口']
+    clock[0] += 2
+    observer.mark_gaps()
+    gap = observer.records()[0]
+    assert gap['資料缺口'] and gap['狀態'] == '監控中斷'
+    assert gap['來源時間'] == at(2)
+    assert '監控逾時' in str(gap['資料缺口原因']) and '頁面離開' not in str(gap['資料缺口原因'])

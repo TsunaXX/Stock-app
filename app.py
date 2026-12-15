@@ -4924,7 +4924,13 @@ def get_cached_index_minutes(api, interval, product='TXF'):
         recent = completed_index_hour_bars(data.tail(3000))
         return recent if len(recent) >= 21 or len(data) <= 3000 else completed_index_hour_bars(data)
     def resample(minutes):
-        return minutes.resample(interval, origin='start_day').agg({
+        # TMF 1m bars are end-stamped. Keep opening labels for session masks.
+        if product == 'TMF' and interval == '15min':
+            minutes = minutes.loc[~minutes.index.duplicated(keep='last')]
+            sampled = minutes.resample(interval, origin='start_day', closed='right', label='left')
+        else:
+            sampled = minutes.resample(interval, origin='start_day')
+        return sampled.agg({
             'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last', 'Volume': 'sum',
         }).dropna(subset=['Open', 'High', 'Low', 'Close'])
 
@@ -4936,7 +4942,11 @@ def get_cached_index_minutes(api, interval, product='TXF'):
 
 def completed_index_hour_bars(data):
     """Align full 60-minute candles to 08:45 and 15:00 without mixing sessions."""
-    data = data.sort_index()
+    if data.empty:
+        return data
+    data = data.sort_index(kind='stable')
+    data = data.loc[~data.index.floor('min').duplicated(keep='last')].dropna(
+        subset=['Open', 'High', 'Low', 'Close'])
     if data.empty:
         return data
     clock = data.index.time
@@ -5055,7 +5065,13 @@ def get_futures_intraday_state(api, direction, logged_in=None, product='TXF'):
             session_mask = np.zeros(len(intraday), dtype=bool)
 
         session = intraday.loc[session_mask].copy()
-        if len(session) < 2:
+        if product == 'TMF':
+            if len(session) < 2:
+                return {**empty_state, 'confirmation_text': '等待本時段第二根 15 分 K，暫不跨盤確認。'}
+            if (session.index[-1] - session.index[-2] != timedelta(minutes=15)
+                    or now_tw - session.index[-1] > timedelta(minutes=16)):
+                return {**empty_state, 'confirmation_text': '15 分 K 不連續，等待最新行情。'}
+        elif len(session) < 2:
             session = intraday.tail(min(12, len(intraday))).copy()
         last = session.iloc[-1]
         previous_close = float(session['Close'].iloc[-2])
@@ -8146,10 +8162,16 @@ def calculate_operation_snapshot(seed_data, api, entry_profile, state, backgroun
         state['hourly_retry'] = time.monotonic() + 30
         try:
             hourly = calculate_hourly_index_plan(get_cached_index_minutes(api, '60min', 'TMF'), plan)
-            if hourly is not None:
-                state['hourly'] = hourly
+            state['hourly'] = hourly
         except (TypeError, ValueError, KeyError, AttributeError):
-            pass  # A malformed hourly input must not block the short-wave plan.
+            state.pop('hourly', None)  # Never use an unverifiable bar to confirm a new trade.
+        if state.get('hourly'):
+            end = pd.Timestamp(state['hourly']['source_time'])
+            now_tw = datetime.now(pytz.timezone('Asia/Taipei')).replace(tzinfo=None)
+            if end.tzinfo is not None:
+                end = end.tz_convert('Asia/Taipei').tz_localize(None)
+            if not timedelta(0) <= now_tw - end < timedelta(hours=1):
+                state.pop('hourly', None)
     return {'plan': plan, 'thermometer_data': thermometer_data,
             'index_item': index_item, 'futures_item': futures_item,
             'live_snapshot': live_snapshot, 'live_price': live_price, 'live_change': live_change,
@@ -8274,7 +8296,7 @@ def prepare_short_wave_spec(specs, active, snapshot, cursors, enabled):
             if not new_structure:
                 previous['reset'] = True
     snapshot['short_wave_permission'] = ''
-    version = '-短波鎖定5' if night else '-短波鎖定4'
+    version = '-n30-短波鎖定5' if night else '-短波鎖定4'
     return {**draft, **context, '策略版本': draft['策略版本'] + version, '短波鎖定': True, '短波管理': True}
 
 
@@ -8495,7 +8517,8 @@ def render_short_wave_status(summary, snapshot, current):
                                       and not permission and not row.get('進場許可終止時間')
                                       and _safe_number(snapshot.get('live_price')) is not None
                                       and not entry_quality_reason(row, snapshot['live_price'])):
-                    st.toast(message, icon='🔔')
+                    color = 'red' if row['方向'] == '偏多' else 'green'
+                    st.toast(f':{color}[{message}]', icon='🔔')
     while len(notices) > 128:
         notices.pop(next(iter(notices)))
     notice = ''
@@ -8526,7 +8549,8 @@ def render_short_wave_status(summary, snapshot, current):
                 detail = '｜動能偏弱'
             if warning and (key := current['原始計畫ID'] + warning) not in notices:
                 notices[key] = True
-                st.toast(f"微台5分{side}｜{warning}")
+                color = 'red' if side == '多' else 'green'
+                st.toast(f':{color}[微台5分{side}｜{warning}]', icon='🎯' if warning.startswith('接近') else '⚠️')
         if current.get('模擬進場價') is not None and current.get('狀態') != '已平倉':
             state = '模型已記錄進場'
             if current.get('資料缺口'):
@@ -8596,7 +8620,8 @@ def render_index_entry_alert(snapshot, protection):
             message = f"微台{kind}｜{'多' if direction == '偏多' else '空'}可進場 {price:,.0f}"
             messages.append(message)
             if now - last >= 20 and (old.get('identity') != identity or not old.get('ready')):
-                st.toast(message, icon='🔔')
+                color = 'red' if direction == '偏多' else 'green'
+                st.toast(f':{color}[{message}]', icon='🔔')
                 last = now
         current[kind] = {'identity': identity, 'ready': ready, 'notified': last}
     for kind, old in previous.items():
@@ -8619,7 +8644,8 @@ def render_index_entry_alert(snapshot, protection):
         messages.append(message)
         if confirmed.get(kind) != trade_id:
             confirmed[kind] = trade_id
-            st.toast(message, icon='🔔')
+            color = 'red' if row.get('方向') == '偏多' else 'green'
+            st.toast(f':{color}[{message}]', icon='🔔')
     if messages:
         st.caption('交易提醒：' + '；'.join(messages))
 
@@ -24373,7 +24399,7 @@ def render_model_tracking_room():
     with st.expander('📘 模型勝率追蹤使用說明', expanded=False):
         st.markdown("""
 - **開始記錄**　登入永豐，開啟股期戰略室自動更新。指數與選擇權請在各自的操作計畫開啟「記錄新交易」。
-- **查交易**　預設查今天。調整「日期區間」，再依來源、版本和商品篩選。展開歷史明細可查進出場時間與原因。
+- **查交易**　預設查今天。夜盤開盤後可在「日期區間」選「明天（下個開盤日）」，再依來源、版本和商品篩選。展開歷史明細可查進出場時間與原因。
 - **看績效**　完整驗證只計入證據齊全、已確認的平倉交易。缺口參考另列有進出場與損益的缺口交易，合併參考包含兩組。
 - **看保價**　1R 是進場時的風險。微台夜盤五版 0.5R 起嘗試保利，四版 0.7R 減風險、1R 保利。股票當沖 SD2 達 0.5R 將風險降至約半 R、0.65R 嘗試保本、1R 保護至少 0.3R、1.3R 起跟隨高點保留 0.7R 回撤。其他策略沿用均衡保利。微台恢復後的參考保價只供查看。
 - **調成本**　「費用設定」套用於新訊號。模型依成交證據估算滑價、手續費與稅費，不會送出券商委託。
@@ -24388,7 +24414,11 @@ def render_model_tracking_room():
         with st.popover('📅 日期區間'):
             st.session_state.setdefault('model_period', (report_day, report_day))
             period = st.date_input('選擇起迄日期', key='model_period')
-            st.button('今天', key='model_period_today', on_click=set_model_period_today, args=(report_day,), width='stretch')
+            with st.container(horizontal=True, gap='small'):
+                st.button('今天', key='model_period_today', on_click=set_model_period_today, args=(report_day,))
+                next_day = adjust_to_next_market_day(report_day + timedelta(days=1))
+                st.button('明天（下個開盤日）', key='model_period_next', on_click=set_model_period_today,
+                          args=(next_day,), help=f'查看 {next_day:%Y/%m/%d} 交易日，含前一交易日夜盤')
         if len(period) == 2:
             st.caption(f'{period[0]:%Y/%m/%d} ～ {period[1]:%Y/%m/%d}')
     if len(period) != 2:

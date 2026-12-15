@@ -130,11 +130,15 @@ def test_notice_is_once_and_distinct_from_formal_entry():
     from test_core_calculations import load_app_symbols
     ns = load_app_symbols('render_short_wave_status', '_safe_number', '_as_float')
     messages = []
-    ns['st'] = SimpleNamespace(session_state={}, toast=messages.append, markdown=lambda *args, **kwargs: None)
+    ns['st'] = SimpleNamespace(session_state={}, toast=lambda msg, icon: messages.append((msg, icon)),
+                               markdown=lambda *args, **kwargs: None)
     row = new_trade(draft())
     for _ in range(2):
         ns['render_short_wave_status']({}, {'fresh': True, 'live_price': 39995}, row)
-    assert messages == ['微台5分多｜接近計畫價，等確認']
+    short = new_trade(draft(-1))
+    ns['render_short_wave_status']({}, {'fresh': True, 'live_price': 40005}, short)
+    assert messages == [(':red[微台5分多｜接近計畫價，等確認]', '🎯'),
+                        (':green[微台5分空｜接近計畫價，等確認]', '🎯')]
     assert '提醒觸發時間' not in row
 
 
