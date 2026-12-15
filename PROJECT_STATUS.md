@@ -11,14 +11,14 @@
 | 最近功能程式基準 | 5b26754（股票盤前保利啟動價，基於 main bc55512） |
 | 正式 Release | 本次未建立 Release |
 | 正式部署版本 | [PR #147](https://github.com/TsunaXX/Stock-app/pull/147) 於台北時間 2026-12-13 06:01:50 合併至 main 30ac60d。正式站已驗證每日復盤。舊追蹤程序仍運行，程序 SHA 未顯示。 |
-| 電腦本機版本／未提交修改 | main 已快轉至 48c0cd8，未修改原附件與本機快取。 |
+| 電腦本機版本／未提交修改 | main 已快轉至 26a18e4，未修改原附件與本機快取。 |
 
 ## 當前結果
 
 ### 2026-12-15 股票盤前保利啟動價
 
 - 股票主表與獨立分析共用 stock_preopen_reference。1R 啟動價達到或越過目標時顯示「保 —」，保留候選原因與原始點位。舊畫面快取重新評估，盤中策略與歷史交易不變。
-- tests/test_stock_setup_patterns.py 多空邊界 6 項、編譯和 CI 指定靜態檢查通過。完整測試、合併與正式站驗收待核對。
+- tests/test_stock_setup_patterns.py 多空邊界 6 項、編譯和 CI 指定靜態檢查通過。本機全套測試因 pytest 預設暫存目錄拒絕存取而中止，另指定目錄重測前兩項成功。[CI](https://github.com/TsunaXX/Stock-app/actions/runs/49434129155) Python 3.12、3.14 各通過 811 項。[PR #155](https://github.com/TsunaXX/Stock-app/pull/155) 於台北時間 2026-12-15 09:06:44 合併至 main 26a18e4。正式站執行版本與盤前畫面待驗收。
 
 ### 2026-12-15 指數卡片更新
 
