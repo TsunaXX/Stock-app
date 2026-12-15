@@ -9,7 +9,7 @@ from stock_preopen import preopen_profile, preopen_report, preopen_risk_labels
 
 @pytest.fixture(scope='module')
 def patterns():
-    symbols = load_app_symbols('stock_pattern_plan', 'stock_pattern_confirmation', 'stock_opening_reference',
+    symbols = load_app_symbols('stock_pattern_plan', 'stock_pattern_confirmation', 'stock_opening_reference', 'display_trade_plan_levels',
                                'calculate_daytrade_filter_result', 'build_guarded_stock_trade_plan', 'build_trade_plan', 'get_tick_size',
                                'move_tick', 'round_to_tick', 'get_taiwan_tick_size', '_safe_number', '_as_float',
                                'STOCK_PREOPEN_RULES', 'stock_preopen_reference', 'calculate_risk_filter_result',
@@ -138,6 +138,26 @@ def test_preopen_low_range_keeps_points_and_costs_only_make_it_candidate(pattern
         points, status, _ = reference(row, '2026/12/03', '系統自動', None, {**config, 'risk': market}, None)
         assert points == '—' and '排除' in status
     assert reference(row, '2026/12/04', '系統自動', None, config, None)[0] == '—'
+
+
+@pytest.mark.parametrize('side,stop,target,expected', [
+    ('多頭', 68, 72.2, '—'), ('多頭', 68, 74.2, '—'), ('多頭', 68, 76, '≈74.2'),
+    ('空頭', 74.2, 70, '—'), ('空頭', 74.2, 68, '—'), ('空頭', 74.2, 66, '≈68.0'),
+])
+def test_preopen_protection_must_activate_before_target(patterns, monkeypatch, side, stop, target, expected):
+    import re
+    monkeypatch.setitem(patterns, 're', re)
+    monkeypatch.setitem(patterns, 'determine_stock_direction', lambda *a, **kw: {'direction': side})
+    monkeypatch.setitem(patterns, 'stock_pattern_plan', lambda *a, **kw: {
+        'kind': '突破', 'entry': 71.1, 'stop': stop, 'target': target})
+    config = {'risk': {}, 'extension': 2, 'block_attention': True, 'costs': DEFAULT_COSTS}
+    row = base(代號='2468', _strategy_close=71, _ma5=71, _risk_ma20=71)
+    summary, status, _ = patterns['stock_preopen_reference'](row, '2026/12/03', '系統自動', None, config, None)
+    rows = pd.DataFrame({'進出場預判': [summary]})
+    patterns['display_trade_plan_levels'](rows, '進出場預判')
+    assert rows.at[0, '進出場預判'] == f'進 71.1｜目 {target}｜停 {stop}｜保 {expected}'
+    if expected == '—':
+        assert '候選預判' in status and '風報比不足' in status
 
 
 def test_preopen_trials_follow_original_gap_and_do_not_use_out_of_range_price(patterns):
