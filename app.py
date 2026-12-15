@@ -23085,7 +23085,8 @@ def stock_preopen_reference(row, expected_day, direction_choice, trial_price, co
                 reason = quality.get('未建立原因') or ''
                 label = '候選預判' if reason else '開盤參考'
                 activation = round_to_tick(2 * entry - stop)
-                activation_text = fmt_price(activation) if lower <= activation <= upper else '—'
+                before_target = min(entry, target) < activation < max(entry, target)
+                activation_text = fmt_price(activation) if before_target and lower <= activation <= upper else '—'
                 summary = f"進 {fmt_price(entry)}｜利 {fmt_price(target)}｜損 {fmt_price(stop)}｜保啟 {activation_text}"
                 details.update({'進場距離(點)': abs(entry - (trial if trial is not None else close)),
                                 '停利距離(點)': abs(target - entry) + abs(entry - (trial if trial is not None else close)),
@@ -23133,7 +23134,7 @@ def render_stock_preopen_reference(rows, room, now, expected_day, direction_choi
                   '_risk_ma20', '_risk_ma20_slope', '_risk_atr14', '_risk_close_position', '_risk_prev_high',
                   '_risk_prev_low', '_plan_prev_high', '_plan_prev_low', '_stock_daily_pattern', '_stock_preopen_profile',
                   '_points', '名稱', '市場', 'exchange')
-        identity = (expected_day, target, waiting_close, direction_choice, trial, rate, config_key, api is not None,
+        identity = ('protect-before-target', expected_day, target, waiting_close, direction_choice, trial, rate, config_key, api is not None,
                     data_version([_json_safe(row.get(field)) for field in fields]))
         item = previous.get(code)
         if item and item[0] == identity:
