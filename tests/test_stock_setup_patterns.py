@@ -208,7 +208,8 @@ def test_stock_preopen_shared_view_reuses_daily_result_and_hands_off_at_open(pat
 
     symbols = load_app_symbols('apply_opening_reference', 'render_stock_preopen_reference', 'STOCK_PREOPEN_VERSION',
                                '_safe_number', '_to_number', 'latest_completed_stock_trading_date',
-                               'adjust_to_next_market_day')
+                               'adjust_to_next_market_day', 'display_trade_plan_levels', 'parse_trade_plan_numbers',
+                               'has_trade_prediction_signal')
     clock = pytz.timezone('Asia/Taipei').localize(datetime(2026, 12, 4, 8, 44))
 
     class FrozenClock:
@@ -245,6 +246,42 @@ def test_stock_preopen_shared_view_reuses_daily_result_and_hands_off_at_open(pat
     main.at[0, '進出場預判'] = '盤中點位'
     apply(main, True, '當沖', room='stock', trials=trial)
     assert main.at[0, '進出場預判'] == '盤中點位' and len(submissions) == 3
+    import re
+    symbols['re'] = re
+    waiting = main.copy()
+    waiting.at[0, '進出場預判'] = '等待｜累積分 K'
+    waiting.at[0, '資料狀態'] = '🟢 正常'
+    waiting.at[0, '訊號狀態'] = '觀望'
+    for room in ('stock', 'stock_independent'):
+        view = waiting.copy()
+        apply(view, True, '當沖', room=room, trials=trial)
+        assert calls[-1] is None
+        symbols['display_trade_plan_levels'](view, '進出場預判', hints=True)
+        plan = view.at[0, '進出場預判']
+        assert '開盤參考' in plan and all(tag in plan for tag in ('進 ', '目 ', '停 ', '保 '))
+        assert '累積分 K' in view.at[0, '訊號狀態']
+        assert not symbols['has_trade_prediction_signal'](plan) and not view.at[0, '_提示狀態']
+    count = len(calls)
+    clock = clock.replace(minute=14, second=59)
+    for original in ('—', '觀望｜風報空間不足'):
+        view = waiting.copy()
+        view.at[0, '進出場預判'] = original
+        apply(view, True, '當沖', room='stock')
+        assert '開盤參考' in view.at[0, '進出場預判']
+    assert len(calls) == count
+    for override in ({'進出場預判': '多·已進場｜進 100｜目 106｜停 96'},
+                     {'進出場預判': '候選｜進 100｜目 106｜停 96'}, {'進出場預判': '取消進場'},
+                     {'盤中觸發': '不交易：處置／注意風險'}, {'建議方向': '🟢 空'},
+                     {'_daytrade_close': 150}, {'_data_stale': True}):
+        view = waiting.assign(**override)
+        original = view.copy()
+        apply(view, True, '當沖', room='stock')
+        pd.testing.assert_frame_equal(view, original)
+    clock = clock.replace(minute=15, second=0)
+    view = waiting.copy()
+    apply(view, True, '當沖', room='stock')
+    pd.testing.assert_frame_equal(view, waiting)
+    assert len(submissions) == 3
     clock = clock.replace(day=5, hour=8, minute=50)
     main.at[0, '_strategy_data_as_of'] = '2026/12/04'
     apply(main, True, '當沖', room='stock')
