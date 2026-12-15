@@ -358,7 +358,7 @@ def test_new_home_tab_lazy_ui_and_excel(tmp_path):
     functions = {'render_model_tracking_room','cached_model_performance','model_performance_state', '_model_column_config',
                  '_model_market_version_key','_model_version_first_date','model_version_display_labels',
                  '_model_time_text','_model_display_value','_model_display_frame',
-                  '_model_number_text','_model_history_overview','_model_metric_card_html','_model_notice_amount_text','set_model_period_today'}
+                  '_model_number_text','_model_history_overview','_model_metric_card_html','_model_notice_amount_text','set_model_period_today','adjust_to_next_market_day'}
     defs = '\n'.join(ast.unparse(n) for n in ast.parse(source).body if isinstance(n,ast.FunctionDef) and n.name in functions)
     tracker = ModelTracker(tmp_path/'ui.sqlite',start=False)
     script = '''
@@ -373,6 +373,7 @@ class ModelFixtureDatetime(datetime):
         fixed = pytz.timezone('Asia/Taipei').localize(cls(2026,10,12,16))
         return fixed.astimezone(tz) if tz else fixed.replace(tzinfo=None)
 datetime = ModelFixtureDatetime
+is_market_closed_func=lambda day: day.weekday() >= 5 or day.day == 13
 '''+f"tracker=ModelTracker({str(tmp_path/'ui.sqlite')!r},start=False)\n"+'''
 get_model_tracker=lambda *a: tracker
 get_app_secret=lambda *a: None
@@ -425,6 +426,12 @@ with outer:
     assert any('追蹤執行紀錄數' in element.value for element in app.markdown)
     assert any('含資料缺口的執行紀錄數' in element.value for element in app.markdown)
     assert any(button.label == '今天' for button in app.button)
+    app.button(key='model_period_next').click().run()
+    assert not app.exception
+    assert [str(d) for d in app.date_input(key='model_period').value] == ['2026-10-14'] * 2
+    app.button(key='model_period_today').click().run()
+    assert not app.exception
+    assert [str(d) for d in app.date_input(key='model_period').value] == ['2026-10-12'] * 2
     assert app.selectbox(key='model_plan_source').options == ['全部','股期戰略室','指數操作計畫','選擇權操作計畫']
     assert '2330｜台積電' in app.selectbox(key='model_code').options
     assert '9999｜候選測試' in app.selectbox(key='model_code').options

@@ -842,3 +842,35 @@ def test_stock_background_publishes_current_limits_without_rewriting_strategy():
     assert result.iloc[0]['_交易日漲停價'] == 115 and result.iloc[0]['_交易日跌停價'] == 95
     assert result.iloc[0]['當日漲停價'] == 118 and result.iloc[0]['當日跌停價'] == 98
     assert result.iloc[0]['戰略備註'] == '固定備註'
+
+
+def test_micro_15m_uses_only_this_session_and_aligned_minutes():
+    from datetime import datetime
+    ns = load_app_symbols('get_futures_intraday_state', 'get_cached_index_minutes')
+    now = [datetime(2026, 12, 15, 15, 15)]
+    ns.update(datetime=SimpleNamespace(now=lambda tz: now[0]),
+              get_near_futures_contract=lambda *a: object(),
+              ensure_market_stream_subscription=lambda *a: True)
+    history = bars([200] * 15 + [100] * 14 + [101, 102, 103])
+    history.index = pd.date_range('2026-12-15 13:31', periods=15, freq='min').append(
+        pd.date_range('2026-12-15 15:01', periods=17, freq='min'))
+    ns['get_strategy_intraday_history'] = lambda *a, **kw: history[history.index <= now[0]]
+    def read():
+        return ns['get_futures_intraday_state'](object(), '偏多', logged_in=True, product='TMF')
+    assert not read()['available']
+    now[0] = datetime(2026, 12, 15, 15, 17)
+    current = read()
+    assert current['confirmed'] and current['opening_high'] == 101.1 and current['latest'] == 103
+    assert 100 < current['vwap'] < 102
+    now[0] = datetime(2026, 12, 15, 15, 44)
+    assert not read()['available']
+
+
+def test_micro_hour_requires_unique_valid_minutes():
+    calc = load_app_symbols('completed_index_hour_bars')['completed_index_hour_bars']
+    frame = bars(list(range(60)))
+    frame.index = pd.date_range('2026-12-15 15:01', periods=60, freq='min')
+    assert len(calc(frame)) == 1
+    assert calc(pd.concat([frame.drop(frame.index[4]), frame.iloc[[3]]])).empty
+    frame.loc[frame.index[9], 'High'] = float('nan')
+    assert calc(frame).empty

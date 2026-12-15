@@ -55,6 +55,7 @@ def local(value):
 
 def cooldown(history, now, ctx):
     count = history.get('stops', 0)
+    night_stop = count > 0 and night_session(now)
     if night_session(now) and history.get('failures', 0) > count:
         count = history['failures']
         history = dict(history, last_stop=history.get('last_failure'))
@@ -64,11 +65,13 @@ def cooldown(history, now, ctx):
     if not now or pd.isna(end):
         return '等待停損時間確認'
     current = local(now)
+    if night_stop and (current - end).total_seconds() < 30:
+        return '停損冷卻 30 秒'
     if count >= 3:
         bar = ctx.get('短波完成K')
         if not (bar and end < local(bar) <= current and ctx.get('短波共振')):
             return '連續停損，等新 5 分 K 與多週期同向'
-    elif (current - end).total_seconds() < (60 if count == 1 else 180):
+    elif not night_stop and (current - end).total_seconds() < (60 if count == 1 else 180):
         return '停損冷卻 60 秒' if count == 1 else '連續停損冷卻 180 秒'
     return ''
 
