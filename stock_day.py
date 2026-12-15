@@ -1,0 +1,106 @@
+"""Stock day trades only. No IO, clocks or mutable state."""
+
+from math import isfinite
+
+
+def enabled(row):
+    return (
+        row.get("市場") == "股票"
+        and row.get("策略") == "當沖"
+        and "-sd2-" in str(row.get("策略版本", ""))
+    )
+
+
+def floor_distance(peak, risk, cost):
+    if peak < 0.65 * risk:
+        return -0.5 * risk
+    if peak < risk:
+        return cost
+    return max(cost, 0.3 * risk, peak - 0.7 * risk if peak >= 1.3 * risk else 0)
+
+
+def auction_bridge(previous, current):
+    if previous is None or previous.date() != current.date():
+        return False
+    auction = current.replace(hour=13, minute=30, second=0, microsecond=0)
+    return (
+        300 < (auction - previous).total_seconds() <= 330
+        and 0 <= (current - auction).total_seconds() <= 30
+    )
+
+
+def evidence(row, sign):
+    def read(key):
+        try:
+            value = float(row.get("_daytrade_" + key))
+            return value if isfinite(value) else None
+        except (TypeError, ValueError):
+            return None
+
+    first, second, price = map(read, ("completed_first", "completed_second", "close"))
+    edge = read("first_high" if sign > 0 else "first_low")
+    test = read("second_low" if sign > 0 else "second_high")
+    vwap = read("vwap")
+    recent = read("recent_volume_ratio") or 0
+    volume = read("volume_ratio") or 0
+    result = {"急勢": False, "回測守穩": False, "新突破": False}
+    if (
+        None in (first, second, price, edge, test, vwap)
+        or min(first, second, price, edge, test, vwap) <= 0
+    ):
+        return result
+    trend = (
+        sign * (first - vwap) > 0
+        and sign * (second - first) > 0
+        and sign * (price - second) > 0
+    )
+    breakout = trend and sign * (price - edge) > 0
+    # A pullback through the previous close followed by a directional recovery.
+    held = trend and sign * (test - first) <= 0 and sign * (test - vwap) >= 0
+    return {
+        "急勢": breakout and (recent >= 1.5 or (not recent and volume >= 1.5)),
+        "回測守穩": held,
+        "新突破": breakout,
+        "兩分動能": abs(price - first) if trend else 0.0,
+    }
+
+
+def wait_reason(clock, evidence, stretch, against, distance, minutes):
+    if clock >= "13:25":
+        return "收盤集合競價"
+    fast = evidence["急勢"]
+    held = evidence["回測守穩"]
+    if clock >= "13:15" and not fast:
+        return "尾盤等順勢放量突破"
+    if stretch > 0.6 and not (held or fast):
+        return "遠離均價，等回測或放量突破"
+    if stretch > 0.35 and against and not (held or fast or evidence["新突破"]):
+        return "逆均線，等守價"
+    if clock >= "12:30" and distance and not fast:
+        pace = evidence.get("兩分動能", 0)
+        if clock >= "13:00" and not (held or evidence["新突破"]):
+            return "尾盤等新結構"
+        if distance > pace * minutes / 2 and not held:
+            return "尾盤目標空間待確認"
+    return ""
+
+
+def retry_reason(previous, candidate, evidence, elapsed):
+    if previous.get("出場原因") != "停損":
+        return ""
+    same = all(
+        previous.get(k) == candidate.get(k) for k in ("進場價", "停損價", "目標價")
+    )
+    old = abs(previous["進場價"] - previous["停損價"])
+    wider = abs(candidate["進場價"] - candidate["停損價"]) > 1.5 * old
+    repeated = previous.get("連續停損", 0) >= 1
+    if not (same or wider or repeated):
+        return ""
+    # Both completed one-minute bars must begin after the exit.
+    if elapsed < 180 or not (
+        evidence.get("回測守穩")
+        or evidence.get("急勢")
+        or (not repeated and not wider and evidence.get("新突破"))
+    ):
+        return "停損後等新結構"
+    return ""

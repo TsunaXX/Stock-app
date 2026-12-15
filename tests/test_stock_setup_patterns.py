@@ -412,6 +412,28 @@ def test_early_and_late_candidates_do_not_grant_permission(patterns, monkeypatch
     assert not evaluate(dict(thin,_daytrade_volume_ratio=.84,_daytrade_recent_volume_ratio=1.04),'多頭')['eligible']
 
 
+@pytest.mark.parametrize('sign',[1,-1])
+def test_tail_new_range_preserves_quality_and_risk_gates(patterns,monkeypatch,sign):
+    monkeypatch.setitem(patterns,'stock_pattern_plan',lambda *a,**kw: {})
+    direction='多頭' if sign==1 else '空頭'
+    row=base(代號='2330',收盤價=100,_daytrade_close=100,_daytrade_adaptive=True,
+             _daytrade_data_time='2026/12/15 13:21:00',_daytrade_open_confirmed=True,
+             _daytrade_vwap=100-4*sign,_daytrade_phase='開盤區間完成',
+             _daytrade_confirmation=direction,_daytrade_or_high=110,_daytrade_or_low=90,
+             _daytrade_guard_ready=True,_daytrade_volume_ratio=1.7,_daytrade_recent_volume_ratio=2,
+             _daytrade_completed_first=100-2*sign,_daytrade_completed_second=100-sign,
+             _daytrade_first_high=99.5 if sign==1 else 103,_daytrade_first_low=97 if sign==1 else 100.5,
+             _daytrade_second_high=103,_daytrade_second_low=97,
+             _daytrade_completed_high=99.9 if sign==1 else 103,_daytrade_completed_low=97 if sign==1 else 100.5)
+    evaluate=patterns['calculate_daytrade_filter_result']
+    result=evaluate(row,direction)
+    assert result['eligible'] and result['stock_setup']['label']=='尾盤順勢突破'
+    assert not evaluate(row,direction,disposition_codes=['2330'])['eligible']
+    for field,value in [('_daytrade_recent_volume_ratio',.4),('_daytrade_confirmation',''),
+                        ('_daytrade_data_time','2026/12/15 13:25:00')]:
+        assert not evaluate({**row,field:value},direction)['eligible']
+
+
 def test_stock_adaptive_rr_gate(patterns):
     from model_tracking import stock_plan_rr
     check = patterns['check_plan_execution']

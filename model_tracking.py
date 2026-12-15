@@ -18,6 +18,7 @@ import pandas as pd
 import requests
 
 import short_wave_v4 as wave4
+import stock_day
 
 logger = logging.getLogger(__name__)
 
@@ -407,7 +408,7 @@ def event(record, state, ts, reason='', evidence=None, *, quote_context=None):
             causes.append(reason)
     if state in ('監控中斷', '資料不足') and record.get('模擬進場價') is None:
         record['未進場分類'] = '成交證據不足' if record.get('資料缺口') else '暖機等待'
-    protection = {key: record[key] for key in ('保利價', '保利淨額', '保利最大浮盈', '初始風險') if key in record} if reason.startswith('保利') else {}
+    protection = {key: record[key] for key in ('保利價', '保利淨額', '保利最大浮盈', '初始風險') if key in record} if reason.startswith('保利') or (reason == '縮減風險' and stock_day.enabled(record)) else {}
     identity = '|'.join([record['交易ID'], state, ts, reason]) + (json.dumps(protection, sort_keys=True) if protection else '')
     if evidence:
         identity += json.dumps(evidence, ensure_ascii=False, sort_keys=True)
@@ -594,6 +595,10 @@ def restore_profit_protection(row):
     if row.get('保利價') is not None or row.get('保利淨額') is not None:
         row['保利狀態'] = ('縮減風險' if wave4.enabled(row) and not wave4.night(row) and
                          row.get('保利最大浮盈', 0) < row.get('初始風險', 0) else '保利中')
+    if (stock_day.enabled(row) and row.get('保利價') is not None
+            and row.get('模擬進場價') is not None
+            and (row['保利價'] - row['模擬進場價']) * (1 if row['方向'] in ('多頭','偏多') else -1) < 0):
+        row['保利狀態'] = '縮減風險'
     if row.get('初始風險', 0) > 0:
         row['保利最大浮盈(R)'] = round(row.get('保利最大浮盈', 0) / row['初始風險'], 4)
 
@@ -625,12 +630,12 @@ def update_profit_protection(row, price, text, pnl=None):
         row['保利最大浮盈'] = peak
         row['保利最大浮盈(R)'] = round(peak / risk, 4)
         staged = wave4.enabled(row)
-        if peak < (.5 * risk if wave4.night(row) else .7 * risk if staged else risk):
+        if peak < (.5 * risk if stock_day.enabled(row) or wave4.night(row) else .7 * risk if staged else risk):
             return
         slip = row['跳動點'] * row['成本設定']['slippage_ticks']
         # Solve the exact existing fee/tax definition, including adverse exit slippage.
         lo, hi = 0., peak
-        for _ in range(40):
+        for _ in range(0 if stock_day.enabled(row) and peak < .65 * risk else 40):
             distance = (lo + hi) / 2
             result = trade_pnl(row, entry + sign * (distance - slip))
             if result is None:
@@ -643,6 +648,8 @@ def update_profit_protection(row, price, text, pnl=None):
         distance = wave4.floor_distance(peak, risk, hi) if staged else max(hi, peak - risk)
         if wave4.night(row):
             distance = wave4.night_floor(peak, risk, hi, row['跳動點'])
+        if stock_day.enabled(row):
+            distance = stock_day.floor_distance(peak, risk, hi)
         candidate = entry + sign * distance
         step = Decimal(str(protection_tick(row, candidate)))
         candidate = float((Decimal(str(candidate)) / step).to_integral_value(rounding=ROUND_CEILING if sign > 0 else ROUND_FLOOR) * step)
@@ -654,6 +661,8 @@ def update_profit_protection(row, price, text, pnl=None):
         row['保利價'] = candidate if old is None else (max(old, candidate) if sign > 0 else min(old, candidate))
         changed = old != row['保利價']
     row['保利狀態'] = '縮減風險' if wave4.enabled(row) and not wave4.night(row) and peak < risk else '保利中'
+    if stock_day.enabled(row) and peak < .65 * risk:
+        row['保利狀態'] = '縮減風險'
     if changed:
         row.setdefault('保利啟動時間', text)
         row['保利更新時間'] = text
@@ -850,6 +859,9 @@ def advance(record, quote):
                 row['前次累計成交量'] = current_total
                 if sequential and previous_total is not None and prior is not None and prior.date() == ts.date():
                     volume_delta = current_total - previous_total - tick_volume
+    if (row['市場'] == '股票' and row['策略'] == '當沖' and sequential
+            and volume_delta in (None, 0) and stock_day.auction_bridge(prior, ts)):
+        rest_bridge = True
     if (volume_delta is not None and volume_delta > 0) or (elapsed > gap_limit and not rest_bridge and volume_delta != 0):
         row['資料缺口'] = True
         reason = ('券商累計成交量不連續；未確認區間不回填' if volume_delta is not None and volume_delta > 0
@@ -918,6 +930,10 @@ def advance(record, quote):
                     stage = wave4.night_confirmation(row, quote, ts, sign * (price - entry), tick)
             if stage:
                 waiting(row, text, '策略未放行', stage)
+                return row
+        if stock_day.enabled(row) and (ts.hour, ts.minute) >= (13, 15):
+            if ts.hour > 13 or ts.minute >= 25 or not (quote.get('指標快照') or {}).get('急勢'):
+                waiting(row, text, '策略未放行', '尾盤等順勢放量突破' if ts.hour == 13 and ts.minute < 25 else '收盤集合競價')
                 return row
         if sign * (price - entry) < 0:
             waiting(row, text, '未觸價', '尚未觸及原進場價')
@@ -1016,6 +1032,8 @@ def advance(record, quote):
     reached_close = (cutoff.hour == 13 and cutoff.minute >= (30 if row['市場'] == '股票' else 45)) or (row['市場'] == '期貨' and cutoff.hour == 5)
     close_session = quote.get('收盤確認', False) and reached_close and row['策略'] == '當沖'
     early = ''
+    if stock_day.enabled(row) and protected and (stopped or sign * (floor - fill) < 0):
+        stopped, protected = True, False
     if wave4.enabled(row):
         if protected and (stopped or row.get('保利狀態') == '縮減風險'):
             stopped, protected = True, False
@@ -1682,11 +1700,18 @@ class ModelTracker:
                         and price is not None and price > 0):
                     seq = broker.get('sequence')
                     last_seq = row.get('最後序號')
+                    volumes = broker.get('volumes')
+                    total = number(row.get('前次累計成交量'))
+                    volume_ok = True
+                    if volumes and total is not None:
+                        volume_ok = (len(volumes) == 2 and None not in volumes and volumes[1] - volumes[0] == total)
                     continuous = (row['狀態'] == '模擬持倉' and not row.get('資料缺口')
                                   and seq is not None and last_seq is not None and last is not None
-                                  and broker.get('stream') == row.get('串流識別')
+                                  and bool(broker.get('stream')) and broker.get('stream') == row.get('串流識別')
                                   and ((seq == last_seq and observed == last)
-                                       or (seq == last_seq + 1 and 0 <= (observed-last).total_seconds() <= 30)))
+                                       or (seq == last_seq + 1 and volume_ok and (
+                                           0 <= (observed-last).total_seconds() <= 30
+                                           or stock_day.auction_bridge(last, observed)))))
                     preview = {**trade_pnl(row, price), '模擬出場價': price,
                                '結案時間': observed.isoformat(), '連續證據': continuous}
                     if not prior or preview['結案時間'] > prior['結案時間']:
@@ -1992,7 +2017,7 @@ class ModelTracker:
                     # A new decision applies from its publication time, never to earlier observed fills.
                     tick_time = stamp(tick.get('來源時間')) if continuous and updated.get('模擬進場價') is None else None
                     if tick_time is not None and permission_time <= tick_time < current_time:
-                        sample.update({field: permission.get(field) for field in ('進場缺項', '進場品質許可', '進場品質方向', '進場品質時間', '進場型態識別', '進場型態版本')})
+                        sample.update({field: permission.get(field) for field in ('進場缺項', '進場品質許可', '進場品質方向', '進場品質時間', '進場型態識別', '指標快照', '進場型態版本')})
                     previous = updated
                     updated = advance(updated, sample)
                     if observe:
@@ -2030,7 +2055,7 @@ class ModelTracker:
                 current_time = stamp(quote['進場品質時間'])
                 if current_time is not None and (previous_time is None or current_time >= previous_time):
                     self.entry_permissions[identity] = {
-                        field: quote.get(field) for field in ('進場缺項', '進場品質許可', '進場品質方向', '進場品質時間', '進場型態識別', '進場型態版本',
+                        field: quote.get(field) for field in ('進場缺項', '進場品質許可', '進場品質方向', '進場品質時間', '進場型態識別', '指標快照', '進場型態版本',
                                                            '有效', '交易日', '串流識別', '候選已重估', '候選計畫')}
         return applied_source
 
@@ -2089,7 +2114,7 @@ class ModelTracker:
                     if stream == cursor_stream and seq is not None and cursor_seq is not None and seq <= cursor_seq:
                         continue
                     if permit_bridge and before <= ts < current:
-                        sample.update({field: permission.get(field) for field in ('進場品質許可', '進場品質方向', '進場品質時間', '進場型態識別', '進場型態版本')})
+                        sample.update({field: permission.get(field) for field in ('進場品質許可', '進場品質方向', '進場品質時間', '進場型態識別', '指標快照', '進場型態版本')})
                     continuous = (cursor_time is not None and 0 <= (ts - cursor_time).total_seconds() <= max(30, float(quote.get('更新秒數', 5)) * 3)
                                   and stream == cursor_stream and seq is not None and cursor_seq is not None and seq == cursor_seq + 1)
                     if not continuous or not sample.get('有效'):
@@ -2128,6 +2153,12 @@ class ModelTracker:
                         active = db.execute("SELECT 1 FROM trades WHERE slot=? AND state IN ('等待進場','模擬持倉','監控中斷','資料不足') LIMIT 1", (trade_slot(row),)).fetchone()
                         if active:
                             continue
+                        if stock_day.enabled(row):
+                            reason = stock_day.retry_reason(row, current_candidate, quote.get('指標快照') or {},
+                                                            (evaluated - closed_time).total_seconds())
+                            if reason:
+                                row['重入等待原因'] = reason
+                                continue
                         cleared = {'來源時間': evaluated.isoformat(), '型態':'策略重驗',
                                    '序號':seq, '串流識別':stream, '價格':price}
                     reference_entry = current_candidate['進場價'] if fresh else row['進場價']
@@ -2161,6 +2192,8 @@ class ModelTracker:
                                 row['重入等待原因'] = quality['未建立原因']
                                 row['重入解除'] = cleared
                                 continue
+                        if stock_day.enabled(row):
+                            seed['連續停損'] = row.get('連續停損', 0) + 1 if row.get('出場原因') == '停損' else 0
                         candidate = advance(new_trade(seed), sample)
                         if candidate.get('模擬進場價') is not None and not candidate.get('資料缺口'):
                             candidate['同步確認'] = not bool(self.url)
@@ -2265,7 +2298,7 @@ class ModelTracker:
                         sample = {**quote, **tick, '進場品質許可': allowed,
                                   '進場品質方向': row['方向'], '進場品質時間': permission_time.isoformat(),
                                   '進場型態識別': permission.get('進場型態識別'),
-                                  '進場型態版本': permission.get('進場型態版本')}
+                                  '進場型態版本': permission.get('進場型態版本'), '指標快照': permission.get('指標快照')}
                         current = advance(new_trade(seed), sample)
                         active = db.execute("SELECT 1 FROM trades WHERE slot=? AND state IN ('等待進場','模擬持倉','監控中斷','資料不足') LIMIT 1",(trade_slot(current),)).fetchone()
                         if current.get('模擬進場價') is not None and not current.get('資料缺口') and not active:

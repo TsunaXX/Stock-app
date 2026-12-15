@@ -65,6 +65,13 @@ def review(records, day):
             ('計畫', r.get('計畫類型')),
         ):
             groups[field, label or '未提供'].append(pnl)
+        if r.get('市場') == '股票' and r.get('策略') == '當沖':
+            if start:
+                groups['股票時段', '尾盤' if start.hour >= 13 else '午盤' if start.hour == 12 and start.minute >= 30 else '一般'].append(pnl)
+            if mfe is not None and mfe >= .5:
+                groups['股票浮盈達半R', '轉虧' if pnl < 0 else '未轉虧'].append(pnl)
+            if ordinal and ordinal > 1:
+                groups['股票再入', str(int(ordinal)) + '次'].append(pnl)
     details = [{'分類': key, '項目': label, '有效筆數': len(values),
                 '勝率(%)': round(100 * sum(v > 0 for v in values) / len(values), 2),
                 '淨損益': round(sum(values), 2), '每筆平均': round(mean(values), 2)}

@@ -298,7 +298,7 @@ def _stream_payload(api, payload, security_type):
             buffer.append(tick)
             auction = state.get('stock_auction_closes', {}).get(code) if security_type == 'STK' else None
             if auction and auction['time'] == updated_at and auction['price'] == close:
-                auction.update(sequence=sequence, stream=identity)
+                auction.update(sequence=sequence, stream=identity, volumes=tick.get('股票成交量'))
         for requested, target in list(state['aliases'].items()):
             if target == code:
                 state['quotes'][requested] = previous
@@ -21008,8 +21008,34 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
             range_broken = confirmed and side * (entry - close) <= max(get_tick_size(entry), 0.20 * risk) + 1e-9
             range_score = (12 if is_opening_micro else 15) if range_broken else 0
             preview = not range_broken and side * (entry - close) > 0
+    import stock_day
+    clock = str(row.get('_daytrade_data_time') or '')[11:16]
+    side = 1 if is_long else -1
+    proof = stock_day.evidence(row, side) if adaptive else None
+    # A late local breakout can form inside the morning range. Keep the normal
+    # permission, score, chase, execution cost and evidence gates below.
+    if (adaptive and '12:30' <= clock < '13:25' and not range_broken
+            and proof['急勢'] and row.get('_daytrade_confirmation') == direction
+            and row.get('_daytrade_open_confirmed') == True and vwap_aligned):
+        edge = _as_float(row.get('_daytrade_completed_high' if is_long else '_daytrade_completed_low'))
+        extreme = _as_float(row.get('_daytrade_completed_low' if is_long else '_daytrade_completed_high'))
+        if edge and extreme and side * (close - edge) > 0:
+            entry = move_tick(edge, side)
+            stop = move_tick(extreme, -side)
+            risk = side * (entry - stop)
+            objective = round_to_tick(entry + side * risk * 1.5)
+            barrier = opening_high if is_long else opening_low
+            if side * (barrier - entry) > 0:
+                objective = min(objective, barrier) if is_long else max(objective, barrier)
+            if (risk > 0 and 0 <= side * (close - entry) <= .25 * risk + 1e-9
+                    and side * (objective - entry) >= 1.2 * risk - 1e-9):
+                setup = {'kind':'盤中開盤區間型', 'label':'尾盤順勢突破', 'anchor':edge,
+                         'entry':entry, 'stop':stop, 'target':objective}
+                range_broken, range_score, preview = True, 15, False
     minimum_volume_ratio = ((0.7 if aligned and early else 0.8) if is_opening_micro
                             else (0.85 if aligned else 1.0))
+    if adaptive and '12:30' <= clock < '13:25' and proof['急勢'] and recent_ratio is not None and recent_ratio >= 1.5 and volume_ratio is None:
+        local_breakout = True
     if local_breakout or steady_volume:
         volume_score = 12
     elif volume_ratio is None:
@@ -21133,6 +21159,21 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
         missing.append('量')
     if confirmation_missing:
         missing.append('分K')
+    if eligible and adaptive:
+        if len(clock) == 5 and clock[2] == ':' and clock.replace(':','').isdigit():
+            stretch = side * (close - vwap) / atr if atr and atr > 0 else 0
+            objective = (setup or {}).get('target')
+            if not objective and clock >= '12:30':
+                objective = close + side * abs(close - vwap) * 1.5
+            minutes = 805 - int(clock[:2]) * 60 - int(clock[3:])
+            wait = stock_day.wait_reason(clock, proof, stretch, against_ma5 or adverse_market,
+                                         abs(objective - close) if objective else None, minutes)
+            if wait:
+                eligible, preview = False, True
+                rule = '觀察：' + wait
+                missing.append('守價' if minutes > 25 else '尾盤確認')
+            elif clock >= '12:30' and proof['急勢']:
+                rule += '｜順勢放量'
     if guard_reason or row.get('_daytrade_guard_ready') is False or '逆勢延伸' in rule:
         missing.append('守價' if '逆勢延伸' in rule else '確認')
     return {
@@ -22918,11 +22959,11 @@ def get_model_rules_version(stock):
     functions += (model_tracking_samples, strategy_execution_terms, check_plan_execution, entry_economics, executable_entry_band)
     fingerprint = data_version([PROTECTION_POLICY, *([STOCK_PATTERN_RULES] if stock else []), *[inspect.getsource(f) for f in functions]])[:10]
     # The shared sample adapter changed only for stock patterns. Retain the published futures version.
-    if not stock and fingerprint == '2d397f2aeb':
+    if not stock and fingerprint in ('2d397f2aeb', '00a6f6aa0a'):
         fingerprint = '04786be43f'  # Only stock execution gates changed.
     if not stock and fingerprint == '578502e861':
         fingerprint = '8cd2e45492'
-    return MODEL_VERSION + '-exec2-' + fingerprint + ('-rr12' if stock else '')
+    return MODEL_VERSION + '-exec2-' + fingerprint + ('-sd2-rr12' if stock else '')
 
 
 def model_market_open(row, now_value=None):
@@ -23844,6 +23885,8 @@ def model_tracking_samples(rows, stock, mode, direction_choice, config, seconds,
                       '條件快照': {name + '同向': (price > value if direction in ('多頭', '偏多') else price < value)
                                    for name, value in indicators.items() if price is not None and value is not None and name in ('VWAP', '均線')}})
         if stock and mode == '當沖':
+            import stock_day
+            indicators.update(stock_day.evidence(row, 1 if direction == '多頭' else -1))
             indicators['近5分量比'] = _safe_number(row.get('_daytrade_recent_volume_ratio'))
             quote['條件快照']['近5分放量替代'] = '｜近5分放量' in rule
         if quote['休市'] or price is None or not signal_valid or not eligible or direction not in ('多頭','空頭','偏多','偏空') or None in levels.values():
@@ -24102,14 +24145,14 @@ def _model_history_overview(frame):
 def _model_column_config(frame):
     descriptions = {
         '停損淨額差異': '實際模擬淨損益減原訂停損淨損益；負數代表比計畫多虧，兩者均含成本。',
-        '保利價': '微台夜盤五版 0.5R 起嘗試保利，四版 0.7R 減風險、1R 保利。其他股期／指數達 1R 後移動保護。',
+        '保利價': '微台夜盤五版 0.5R 起嘗試保利，四版 0.7R 減風險、1R 保利。股票當沖 SD2 在 0.5R 縮減風險、0.65R 嘗試保本。其餘達 1R 後移動保護。',
         '保利淨額': '選擇權以實際各腿權利金計算的淨損益保護下限（元），不是指數點位。',
-        '保利狀態': '未啟動、保利中、保利出場或資料待確認。',
+        '保利狀態': '未啟動、縮減風險、保利中、保利出場或資料待確認。',
         '初始風險': '進場時固定的 1R；股期／指數為點位距離，選擇權為實際建倉最大風險金額。',
         '初始風險單位': '股期／指數使用點位；選擇權使用實際建倉最大風險金額（元）。',
         '保利最大浮盈(R)': '保利規則使用的最大浮盈倍數；選擇權以各腿扣除費用後的淨浮盈計算。',
         'MFE(R)': '原有標的點位最大浮盈倍數；選擇權的現金保利倍數另見保利最大浮盈(R)。',
-        '保利規則': '短波鎖定4、5 採分段保護，其餘均衡移動達 1R 啟動。',
+        '保利規則': '股票當沖 SD2 和短波鎖定4、5 採分段保護，其餘均衡移動達 1R 啟動。',
         '原始RR': '原計畫目標距離／停損距離；股票當沖兩根同向分 K 確認後最低 1.2，其餘股期當沖 1.3。',
         '淨RR': '發布時依相同成本與雙邊滑價計算的淨報酬／淨風險，至少 1；實際成交再驗證。',
         '計畫可執行性': '按原進場價成交是否通過成本檢查；不代表已成交。',
@@ -24332,7 +24375,7 @@ def render_model_tracking_room():
 - **開始記錄**　登入永豐，開啟股期戰略室自動更新。指數與選擇權請在各自的操作計畫開啟「記錄新交易」。
 - **查交易**　預設查今天。調整「日期區間」，再依來源、版本和商品篩選。展開歷史明細可查進出場時間與原因。
 - **看績效**　完整驗證只計入證據齊全、已確認的平倉交易。缺口參考另列有進出場與損益的缺口交易，合併參考包含兩組。
-- **看保價**　1R 是進場時的風險。微台夜盤五版 0.5R 起嘗試保利，四版 0.7R 減風險、1R 保利。其他策略沿用均衡保利。微台恢復後的參考保價只供查看。
+- **看保價**　1R 是進場時的風險。微台夜盤五版 0.5R 起嘗試保利，四版 0.7R 減風險、1R 保利。股票當沖 SD2 達 0.5R 將風險降至約半 R、0.65R 嘗試保本、1R 保護至少 0.3R、1.3R 起跟隨高點保留 0.7R 回撤。其他策略沿用均衡保利。微台恢復後的參考保價只供查看。
 - **調成本**　「費用設定」套用於新訊號。模型依成交證據估算滑價、手續費與稅費，不會送出券商委託。
         """)
     tracker = get_model_tracker(get_app_secret('gsheet_api_url') or '')
