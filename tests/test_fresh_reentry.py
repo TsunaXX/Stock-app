@@ -204,7 +204,7 @@ def test_published_plan_worker_revalidates_cached_live_metrics(stock):
     config['rules_version']='V1.2-exec2-test'
     captured={};observed=[];refreshes=[]
     class Worker:
-        def configure(self,room,signature,seed,seconds,update,ready,release):
+        def configure(self,room,signature,seed,seconds,update,ready,release,resource=None):
             captured.update(update=update,seed=seed)
         def remove(self,room): pass
     api=object();worker=Worker()

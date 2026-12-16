@@ -14171,7 +14171,8 @@ def merge_stock_preferences(remote, local):
             'kind': payload.get('stock_source_kind', 'legacy'),
             'date': payload.get('stock_source_date', ''),
             'candidates': payload.get('all_candidates', []),
-        } if 'all_candidates' in payload else {})
+        } if 'all_candidates' in payload and (payload.get('all_candidates')
+              or payload.get('stock_source_kind') not in ('', 'legacy') or payload.get('stock_data')) else {})
     source = _newer_timestamped_state(*sources)
     return {'display_settings': settings, 'all_candidates': source.get('candidates', []),
             'stock_source_updated_at': source.get('updated_at', ''),
@@ -14814,6 +14815,10 @@ def _cache_payload_timestamp(payload):
     """Return the stock snapshot timestamp when available, otherwise cache time."""
     if not isinstance(payload, dict):
         return None
+    # A cold-start placeholder must never outrank an actual table or a deliberate clear.
+    if (payload.get('stock_data') == [] and payload.get('stock_source_kind') in ('', 'legacy')
+            and not payload.get('ignored_stocks') and not payload.get('all_candidates')):
+        return None
     value = payload.get('stock_data_updated_at') or payload.get('updated_at')
     try:
         timestamp = pd.Timestamp(value)
@@ -15144,7 +15149,11 @@ def save_data_cache(
             )
         ).strip()
 
-        if not stock_data_updated_at:
+        placeholder = (df_save.empty and not clear_stock_data and not ignored_list and not candidates
+                       and st.session_state.get('_stock_source_kind', 'legacy') != 'none')
+        if placeholder:
+            stock_data_updated_at = ''
+        elif not stock_data_updated_at:
             stock_data_updated_at = (
                 datetime.now(
                     pytz.timezone(
@@ -15200,6 +15209,14 @@ def save_data_cache(
         # Another session may have saved newer queries while this table stayed open.
         with _RUNTIME_FILE_LOCK:
             existing = _read_json_cache_file(STOCK_STRATEGY_CACHE_FILE)
+            if placeholder:
+                for key in ('stock_data', 'stock_data_updated_at', 'ignored_stocks', 'saved_notes',
+                            'cached_notes', 'all_candidates', 'stock_source_kind', 'stock_source_date',
+                            'stock_source_updated_at'):
+                    if key in existing:
+                        local_payload[key] = existing[key]
+                if not existing.get('stock_data') and existing.get('stock_source_kind') != 'none':
+                    local_payload.update(stock_source_kind='legacy', stock_source_updated_at='')
             local_payload['quick_search_state'] = normalize_stock_quick_search_state(
                 _newer_timestamped_state(existing.get('quick_search_state'), local_payload['quick_search_state'])
             )
@@ -15420,9 +15437,9 @@ def load_data_cache(remote_result=None):
             local_payload
             and isinstance(local_payload.get('stock_data'), list)
             and local_timestamp is not None
-            and remote_timestamp is not None
-            and local_timestamp
-            > remote_timestamp
+            and (remote_timestamp is not None and local_timestamp > remote_timestamp
+                 or remote_timestamp is None and remote_payload.get('stock_source_kind') in ('', 'legacy')
+                 and remote_payload.get('stock_data') == [] and local_payload.get('stock_data'))
         ):
             data = local_payload
 
@@ -22770,7 +22787,8 @@ def retain_open_model_positions(api, source, stock=False, futures=False):
             return seed, len(quotes)
 
         worker.configure(room, frozenset(positions), {}, 5, update, lambda: True,
-                         lambda: sync_strategy_stream_scope(api, [], scope), low_priority=True)
+                         lambda: sync_strategy_stream_scope(api, [], scope), low_priority=True,
+                         resource=(scope, id(api)) if source == '股期戰略室' else None)
 
 
 def update_index_held_evidence(tracker, api, state, scope, display_contracts, cursors):
@@ -22966,7 +22984,7 @@ def background_intraday_rows(room, rows, visible_codes=None, strategy_mode='當�
         worker.configure(
             room, signature, selected, seconds, update,
             lambda: window_open(datetime.now(pytz.timezone('Asia/Taipei')), start, end, stock=stock),
-            lambda: sync_strategy_stream_scope(api, [], scope),
+            lambda: sync_strategy_stream_scope(api, [], scope), resource=(scope, id(api)),
         )
         result = worker.result(room)
         if result is None:
@@ -23006,7 +23024,7 @@ def get_model_rules_version(stock):
         fingerprint = '04786be43f'  # Only stock execution gates changed.
     if not stock and fingerprint == '578502e861':
         fingerprint = '8cd2e45492'
-    return MODEL_VERSION + '-exec2-' + fingerprint + ('-sd2-rr12' if stock else '')
+    return MODEL_VERSION + '-exec2-' + fingerprint + ('-sd3-rr12' if stock else '')
 
 
 def model_market_open(row, now_value=None):
@@ -23398,6 +23416,13 @@ def display_trade_plan_levels(rows, column, hints=False):
                 rows.at[i, column] = label + '｜' + plan
 
 
+def stock_status_help(rows):
+    base = "將原條件濃縮為等待、接近、觸發或暫停；原規則仍在明細。"
+    if '_停損提示' in rows:
+        return '  \n'.join([base, *rows['_停損提示'].dropna().astype(str)])
+    return base
+
+
 def apply_model_protection(rows, stock, mode, room=None):
     """Show confirmed model state and price plans without advancing the simulator."""
     if rows.empty or not st.session_state.get('sj_logged_in', False):
@@ -23456,6 +23481,10 @@ def apply_model_protection(rows, stock, mode, room=None):
                     f"{side}·{label}{suffix}｜進 {fmt_price(record['進場價'])}｜停 {fmt_price(record['停損價'])}｜"
                     f"{protection_label(record)} {protection}｜目 {fmt_price(record['目標價'])}"
                 )
+            if (stock and mode == '當沖' and record.get('狀態') == '等待進場'
+                    and '訊號狀態' in rows and isinstance(record.get('停損淨損益'), (int, float))
+                    and record['停損淨損益'] < 0):
+                rows.at[index, '_停損提示'] = f"{key} 原停損估淨損 {abs(record['停損淨損益']):,.0f} 元"
             if entered or record.get('狀態') == '訊號失效':
                 source_time = view.get('結案時間') or record.get('訊號失效時間') or record.get('進場時間') or record.get('來源時間')
                 time_text, sort_time = notice_time(source_time)
@@ -23463,6 +23492,10 @@ def apply_model_protection(rows, stock, mode, room=None):
                 headline = html.escape(f"{name} {state}{suffix}")
                 color = '#ffb74d' if '⚠' in state or record.get('暫定收盤') else '#64b5f6'
                 detail = html.escape(view['狀態說明'])
+                if entered and record.get('狀態') == '模擬持倉' and record.get('資料缺口') and record.get('恢復參考保價') is not None:
+                    from protection_display import protection_label
+                    reference = record['恢復參考保價']
+                    detail += f"｜恢復參考{protection_label(record, reference)} {fmt_price(reference)}（不作成交依據）"
                 def color_pnl(match):
                     amount = _model_notice_amount_text(match[1])
                     pnl_color = '#ff5252' if amount.startswith('+') else '#00c853' if amount.startswith('-') else '#90a4ae'
@@ -24194,7 +24227,7 @@ def _model_history_overview(frame):
 def _model_column_config(frame):
     descriptions = {
         '停損淨額差異': '實際模擬淨損益減原訂停損淨損益；負數代表比計畫多虧，兩者均含成本。',
-        '保利價': '微台夜盤五版 0.5R 起嘗試保利，四版 0.7R 減風險、1R 保利。股票當沖 SD2 在 0.5R 縮減風險、0.65R 嘗試保本。其餘達 1R 後移動保護。',
+        '保利價': '微台夜盤五版 0.5R 起嘗試保利，四版 0.7R 減風險、1R 保利。股票當沖 SD3 在 0.5R 縮減風險，依進場情境於 0.5～0.65R 嘗試保本。其餘達 1R 後移動保護。',
         '保利淨額': '選擇權以實際各腿權利金計算的淨損益保護下限（元），不是指數點位。',
         '保利狀態': '未啟動、縮減風險、保利中、保利出場或資料待確認。',
         '初始風險': '進場時固定的 1R；股期／指數為點位距離，選擇權為實際建倉最大風險金額。',
@@ -24424,7 +24457,7 @@ def render_model_tracking_room():
 - **開始記錄**　登入永豐，開啟股期戰略室自動更新。指數與選擇權請在各自的操作計畫開啟「記錄新交易」。
 - **查交易**　預設查今天。夜盤開盤後可在「日期區間」選「明天（下個開盤日）」，再依來源、版本和商品篩選。展開歷史明細可查進出場時間與原因。
 - **看績效**　完整驗證只計入證據齊全、已確認的平倉交易。缺口參考另列有進出場與損益的缺口交易，合併參考包含兩組。
-- **看保價**　1R 是進場時的風險。微台夜盤五版 0.5R 起嘗試保利，四版 0.7R 減風險、1R 保利。股票當沖 SD2 達 0.5R 將風險降至約半 R、0.65R 嘗試保本、1R 保護至少 0.3R、1.3R 起跟隨高點保留 0.7R 回撤。其他策略沿用均衡保利。微台恢復後的參考保價只供查看。
+- **看保價**　1R 是進場時的風險。微台夜盤五版 0.5R 起嘗試保利，四版 0.7R 減風險、1R 保利。股票當沖 SD3 達 0.5R 減風險，逆勢或 12:30 後 0.5R、一般 0.55R、順勢放量 0.65R 嘗試保本、1R 保護至少 0.3R、1.3R 起跟隨高點保留 0.7R 回撤。其他策略沿用均衡保利。股期與微台恢復後的參考保價只供查看。SD3 進場後 3 分鐘動能偏弱會提醒，5／10 分鐘未守穩時分段檢查出場。
 - **調成本**　「費用設定」套用於新訊號。模型依成交證據估算滑價、手續費與稅費，不會送出券商委託。
         """)
     tracker = get_model_tracker(get_app_secret('gsheet_api_url') or '')
@@ -26224,9 +26257,12 @@ def restore_stock_quick_search():
                 return
             stock_rows = st.session_state.get('stock_data')
             if (isinstance(stock_rows, pd.DataFrame) and stock_rows.empty
-                    and not st.session_state.get('_stock_data_updated_at')
+                    and (not st.session_state.get('_stock_data_updated_at')
+                         or (st.session_state.get('_stock_source_kind') in ('', 'legacy')
+                             and not st.session_state.get('ignored_stocks') and not st.session_state.get('all_candidates')))
                     and st.session_state.get('_stock_source_kind') != 'none'
-                    and isinstance((remote or {}).get('stock_data'), list)):
+                    and isinstance((remote or {}).get('stock_data'), list)
+                    and (remote['stock_data'] or remote.get('stock_source_kind') == 'none')):
                 restore_stock_cache_to_session((remote, None))
                 st.rerun()
                 return
@@ -27600,7 +27636,7 @@ if tab1.open and stock_strategy_tab.open:
                         "建議方向": st.column_config.TextColumn(width=stock_content_width('建議方向', 56, 90), disabled=True, help="系統自動時逐檔判斷；紅色為建議多、綠色為建議空。選擇手動多／空時會標示為手動。"),
                         "方向依據": st.column_config.TextColumn(width=stock_content_width('方向依據', 86), disabled=True, help="當沖優先列出分 K、VWAP、開盤區間與量能；隔日／波段列出日 K 均線、前高前低及 K 棒位置。括號為多空條件分數。"),
                         "風險": st.column_config.TextColumn("處置／注意", width=stock_content_width('風險', 88, full_content=True), disabled=True, help="注意累計 N 次＝近期連續／累計達官方注意標準的次數；「下個開盤日處置」為尚未生效的預告，仍依原進場條件判斷；已生效則顯示「處置中」。"),
-                        "訊號狀態": st.column_config.TextColumn(width=stock_content_width('訊號狀態', 56, full_content=True), disabled=True, help="將原條件濃縮為等待、接近、觸發或暫停；原規則仍在明細。"),
+                        "訊號狀態": st.column_config.TextColumn(width=stock_content_width('訊號狀態', 56, full_content=True), disabled=True, help=stock_status_help(table_display)),
                         "市場一致": st.column_config.TextColumn(width=stock_content_width('市場一致', 56, 120), disabled=True, help="目前方向是否與近月臺指期環境一致；不改變原排序。"),
                         "資料狀態": st.column_config.TextColumn(width=stock_content_width('資料狀態', 56, 150), disabled=True, help="顯示即時、手動／暫存、官方日行情或資料過期。"),
                         "買賣價差": st.column_config.TextColumn(
@@ -28261,7 +28297,7 @@ if tab1.open and stock_strategy_tab.open:
                                 "建議方向": st.column_config.TextColumn(width=indep_content_width('建議方向', 56, 90), disabled=True, help="紅色為建議多、綠色為建議空；手動指定時會顯示手動。"),
                                 "方向依據": st.column_config.TextColumn(width=indep_content_width('方向依據', 86), disabled=True, help="列出本檔採用的分 K／日 K、VWAP 與支撐壓力判斷。"),
                                 "風險": st.column_config.TextColumn("處置／注意", width=indep_content_width('風險', 88, full_content=True), disabled=True, help="注意累計 N 次＝近期連續／累計達官方注意標準的次數；「下個開盤日處置」為尚未生效的預告，仍依原進場條件判斷；已生效則顯示「處置中」。"),
-                                "訊號狀態": st.column_config.TextColumn(width=indep_content_width('訊號狀態', 56, full_content=True), disabled=True),
+                                "訊號狀態": st.column_config.TextColumn(width=indep_content_width('訊號狀態', 56, full_content=True), disabled=True, help=stock_status_help(df_indep)),
                                 "信心分": st.column_config.ProgressColumn("進場信心", min_value=0, max_value=100, format="%d", width=82, help="條件一致度，不是勝率。"),
                                 "信心判讀": st.column_config.TextColumn(width=indep_content_width('信心判讀', 48, 96), disabled=True),
                                 "支撐壓力": st.column_config.TextColumn(width=indep_content_width('支撐壓力', 76), disabled=True),

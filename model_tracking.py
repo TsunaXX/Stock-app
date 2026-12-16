@@ -336,6 +336,14 @@ def trade_display(record):
         status = '待進場' + ('⚠' if gap else '')
         detail = ('進場判定未確認｜成交證據不足' if gap else
                   row.get('最後進場等待原因') or row.get('進場等待原因') or '等待有效進場條件及成交證據')
+    if state != '已平倉' and row.get('計畫來源') == '股期戰略室' and row.get('策略') == '當沖':
+        loss = number(row.get('成交停損淨損益', row.get('停損淨損益')))
+        if loss is not None and loss < 0 and state != '訊號失效':
+            detail += f'｜原停損估淨損 {abs(loss):,.0f} 元'
+        if row.get('進場提醒'):
+            detail += '｜' + row['進場提醒']
+        if row.get('動能偏弱時間'):
+            detail += '｜動能偏弱'
     reference = gap_reference_trade(row)
     category = ('缺口參考' if reference else '完整驗證' if state == '已平倉' and confirmed else
                 '待確認' if state == '已平倉' or row.get('暫定收盤') else '未結案')
@@ -635,7 +643,8 @@ def update_profit_protection(row, price, text, pnl=None):
         slip = row['跳動點'] * row['成本設定']['slippage_ticks']
         # Solve the exact existing fee/tax definition, including adverse exit slippage.
         lo, hi = 0., peak
-        for _ in range(0 if stock_day.enabled(row) and peak < .65 * risk else 40):
+        threshold = row.get('保本門檻R', .65) if stock_day.adaptive_exit(row) else .65
+        for _ in range(0 if stock_day.enabled(row) and peak < threshold * risk else 40):
             distance = (lo + hi) / 2
             result = trade_pnl(row, entry + sign * (distance - slip))
             if result is None:
@@ -649,7 +658,7 @@ def update_profit_protection(row, price, text, pnl=None):
         if wave4.night(row):
             distance = wave4.night_floor(peak, risk, hi, row['跳動點'])
         if stock_day.enabled(row):
-            distance = stock_day.floor_distance(peak, risk, hi)
+            distance = stock_day.floor_distance(peak, risk, hi, threshold)
         candidate = entry + sign * distance
         step = Decimal(str(protection_tick(row, candidate)))
         candidate = float((Decimal(str(candidate)) / step).to_integral_value(rounding=ROUND_CEILING if sign > 0 else ROUND_FLOOR) * step)
@@ -661,7 +670,7 @@ def update_profit_protection(row, price, text, pnl=None):
         row['保利價'] = candidate if old is None else (max(old, candidate) if sign > 0 else min(old, candidate))
         changed = old != row['保利價']
     row['保利狀態'] = '縮減風險' if wave4.enabled(row) and not wave4.night(row) and peak < risk else '保利中'
-    if stock_day.enabled(row) and peak < .65 * risk:
+    if not legs and stock_day.enabled(row) and peak < threshold * risk:
         row['保利狀態'] = '縮減風險'
     if changed:
         row.setdefault('保利啟動時間', text)
@@ -982,6 +991,9 @@ def advance(record, quote):
             if published is not None:
                 row['發布至提醒秒數'] = round((ts - published).total_seconds(), 3)
         row['模擬進場價'], row['進場時間'], row['最新價'] = fill, text, price
+        if stock_day.adaptive_exit(row):
+            row.update(stock_day.fill_context(row, quote, sign, price, text[11:16]))
+            row['成交停損淨損益'] = entry_economics(row, price)['停損淨損益']
         if row.get('識別版本') == 2:
             row['進場觸發時間'] = text
             row['成交證據識別'] = {key: quote.get(key) for key in ('來源時間', '序號', '串流識別', '價格', '權利金證據') if key in quote}
@@ -1039,6 +1051,9 @@ def advance(record, quote):
             stopped, protected = True, False
         if not (stopped or targeted or protected or close_session):
             early = wave4.weakness(row, quote, ts, price, sign)
+    if stock_day.adaptive_exit(row) and not (stopped or targeted or protected or close_session):
+        early = stock_day.weakness(row, quote, ts, stamp(row.get('進場時間')), sign, price,
+                                   stamp(quote.get('進場品質時間')))
     closing_now = bool(stopped or targeted or protected or close_session or early)
     if row.get('短波鎖定'):
         short_wave_observe(row, quote, ts, price, closed=closing_now)
@@ -1064,7 +1079,7 @@ def advance(record, quote):
         row.pop('暫定收盤', None)
         event(row, '已平倉', text)
     elif row.get('保利規則') == PROTECTION_POLICY:
-        if micro and row.get('資料缺口'):
+        if (micro or row.get('計畫來源') == '股期戰略室') and row.get('資料缺口'):
             # Keep the official floor frozen. Only the display projection sees recovered ticks.
             reference = row.get('恢復參考保價', row.get('保利價'))
             shadow = {**row, '資料缺口': False, '事件': [], '保利價': reference,
@@ -1072,6 +1087,7 @@ def advance(record, quote):
             update_profit_protection(shadow, price, text, pnl)
             row['恢復參考浮盈'] = shadow['保利最大浮盈']
             if shadow.get('保利價') is not None and shadow.get('保利更新時間') == text:
+                row['恢復參考時間'] = text
                 row['恢復參考保價'] = shadow['保利價']
         else:
             update_profit_protection(row, price, text, pnl)
@@ -1927,6 +1943,8 @@ class ModelTracker:
                 if not existing and not same_open:
                     self.store(db, row)
                     self.revision += 1
+            entry_quotes = {key: quote for key, quote in quotes.items() if '僅追蹤持倉' not in quote}
+            diagnostics = self.record_diagnostics(db, signals, {**entry_quotes, **preopen}) or {}
             active_rows = []
             for key in quotes:
                 market, product = key.split('|', 1)
@@ -1970,10 +1988,16 @@ class ModelTracker:
                     continue
                 if quote.get('策略') and quote['策略'] != row['策略'] and row.get('模擬進場價') is None:
                     continue
-                if (row.get('計畫來源') == '指數操作計畫' and quote.get('有效')
+                stock_room = row.get('計畫來源') == '股期戰略室'
+                owner_key = row['市場'] + '|' + row['商品鍵']
+                owner = self.leases.get((owner_key, row['交易ID']) if held_ids is not None else owner_key)
+                live_owner = (stock_room and owner and time.monotonic() - owner[0] <= owner[1]
+                              and quote.get('串流識別') and quote.get('序號') is not None)
+                if ((row.get('計畫來源') == '指數操作計畫' or live_owner) and quote.get('有效')
                         and quote.get('交易日') == row['交易日']):
                     # Commit alongside the observed trade, with no new polling or cloud writes.
-                    expires = time.time() + max(30, float(quote.get('更新秒數', 5)) * 3)
+                    expires = time.time() + (owner[1] - (time.monotonic() - owner[0]) if live_owner
+                                             else max(30, float(quote.get('更新秒數', 5)) * 3))
                     db.execute('''INSERT INTO index_monitors VALUES (?,?)
                                   ON CONFLICT(trade_id) DO UPDATE SET expires=excluded.expires
                                   WHERE index_monitors.expires < excluded.expires''', (row['交易ID'], expires))
@@ -2027,9 +2051,11 @@ class ModelTracker:
                         self.health['記錄缺序次數'] = self.health.get('記錄缺序次數',0)+1
                     sample = {**quote, **tick}
                     # A new decision applies from its publication time, never to earlier observed fills.
-                    tick_time = stamp(tick.get('來源時間')) if continuous and updated.get('模擬進場價') is None else None
+                    tick_time = stamp(tick.get('來源時間')) if continuous and (updated.get('模擬進場價') is None or stock_day.adaptive_exit(updated)) else None
                     if tick_time is not None and permission_time <= tick_time < current_time:
                         sample.update({field: permission.get(field) for field in ('進場缺項', '進場品質許可', '進場品質方向', '進場品質時間', '進場型態識別', '指標快照', '進場型態版本')})
+                        if stock_day.adaptive_exit(updated):
+                            sample['市場環境'] = permission.get('市場環境')
                     previous = updated
                     updated = advance(updated, sample)
                     if observe:
@@ -2041,19 +2067,23 @@ class ModelTracker:
                         observe_miss(watch, previous, updated, quote)
                 if observe and watch != before and updated.get('模擬進場價') is None:
                     try:
+                        updated = {**updated, '接近未進場摘要': dict(watch)}
                         db.execute('INSERT OR REPLACE INTO missed_entries VALUES (?,?)',
                                    (row['交易ID'], json.dumps(watch, ensure_ascii=False)))
                     except sqlite3.Error:
                         self.health['觀察異常'] = True
+                snapshot = diagnostics.get(owner_key)
+                if (stock_room and snapshot and snapshot['交易日'] == row['交易日']
+                        and snapshot.get('策略版本') == row.get('策略版本')
+                        and snapshot.get('計畫類型') == row.get('計畫類型')):
+                    updated = {**updated, '盤中診斷摘要': snapshot}
                 if updated != row:
                     if updated.get('短波鎖定') and updated.get('模擬進場價') is not None:
                         occupied.add(lane)
                     self.store(db, updated)
                     self.revision += 1
-            entry_quotes = {key: quote for key, quote in quotes.items() if '僅追蹤持倉' not in quote}
             self.reenter(db, entry_quotes)
             self.replan(db, entry_quotes)
-            self.record_diagnostics(db, signals, {**entry_quotes, **preopen})
         if rejected:
             with self._overload_lock:
                 for identity, marker in rejected.items():
@@ -2068,7 +2098,7 @@ class ModelTracker:
                 if current_time is not None and (previous_time is None or current_time >= previous_time):
                     self.entry_permissions[identity] = {
                         field: quote.get(field) for field in ('進場缺項', '進場品質許可', '進場品質方向', '進場品質時間', '進場型態識別', '指標快照', '進場型態版本',
-                                                           '有效', '交易日', '串流識別', '候選已重估', '候選計畫')}
+                                                           '有效', '交易日', '串流識別', '候選已重估', '候選計畫', '市場環境')}
         return applied_source
 
     def reenter(self, db, quotes):
@@ -2332,6 +2362,7 @@ class ModelTracker:
                     self.revision += 1
 
     def record_diagnostics(self, db, signals, quotes):
+        changed = {}
         for key, quote in quotes.items():
             diagnostic = quote.get('候選診斷')
             if not diagnostic:
@@ -2371,6 +2402,8 @@ class ModelTracker:
                    '來源時間':quote['來源時間'], '狀態識別':status, '狀態變更次數':counts,
                    '候選計畫數':old.get('候選計畫數',0)+bool(diagnostic.get('候選'))}
             if not quote.get('盤前評估'):
+                if row.get('計畫來源') == '股期戰略室':
+                    changed[key] = row
                 evidence = {**diagnostic, '交易日':day, '來源時間':quote['來源時間'],
                             '策略版本':quote.get('策略版本'), '進場許可':row['進場許可']}
                 event_id = hashlib.sha256((day+'|'+scope+'|'+quote['來源時間']+'|'+json.dumps(status,ensure_ascii=False)).encode()).hexdigest()
@@ -2386,6 +2419,8 @@ class ModelTracker:
                             '成交緩衝筆數':sum(len(q.get('成交證據',[])) for q in quotes.values()),
                             '記錄佇列批次':self.queue.qsize(), '檢查時間':datetime.now(TZ).isoformat()})
 
+        return changed
+
     def diagnostics(self, start, end):
         with closing(self.db()) as db:
             return [json.loads(raw[0]) for raw in db.execute('SELECT body FROM model_diagnostics WHERE day>=? AND day<=?',(start,end))]
@@ -2400,8 +2435,12 @@ class ModelTracker:
             for start in range(0, len(ids), 400):
                 batch = ids[start:start+400]
                 query = 'SELECT id,body FROM missed_entries WHERE id IN (' + ','.join('?' * len(batch)) + ')'
-                for key, body in db.execute(query, batch):
-                    r, w = chosen[key], json.loads(body)
+                local = dict(db.execute(query, batch))
+                for key in batch:
+                    r = chosen[key]
+                    w = json.loads(local[key]) if key in local else r.get('接近未進場摘要')
+                    if not isinstance(w, dict) or not w.get('接近時間'):
+                        continue
                     outcome = w.get('結果', '尚無結論')
                     if r.get('資料缺口') or r.get('狀態') in ('監控中斷','資料不足'):
                         outcome = '缺口未確認'
@@ -2422,7 +2461,7 @@ class ModelTracker:
     @staticmethod
     def _index_monitored(db, row):
         # Another tracker may still be consuming this ID, even during cache recreation.
-        return row.get('計畫來源') == '指數操作計畫' and db.execute(
+        return row.get('計畫來源') in ('指數操作計畫', '股期戰略室') and db.execute(
             'SELECT 1 FROM index_monitors WHERE trade_id=? AND expires>?',
             (row['交易ID'], time.time())).fetchone() is not None
 
@@ -2446,9 +2485,9 @@ class ModelTracker:
                 # A watchdog event is not a market print. Preserve the evidence cursor.
                 source = row.get('來源時間')
                 is_index = row.get('計畫來源') == '指數操作計畫'
-                reason = '監控逾時，未收到有效行情更新' if is_index else '監控停止、登入中斷或頁面離開'
+                reason = '監控逾時，未收到有效行情更新' if is_index else '股期監控逾時，未收到更新'
                 event(row, '監控中斷', datetime.now(TZ).isoformat(), reason + '；未確認區間不回填')
-                if is_index and source:
+                if source:
                     row['來源時間'] = source
                 self.store(db,row)
                 self.revision += 1
@@ -2647,6 +2686,14 @@ class ModelTracker:
                         changed_events = current is not None and any(
                             remote_events.get(e.get('事件ID')) != e for e in merged.get('事件', []))
                         self.store(db, merged, dirty=int(changed_events))
+                        summary = merged.get('盤中診斷摘要')
+                        if (isinstance(summary, dict) and summary.get('交易日') == merged.get('交易日')
+                                and summary.get('診斷範圍') and summary.get('來源時間')):
+                            db.execute("""INSERT INTO model_diagnostics VALUES (?,?,?)
+                                        ON CONFLICT(day,scope) DO UPDATE SET body=excluded.body
+                                        WHERE json_extract(model_diagnostics.body,'$.來源時間') < ?""",
+                                       (summary['交易日'], summary['診斷範圍'], json.dumps(summary, ensure_ascii=False),
+                                        summary['來源時間']))
                     if identical and indexed and raw[1]:
                         self.health['免重送'] = self.health.get('免重送', 0) + 1
                     if (identical and indexed and raw[1]) or (row['交易ID'] in sent and current == sent[row['交易ID']] and merged == row):
