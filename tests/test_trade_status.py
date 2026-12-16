@@ -311,3 +311,16 @@ def test_model_dates_match_between_tables_and_excel():
     assert row['交易日'] == '2026/12/05'
     assert row['保利更新時間'] == '2026/12/05 00:01:02'
     book.close()
+
+
+def test_protection_display_labels_and_order():
+    ns = load_app_symbols('display_trade_plan_levels', 'model_protection_text', 'fmt_price')
+    for column in ('進出場預判', '進出場點位'):
+        frame = pd.DataFrame({column: ['多·已進場｜進 74.9｜停 72.8｜🟡防 73.9｜目 78.1']})
+        ns['display_trade_plan_levels'](frame, column)
+        assert frame.at[0, column] == '多·已進場｜進 74.9｜目 78.1｜停 72.8｜🟡防 73.9'
+    show = ns['model_protection_text']
+    assert show(dict(方向='偏多', 模擬進場價=74.9, 保利價=73.9, 保利狀態='縮減風險')) == '🟡防 73.9·縮減風險'
+    for amount, label in ((0, '🔵本'), (125, '🔴保')):
+        assert show(dict(選擇權腿=[{}], 保利淨額=amount, 保利狀態='保利中')).startswith(label + ' 淨額$')
+    assert show(dict(資料缺口=True)) == '保 —·資料待確認'

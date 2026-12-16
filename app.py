@@ -5321,7 +5321,8 @@ def index_plan_protection_card(row):
             status = '歷史缺口｜持倉待確認'
             reference = row.get('恢復參考保價')
             if reference is not None:
-                value = f"參考保 {reference:,.0f}"
+                from protection_display import protection_label
+                value = f"參考{protection_label(row, reference)} {reference:,.0f}"
             else:
                 status += '｜恢復後未達保利條件'
         if row.get('資料缺口') and row.get('模擬進場價') is not None and state != '已平倉':
@@ -8965,7 +8966,7 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
             f"#### 🎯 日線費波撐壓 × 15 分 K 確認 <span style='font-size:15px;color:{position_color};font-weight:700'>　{position_recommendation}</span>",
             unsafe_allow_html=True,
         )
-        st.caption("以微台日線費波支撐／壓力與微台 15 分 K 確認；保＝達1R後移動保利，保留1R回撤，最低保護成本。")
+        st.caption("以微台日線費波支撐／壓力與微台 15 分 K 確認；達 1R 後移動保護，保留 1R 回撤。🟡防＝減損、🔵本＝預估保本、🔴保＝保護獲利。")
         st.info(f"**進場確認：** {plan['trigger']}")
         execution_direction = trade_state.get('execution_direction') or plan.get('direction')
         if main_model and main_model.get('狀態') in ('等待進場', '模擬持倉', '監控中斷', '資料不足'):
@@ -9215,7 +9216,7 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
                     "- **模型估值差**：理論價減保守買進價。負值常反映買賣價差，不代表這筆交易的期望報酬。\n"
                     "- **單買門檻**：一般單買需目標越過損益兩平、目標情境為正、報酬風險比至少 1.25。\n"
                     "- **放寬試單**：機率／價差較不理想但仍符合最低條件時，只顯示小部位試單；不代表一般單買通過。\n"
-                    "- **保利**：實際建倉最大風險金額為 1R；淨浮盈達 1R 啟動，淨額保護下限跟隨最大浮盈保留 1R 回撤，最低為 0 元。\n"
+                    "- **保利**：🔵本為淨額 0 元，🔴保為正淨額。實際建倉最大風險金額為 1R；淨浮盈達 1R 啟動，淨額保護下限跟隨最大浮盈保留 1R 回撤，最低為 0 元。\n"
                     "- 夜盤以最新期貨代替現貨，期現價差可能造成估算誤差。"
                 )
 
@@ -23335,12 +23336,16 @@ def apply_opening_reference(rows, stock, mode, direction_choice='系統自動', 
 
 
 def model_protection_text(row):
+    from protection_display import protection_label
+    label = protection_label(row)
     status = row.get('保利狀態', '未啟動')
     if row.get('資料缺口') or row.get('狀態') in ('資料不足', '監控中斷'):
         status = '資料待確認'
     value = row.get('保利淨額') if row.get('選擇權腿') else row.get('保利價')
     unit = '淨額$' if row.get('選擇權腿') else ''
-    return f"保 {unit}{fmt_price(value) if value is not None else '—'}·{status}"
+    if status == '保利中':
+        status = {'🟡防': '縮減風險', '🔵本': '保本中'}.get(label, status)
+    return f"{label} {unit}{fmt_price(value) if value is not None else '—'}·{status}"
 
 
 def _model_notice_amount_text(value):
@@ -23365,11 +23370,12 @@ def display_trade_plan_levels(rows, column, hints=False):
         levels = {}
         indices = []
         for index, part in enumerate(parts):
-            match = re.fullmatch(r'(保啟|進|目|利|停|損|保)\s*(≈?\s*(?:[\d,.]+|—))', part.strip())
+            match = re.fullmatch(r'(保啟|進|目|利|停|損|保|🟡防|🔵本|🔴保)\s*(≈?\s*(?:[\d,.]+|—))', part.strip())
             if match:
                 tag, price = match.groups()
-                label = '保' if tag == '保啟' else labels[tag]
-                levels[label] = f"{label} {'≈' if tag == '保啟' and price != '—' and not price.startswith('≈') else ''}{price}"
+                label = labels.get(tag, '保')
+                display_tag = tag if tag in ('🟡防', '🔵本', '🔴保') else label
+                levels[label] = f"{display_tag} {'≈' if tag == '保啟' and price != '—' and not price.startswith('≈') else ''}{price}"
                 indices.append(index)
         if not {'進', '目', '停'} <= levels.keys() or len(levels) != len(indices):
             return value
@@ -23444,10 +23450,11 @@ def apply_model_protection(rows, stock, mode, room=None):
                 label = state.replace('（停利）','(利)').replace('（停損）','(損)').replace('（保利）','(保)').replace('（收盤）','(收)')
                 if not entered and record.get('狀態') != '訊號失效' and row.get('_預判僅追蹤') == True:
                     label = '行情待確認·沿用' if '行情待確認' in str(candidate) else '觀望·沿用'
+                from protection_display import protection_label
                 protection = fmt_price(record['保利價']) if record.get('保利價') is not None else '—'
                 rows.at[index, plan_column] = (
                     f"{side}·{label}{suffix}｜進 {fmt_price(record['進場價'])}｜停 {fmt_price(record['停損價'])}｜"
-                    f"保 {protection}｜目 {fmt_price(record['目標價'])}"
+                    f"{protection_label(record)} {protection}｜目 {fmt_price(record['目標價'])}"
                 )
             if entered or record.get('狀態') == '訊號失效':
                 source_time = view.get('結案時間') or record.get('訊號失效時間') or record.get('進場時間') or record.get('來源時間')
@@ -25679,7 +25686,7 @@ def render_futures_strategy_room():
                 '未平倉量': st.column_config.NumberColumn(format='%d', width=content_width('未平倉量', 56, 100), disabled=True),
                 '方向': st.column_config.TextColumn(width=content_width('方向', 48, 86), disabled=True),
                 '支撐壓力': st.column_config.TextColumn(width=content_width('支撐壓力', 80), disabled=True),
-                '進出場點位': st.column_config.TextColumn(width=content_width('進出場點位', 108, full_content=True), disabled=True, help='進＝進場價、目＝目標價、停＝停損價、保＝移動保價。保 ≈ 是預估啟動價。待進場或觸價仍需確認成交，已進場代表模型持倉。⚠ 表示證據待確認。'),
+                '進出場點位': st.column_config.TextColumn(width=content_width('進出場點位', 108, full_content=True), disabled=True, help='進＝進場價、目＝目標價、停＝停損價、🟡防＝減少虧損、🔵本＝預估保本、🔴保＝保護獲利。保 ≈ 是預估啟動價。待進場或觸價仍需確認成交，已進場代表模型持倉。⚠ 表示證據待確認。'),
                 '觸發條件': st.column_config.TextColumn(width=content_width('觸發條件', 72), disabled=True, help='條件成立後才評估進場；未成立時不以預判價直接下單。'),
                 '當日漲停價': st.column_config.NumberColumn(format='%.12g', width=content_width('當日漲停價', 54, 96), disabled=True, help='依期交所漲跌資料反推參考價後估算；實際限制以期交所與券商下單畫面為準。'),
                 '當日跌停價': st.column_config.NumberColumn(format='%.12g', width=content_width('當日跌停價', 54, 96), disabled=True, help='依期交所漲跌資料反推參考價後估算；實際限制以期交所與券商下單畫面為準。'),
@@ -27610,13 +27617,13 @@ if tab1.open and stock_strategy_tab.open:
                             "開盤區間": st.column_config.TextColumn(width=stock_content_width('開盤區間', 80, 150), disabled=True, help="早盤優先顯示即時高低點，替代計畫採前 3／5 根完整 1 分 K；09:15 後固定。候選點位僅供觀察。"),
                             "量能": st.column_config.TextColumn(width=stock_content_width('量能', 52, 96), disabled=True, help="目前累積量相對最近交易日同時段平均量。"),
                             "盤中觸發": st.column_config.TextColumn(width=stock_content_width('盤中觸發', 72), disabled=True, help="僅在盤中條件同時成立時提供觀察提示，不是自動買賣指令。"),
-                            "進出場預判": st.column_config.TextColumn(width=prediction_width, disabled=True, help="進＝進場價、目＝目標價、停＝停損價、保＝移動保價。保 ≈ 是預估啟動價。待進場或觸價仍需確認成交，已進場代表模型持倉。⚠ 表示證據待確認。"),
+                            "進出場預判": st.column_config.TextColumn(width=prediction_width, disabled=True, help="進＝進場價、目＝目標價、停＝停損價、🟡防＝減少虧損、🔵本＝預估保本、🔴保＝保護獲利。保 ≈ 是預估啟動價。待進場或觸價仍需確認成交，已進場代表模型持倉。⚠ 表示證據待確認。"),
                         })
                     else:
                         risk_column_config.update({
                             "乖離": st.column_config.TextColumn(width=stock_content_width('乖離', 52, 96), disabled=True, help="收盤價相對 20 日線的 ATR 距離；數值越大越不宜追價或追空。"),
                             "隔日規則": st.column_config.TextColumn(width=stock_content_width('隔日規則', 72), disabled=True, help="僅在隔日條件成真時才列入評估，不是自動買賣指令。"),
-                            "進出場預判": st.column_config.TextColumn(width=prediction_width, disabled=True, help="進＝進場價、目＝目標價、停＝停損價、保＝移動保價。保 ≈ 是預估啟動價。待進場或觸價仍需確認成交，已進場代表模型持倉。⚠ 表示證據待確認。"),
+                            "進出場預判": st.column_config.TextColumn(width=prediction_width, disabled=True, help="進＝進場價、目＝目標價、停＝停損價、🟡防＝減少虧損、🔵本＝預估保本、🔴保＝保護獲利。保 ≈ 是預估啟動價。待進場或觸價仍需確認成交，已進場代表模型持倉。⚠ 表示證據待確認。"),
                         })
 
                 stock_table_signature = abs(hash((
