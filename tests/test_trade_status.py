@@ -316,11 +316,12 @@ def test_model_dates_match_between_tables_and_excel():
 def test_protection_display_labels_and_order():
     ns = load_app_symbols('display_trade_plan_levels', 'model_protection_text', 'fmt_price')
     for column in ('進出場預判', '進出場點位'):
-        frame = pd.DataFrame({column: ['多·已進場｜進 74.9｜停 72.8｜🟡防 73.9｜目 78.1']})
+        stages = ('防 73.9', '本 75.4', '保 76.5')
+        frame = pd.DataFrame({column: [f'多·已進場｜進 74.9｜停 72.8｜{stage}｜目 78.1' for stage in stages]})
         ns['display_trade_plan_levels'](frame, column)
-        assert frame.at[0, column] == '多·已進場｜進 74.9｜目 78.1｜停 72.8｜🟡防 73.9'
+        assert frame[column].tolist() == [f'多·已進場｜進 74.9｜目 78.1｜停 72.8｜{stage}' for stage in stages]
     show = ns['model_protection_text']
-    assert show(dict(方向='偏多', 模擬進場價=74.9, 保利價=73.9, 保利狀態='縮減風險')) == '🟡防 73.9·縮減風險'
-    for amount, label in ((0, '🔵本'), (125, '🔴保')):
+    assert show(dict(方向='偏多', 模擬進場價=74.9, 保利價=73.9, 保利狀態='縮減風險')) == '防 73.9·縮減風險'
+    for amount, label in ((0, '本'), (125, '保')):
         assert show(dict(選擇權腿=[{}], 保利淨額=amount, 保利狀態='保利中')).startswith(label + ' 淨額$')
     assert show(dict(資料缺口=True)) == '保 —·資料待確認'

@@ -21,7 +21,7 @@ def test_staged_stock_protection(sign):
         floor = sign * (row["保利價"] - fill)
         assert floor >= (-0.5, 0, 0.3, 0.69)[i - 1] * risk - 1e-6
         assert row["保利狀態"] == ("縮減風險" if i == 1 else "保利中")
-        assert protection_label(row) == ('🟡防', '🔵本', '🔴保', '🔴保')[i-1]
+        assert protection_label(row) == ('防', '本', '保', '保')[i-1]
         if i == 1:
             assert row["事件"][-1]["保利價"] == row["保利價"]
             assert advance(row, quote(row["保利價"], 2))["出場原因"] == "停損"
