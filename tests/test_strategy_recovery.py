@@ -148,7 +148,7 @@ def test_model_only_background_follows_published_plan_without_market_polling():
     rows['進出場預判'] = '進 100.5｜停 95｜目 110'
     captured, submissions = {}, []
     class Worker:
-        def configure(self, room, signature, seed, seconds, update, ready, release):
+        def configure(self, room, signature, seed, seconds, update, ready, release, resource=None):
             captured.update(room=room, seed=seed, update=update, release=release)
         def remove(self, room):
             captured['removed'] = room

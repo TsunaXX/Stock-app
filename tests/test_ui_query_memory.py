@@ -169,7 +169,9 @@ def test_stale_session_save_preserves_newer_local_query_edit(tmp_path):
                           '_newer_timestamped_state')
     path = tmp_path / 'stock.json'
     newer = {'main':['1815 富喬'], 'independent':[], 'updated_at':'2026-10-14T10:00:00+08:00'}
-    path.write_text(json.dumps({'quick_search_state':newer, 'postclose_sync_pending':True}))
+    snapshot = dict(stock_data=[{'代號':'2468'}], stock_data_updated_at='2026-10-14T08:56:35+08:00',
+                    stock_source_kind='official', all_candidates=[['2468','華經']])
+    path.write_text(json.dumps({**snapshot, 'quick_search_state':newer, 'postclose_sync_pending':True}))
     ns.update(st=SimpleNamespace(session_state={'_stock_quick_search_state':
                   {'main':[], 'independent':[], 'updated_at':'2026-10-14T09:00:00+08:00'}}),
               STOCK_STRATEGY_CACHE_FILE=path, _RUNTIME_FILE_LOCK=threading.RLock(),
@@ -178,7 +180,10 @@ def test_stale_session_save_preserves_newer_local_query_edit(tmp_path):
               _read_json_cache_file=lambda p:json.loads(p.read_text()),
               _write_json_atomic=lambda p,d,**kw:p.write_text(json.dumps(d)))
     assert ns['save_data_cache'](pd.DataFrame(),set(),sync_cloud=False)
-    assert json.loads(path.read_text())['quick_search_state'] == newer
+    saved = json.loads(path.read_text())
+    assert saved['quick_search_state'] == newer
+    assert all(saved[field] == value for field, value in snapshot.items())
+    assert not ns['st'].session_state.get('_stock_data_updated_at')
 
 
 def test_restore_does_not_write_remote_before_merging_queries():

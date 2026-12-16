@@ -7,12 +7,52 @@ def enabled(row):
     return (
         row.get("市場") == "股票"
         and row.get("策略") == "當沖"
-        and "-sd2-" in str(row.get("策略版本", ""))
+        and any(tag in str(row.get("策略版本", "")) for tag in ("-sd2-", "-sd3-"))
     )
 
 
-def floor_distance(peak, risk, cost):
-    if peak < 0.65 * risk:
+def adaptive_exit(row):
+    return "-sd3-" in str(row.get("策略版本", "")) and enabled(row)
+
+
+def fill_context(row, quote, sign, price, clock):
+    indicators = quote.get("指標快照") or {}
+    volume = indicators.get("近5分量比")
+    bias = str(quote.get("市場環境") or row.get("市場環境"))
+    aligned = ("多" if sign > 0 else "空") in bias
+    adverse = ("空" if sign > 0 else "多") in bias
+    strong = aligned and volume is not None and volume >= 1.5
+    threshold = .5 if adverse or clock >= "12:30" else .65 if strong else .55
+    vwap = indicators.get("VWAP")
+    extended = (vwap and vwap > 0 and sign * (price - vwap) / vwap >= .03
+                and volume is not None and volume < .8)
+    return {"保本門檻R": threshold, "成交時指標": dict(indicators),
+            "成交市場環境": bias, "進場提醒": "量弱遠離均價，留意回測" if extended else ""}
+
+
+def weakness(row, quote, ts, entered, sign, price, decision):
+    if entered is None or row.get("資料缺口") or ts.date() != entered.date():
+        return ""
+    seconds = (ts - entered).total_seconds()
+    if seconds < 180:
+        return ""
+    peak = row["MFE(R)"]
+    if peak < .15:
+        row.setdefault("動能偏弱時間", ts.isoformat())
+    if seconds < 300 or sign * (price - row["進場價"]) >= 0:
+        return ""
+    if peak < .25:
+        return "突破未守穩"
+    if seconds >= 600 and peak < .30 and decision and 0 <= (ts - decision).total_seconds() <= 30:
+        data = quote.get("指標快照") or {}
+        if any(level and level > 0 and sign * (price - level) < 0
+               for level in (data.get("VWAP"), data.get("均線"))):
+            return "動能反轉"
+    return ""
+
+
+def floor_distance(peak, risk, cost, threshold=.65):
+    if peak < threshold * risk:
         return -0.5 * risk
     if peak < risk:
         return cost
