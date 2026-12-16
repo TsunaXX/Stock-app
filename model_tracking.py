@@ -342,7 +342,7 @@ def trade_display(record):
             detail += f'｜原停損估淨損 {abs(loss):,.0f} 元'
         if row.get('進場提醒'):
             detail += '｜' + row['進場提醒']
-        if row.get('動能偏弱時間'):
+        if row.get('動能偏弱時間') and (number(row.get('MFE(R)')) or 0) < .15:
             detail += '｜動能偏弱'
     reference = gap_reference_trade(row)
     category = ('缺口參考' if reference else '完整驗證' if state == '已平倉' and confirmed else
