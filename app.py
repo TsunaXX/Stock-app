@@ -5000,9 +5000,12 @@ def calculate_hourly_index_plan(data, daily_plan):
     return result
 
 
-def render_hourly_index_plan(hourly, live_price, fresh, daily_atr, quantity):
+def render_hourly_index_plan(hourly, live_price, fresh, daily_atr, quantity, model=None):
     st.divider()
     st.markdown('#### 🕐 日線費波撐壓 × 60 分 K 趨勢')
+    if model and model.get('狀態') in ('等待進場', '模擬持倉', '監控中斷', '資料不足'):
+        st.caption(f"60 分 K 模型｜{model['方向']}｜{model['狀態']}｜進 {model['進場價']:,.0f}"
+                   f"｜目 {model['目標價']:,.0f}｜停 {model['停損價']:,.0f}｜{model_protection_text(model)}")
     if not hourly:
         st.info('等待完整 60 分 K，資料就緒後顯示點位。')
         return
@@ -8226,6 +8229,31 @@ def index_operation_model_specs(snapshot, quantity, profile, cost_settings=None,
     return specs
 
 
+def index_timeframe_specs(snapshot, quantity, profile, costs, version):
+    """Keep the fingerprint of existing 5/15-minute models unchanged."""
+    specs = index_operation_model_specs(snapshot, quantity, profile, costs, version)
+    hour = snapshot.get('hourly') or {}
+    live = snapshot.get('live_snapshot') or {}
+    if (not snapshot.get('fresh') or not snapshot.get('plan') or not hour.get('entry')
+            or not str(live.get('contract_code', '')).startswith('TMF')):
+        return specs
+    # A fresh quote cannot make an expired completed candle valid.
+    end = pd.Timestamp(hour['source_time'])
+    now = pd.Timestamp(datetime.now(pytz.timezone('Asia/Taipei')))
+    if end.tzinfo is None:
+        end = end.tz_localize('Asia/Taipei')
+    if not timedelta(0) <= now - end < timedelta(hours=1):
+        return specs
+    spec = operation_model_spec(
+        '指數操作計畫', '日線／60分K', live, hour['direction'],
+        hour['entry'], hour['stop'], hour['target'], True, quantity, profile,
+        {'EMA5': float(hour['ema']), '完成K': end.isoformat()},
+        '日線費波撐壓與完成 60 分 K 高低點突破', cost_settings=costs, version=version + '-H1')
+    if spec and not entry_economics(spec, spec['進場價'])['未建立原因']:
+        specs.append(spec)
+    return specs
+
+
 SHORT_WAVE_REVERSAL_ATR = .2
 
 
@@ -8436,7 +8464,7 @@ def index_operation_snapshot(seed_data, seconds, *, is_visible=True):
             if previous.get('plan'):
                 raise RuntimeError('index plan unavailable')
             return snapshot, 0
-        specs = index_operation_model_specs(snapshot, quantity, profile, costs, version)
+        specs = index_timeframe_specs(snapshot, quantity, profile, costs, version)
         snapshot['model_specs'] = specs
         snapshot['short_wave_lifecycle'] = True
         if recording.is_set():
@@ -8599,7 +8627,9 @@ def render_short_wave_status(summary, snapshot, current):
         with st.expander('最近三筆短波模型交易'):
             st.dataframe(pd.DataFrame([{
                 '計畫': (row.get('原始計畫ID') or '')[:10], '方向': row['方向'],
-                '進場時間': _model_time_text(row.get('進場時間')), '模擬進場': row.get('模擬進場價'),
+                '進場時間': _model_time_text(row.get('進場時間')),
+                '出場時間': (_model_time_text(row.get('結案時間')) or '—') if row.get('模擬出場價') is not None else '—',
+                '模擬進場': row.get('模擬進場價'),
                 '模擬出場': row.get('模擬出場價'), '狀態': row.get('出場原因') or row['狀態'],
                 '缺口': bool(row.get('資料缺口')),
             } for row in summary['recent']]), hide_index=True, width='stretch')
@@ -8723,7 +8753,7 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
             key="trade_plan_position_count",
             help="依所選微台口數估算各區塊的最大風險及預估收益。每口每點 10 元，未扣費稅及滑價。",
         )
-        kinds = ('短波5分K', '日線／15分K')
+        kinds = ('短波5分K', '日線／15分K', '日線／60分K')
         model_keys = [f"{live_snapshot['contract_code']}|{kind}" for kind in kinds] if live_snapshot else []
         lifecycle = snapshot.get('short_wave_lifecycle')
         short_summary = {}
@@ -8861,7 +8891,7 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
             f"""<div style='border-left:5px solid {plan['action_color']};background:#151a22;padding:14px 18px;border-radius:7px;margin-bottom:12px'>
             <div style='font-size:14px;color:#b7c0cc'>{plan['market_label']}</div>
             <div style='font-size:15px;font-weight:700;color:{direction_color};margin-top:3px'>趨勢背景：{display_direction}</div>
-            <div style='font-size:21px;font-weight:800;color:{trade_state['color']};margin-top:3px'>{trade_state['stage']}｜{trade_state['permission']}</div>
+            <div style='font-size:21px;font-weight:800;color:{trade_state['color']};margin-top:3px'>{'短線轉強' if trade_state['stage'] == '空方快速升溫' else trade_state['stage']}｜{trade_state['permission']}</div>
             <div style='font-size:14px;color:#dfe6e9;margin-top:4px'>{plan['alignment_note']}</div>
             </div>""", unsafe_allow_html=True
         )
@@ -9044,7 +9074,7 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
         st.caption("｜".join(signal_details))
 
         render_hourly_index_plan(snapshot.get('hourly'), live_price, snapshot.get('fresh', False),
-                                 plan['atr'], position_count)
+                                 plan['atr'], position_count, protection.get(model_keys[2]) if model_keys else None)
 
     else:
         option_mode_choices = [
@@ -24332,7 +24362,7 @@ def _model_column_config(frame):
         '顯示訊息': '清楚說明進場／出場及失效原因；原原因、事件 ID 及歷史證據保留。',
         '資料缺口原因': '已確認中斷與缺漏的原因，不能藉重新同步清除。',
         '事件數': '事件發生次數；重複診斷區間的次數也納入，完整內容可匯出。',
-        '計畫類型': '股票／期貨當沖或波段、日線／15分K、短波5分K、選擇權組合。',
+        '計畫類型': '股票／期貨當沖或波段、日線／15分K、日線／60分K、短波5分K、選擇權組合。',
         '原始計畫ID': '同一來源、類型、策略版本及契約組合的計畫識別。',
         '交易執行ID': '每一次進場的識別；以原始計畫及前一筆執行形成跨裝置一致的鏈。',
         '進場次數': '同一原始計畫的第幾次進場，雲端會驗證前一筆及次數。',
