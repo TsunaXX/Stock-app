@@ -137,3 +137,20 @@ def test_early_notice_once_before_entry(sign):
         ns['render_short_wave_status']({}, {'fresh': True, 'live_price': 40000-sign*delta}, row)
     assert len(messages) == 1 and '追至' in messages[0] and '等確認' in messages[0]
     assert not row.get('提醒觸發時間')
+
+
+@pytest.mark.parametrize('sign', [1, -1])
+@pytest.mark.parametrize('kind', policy.KINDS)
+def test_fading_print_waits_but_advancing_breakout_is_immediate(sign, kind):
+    spec = plan(kind, sign, aligned=True)
+    row = step(new_trade(spec), 1, 40000+sign*30)
+    assert not row.get('模擬進場價')
+    row = step(row, 2, 40000+sign*2)
+    if kind == policy.KINDS[0]:
+        assert row['最後進場等待原因'] == '等回測'  # 0.25R chase lock still takes precedence.
+        assert not step(row, 3, 40000+sign*3).get('模擬進場價')
+    else:
+        assert row['最後進場等待原因'] == '等止穩'
+        assert step(row, 3, 40000+sign*3).get('模擬進場價')
+    row = step(new_trade(spec), 1, 40000-sign)
+    assert step(row, 2, 40000+sign).get('模擬進場價')

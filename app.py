@@ -8613,6 +8613,8 @@ def render_short_wave_status(summary, snapshot, current):
                 if price is not None and not permission and 0 < delta * (-1 if side == '多' else 1) <= max(
                         1, abs(current['進場價'] - current['停損價']) * .1):
                     warning = '接近計畫價，等確認'
+                if current.get('最後進場等待原因') == '等止穩':
+                    detail = '｜等止穩'
                 if price is not None and not permission and current.get('追價界線') is not None:
                     remaining = (current['追價界線'] - price) * (1 if side == '多' else -1)
                     if delta * (1 if side == '多' else -1) < 0:
@@ -8691,14 +8693,21 @@ def render_index_entry_alert(snapshot, protection):
         sign = 1 if direction == '偏多' else -1
         if row.get('狀態') == '訊號失效' and (spec.get('條件快照') or {}).get('指數規則'):
             continue
-        if (spec.get('條件快照') or {}).get('逆勢') or row.get('逆勢確認'):
+        ctx = spec.get('條件快照') or {}
+        guarded = ctx.get('逆勢') or row.get('逆勢確認')
+        if (ctx.get('指數規則') or {}).get('revision', 0) >= 2:
+            if row and (row.get('狀態') != '等待進場' or row.get('方向') != direction or row.get('資料缺口')
+                        or row.get('最後進場等待原因') == '等止穩'):
+                continue
+            guarded = guarded or ctx.get('延伸') or (row.get('條件快照') or {}).get('延伸') or row.get('連敗重驗') is not None
+        if guarded:
             if (row.get('逆勢確認') or {}).get('階段') != '已守價':
                 continue
         ready = (spec['進場許可'] and sign * (price - levels['進場價']) >= 0
                  and sign * (levels['目標價'] - price) > 0
                  and not entry_quality_reason(levels, price))
         old = previous.get(kind, {})
-        identity = (spec['代碼'], direction)
+        identity = (spec['代碼'], direction, row.get('原始計畫ID'))
         last = old.get('notified', float('-inf')) if old.get('identity') == identity else float('-inf')
         if ready:
             message = f"微台{kind}｜{'多' if direction == '偏多' else '空'}可進場 {price:,.0f}"
@@ -24397,7 +24406,7 @@ def _model_history_overview(frame):
 def _model_column_config(frame):
     descriptions = {
         '停損淨額差異': '實際模擬淨損益減原訂停損淨損益；負數代表比計畫多虧，兩者均含成本。',
-        '保利價': '微台短波夜盤一般 0.5R、IG1 共振 0.75R 起嘗試保利，四版 0.7R 減風險、1R 保利。股票當沖 SD3／SD4 在 0.5R 縮減風險，依進場情境於 0.5～0.65R 嘗試保本。其餘達 1R 後移動保護。',
+        '保利價': '微台 IG2 非共振 0.45R 嘗試護本、夜盤短波共振 0.75R 起嘗試保利，舊倉沿用發布版本。股票當沖 SD3／SD4 在 0.5R 縮減風險，依進場情境於 0.5～0.65R 嘗試保本。其餘達 1R 後移動保護。',
         '保利淨額': '選擇權以實際各腿權利金計算的淨損益保護下限（元），不是指數點位。',
         '保利狀態': '未啟動、縮減風險、保利中、保利出場或資料待確認。',
         '初始風險': '進場時固定的 1R；股期／指數為點位距離，選擇權為實際建倉最大風險金額。',
@@ -24627,7 +24636,7 @@ def render_model_tracking_room():
 - **開始記錄**　登入永豐，開啟股期戰略室自動更新。指數與選擇權請在各自的操作計畫開啟「記錄新交易」。
 - **查交易**　預設查今天。夜盤開盤後可在「日期區間」選「明天（下個開盤日）」，再依來源、版本和商品篩選。展開歷史明細可查進出場時間與原因。
 - **看績效**　完整驗證只計入證據齊全、已確認的平倉交易。缺口參考另列有進出場與損益的缺口交易，合併參考包含兩組。
-- **看保價**　1R 是進場時的風險。微台短波夜盤一般 0.5R、IG1 共振 0.75R 起嘗試保利，四版 0.7R 減風險、1R 保利。股票當沖 SD3／SD4 達 0.5R 減風險，逆勢或 12:30 後 0.5R、一般 0.55R、順勢放量 0.65R 嘗試保本、1R 保護至少 0.3R、1.3R 起跟隨高點保留 0.7R 回撤。其他策略沿用均衡保利。股期與微台恢復後的參考保價只供查看。SD3／SD4 進場後 3 分鐘動能偏弱會提醒，5／10 分鐘未守穩時分段檢查出場。
+- **看保價**　1R 是進場時的風險。微台 IG2 非共振 0.45R 嘗試護本、夜盤短波共振 0.75R 起嘗試保利，舊倉沿用發布版本。股票當沖 SD3／SD4 達 0.5R 減風險，逆勢或 12:30 後 0.5R、一般 0.55R、順勢放量 0.65R 嘗試保本、1R 保護至少 0.3R、1.3R 起跟隨高點保留 0.7R 回撤。其他策略沿用均衡保利。股期與微台恢復後的參考保價只供查看。SD3／SD4 進場後 3 分鐘動能偏弱會提醒，5／10 分鐘未守穩時分段檢查出場。
 - **調成本**　「費用設定」套用於新訊號。模型依成交證據估算滑價、手續費與稅費，不會送出券商委託。
         """)
     tracker = get_model_tracker(get_app_secret('gsheet_api_url') or '')

@@ -94,6 +94,16 @@ def confirm(row, quote, ts, delta, tick):
     stressed = (adaptive_guard and row.get('連敗重驗') is not None
                 and ts <= datetime.fromisoformat(row['連敗截止']))
     required = extended or stressed
+    if adaptive_guard and not (required or reverse or row.get('逆勢確認')):
+        # Preserve the first advancing breakout. A fading touch from above/below
+        # must first stop retreating before it can authorize an entry.
+        prior = row.pop('突破前距離', None)
+        seq, stream = quote.get('序號'), quote.get('串流識別')
+        if stream and seq is not None and quote.get('進場許可'):
+            row['突破前距離'] = [stream, seq, delta]
+            if prior and prior[:2] == [stream, seq-1] and 0 <= delta < prior[2]:
+                return '等止穩'
+        return ''
     if not required and not reverse and live.get('趨勢共振') and not (adaptive_guard and row.get('逆勢確認')):
         row.pop('逆勢確認', None)
         return ''
@@ -116,7 +126,7 @@ def confirm(row, quote, ts, delta, tick):
     proof.update(串流=stream, 序號=seq)
     stage = proof['階段']
     if stressed and not (reverse or extended) and stage in ('等突破', '等回測') and delta >= tick and delta > row['連敗重驗']:
-        proof.update(階段='等守價', 時間=ts.isoformat(), 收復距離=delta)
+        proof.update(階段='等守價', 時間=ts.isoformat(), 收復距離=delta, 新突破=True)
         return '等守價'
     if stage == '等突破' and delta >= tick:
         proof['階段'] = '等回測'
@@ -129,6 +139,9 @@ def confirm(row, quote, ts, delta, tick):
             proof.update(階段='等守價', 時間=ts.isoformat(), 收復距離=delta)
         elif adaptive_guard and delta < proof.get('收復距離', tick) + (tick if reverse else 0):
             # A retreat is not follow-through. Require another advancing print against the prior trend.
+            if stressed and delta <= row['連敗重驗'] and proof.get('新突破'):
+                proof.update(階段='等回測')
+                return '等回測'
             proof.update(時間=ts.isoformat(), 收復距離=delta)
             return '等守價'
         else:

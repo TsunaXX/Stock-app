@@ -923,6 +923,7 @@ def advance(record, quote):
         row['最新價'] = price
         if quote.get('暫停記錄新交易'):
             row.pop('逆勢確認', None)
+            row.pop('突破前距離', None)
             row.pop('夜盤突破證據', None)
             row['來源時間'] = text
             return row
