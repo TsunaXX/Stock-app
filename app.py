@@ -16537,7 +16537,7 @@ def render_stock_strategy_explanation():
     with st.expander("📖 股票戰略室說明", expanded=False):
         st.markdown("""
 - **選股**　用週轉率排行、CSV 或快速查詢加入股票，選好模式後按「執行分析」。
-- **看訊號**　先看方向和訊號狀態。盤前點位供開盤參考，盤中再看成交、VWAP 和量能。逆勢突破離均價較遠時，多單等回測守穩，空單等反彈遇壓。
+- **看訊號**　先看方向和訊號狀態。盤前點位供開盤參考，盤中再看成交、VWAP 和量能。逆勢突破先等守價。待進場滿 12 分鐘重估，停損後等新突破與量能恢復。
 - **看風險**　信心分表示條件一致程度。「下個開盤日處置」是預告，「未查核」表示官方名單尚未齊全。
 - **追蹤**　登入永豐後，在「選股條件與進場信心設定」開啟主表自動更新。
 - **報價**　重抓日 K、更新盤中條件或更新注意／處置名單時，會一併更新可取得的即時報價。只看價格可按「即時更新最新成交價」。
@@ -21103,8 +21103,30 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
         and ((proof['回測守穩'] and volume_ratio >= .65 and recent_ratio >= 1.0)
              or (volume_ratio >= .55 and recent_ratio >= 1.25))
     )
+    # Beyond the opening range, replace only a spent breakout, never a live fill.
+    restart = False
+    if (aligned and '09:15' <= clock < '12:30' and opening_phase == '開盤區間完成'
+            and not adverse_market and not guard_reason and row.get('_daytrade_guard_ready') == True
+            and not row.get('_data_stale', False) and proof['新突破']
+            and setup is not None and (not setup.get('entry') or setup.get('kind') in ('趨勢突破型', '盤中開盤區間型'))
+            and opening_high > opening_low
+            and volume_ratio is not None and volume_ratio >= .65
+            and recent_ratio is not None and recent_ratio >= 1.0):
+        boundary = breakout_high if is_long else breakout_low
+        prior_entry = move_tick(boundary, side)
+        prior_risk = max(2 * get_tick_size(prior_entry), side * (prior_entry - vwap))
+        if setup.get('kind') == '盤中開盤區間型':
+            prior_entry = setup['entry']
+            prior_risk = abs(prior_entry - setup['stop'])
+        atr14 = _as_float(row.get('_risk_atr14'))
+        hi = _as_float(row.get('_daytrade_completed_high'))
+        lo = _as_float(row.get('_daytrade_completed_low'))
+        compact = (hi and lo and atr14 and 0 < hi - lo <= .35 * atr14
+                   and recent_ratio >= 1.25 and side * ((lo if is_long else hi) - boundary) >= 0)
+        restart = (side * (close - prior_entry) > .25 * prior_risk + 1e-9
+                   and (proof['回測守穩'] or bool(compact)))
     late_break = adaptive and '12:30' <= clock < '13:25' and proof['急勢']
-    if ((intraday_break or late_break) and not range_broken
+    if ((restart or ((intraday_break or late_break) and not range_broken))
             and row.get('_daytrade_confirmation') == direction
             and row.get('_daytrade_open_confirmed') == True and vwap_aligned):
         edge = _as_float(row.get('_daytrade_completed_high' if is_long else '_daytrade_completed_low'))
@@ -21122,7 +21144,9 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
             if (risk > 0 and 0 <= side * (close - entry) <= .25 * risk + 1e-9
                     and side * (objective - entry) >= 1.2 * risk - 1e-9):
                 label = '盤中順勢突破' if intraday_break else '尾盤順勢突破'
-                if intraday_break and volume_ratio < .85 and not local_breakout:
+                if restart:
+                    label = '回測續攻' if proof['回測守穩'] else '整理再突破'
+                if (intraday_break or restart) and volume_ratio < .85 and not local_breakout:
                     steady_volume = True
                 setup = {'kind':'盤中開盤區間型', 'label':label, 'anchor':edge,
                          'entry':entry, 'stop':stop, 'target':objective}
@@ -21228,6 +21252,7 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
     breakout = not setup or setup.get('kind') in ('趨勢突破型', '盤中開盤區間型', '整理區間突破型')
     atr = _as_float(row.get('_risk_atr14'))
     edge = (setup or {}).get('anchor', breakout_high if is_long else breakout_low)
+    held = False
     if adverse_market and breakout and atr and atr > 0 and side * (edge - vwap) >= 0.35 * atr:
         first = _as_float(row.get('_daytrade_completed_first'))
         second = _as_float(row.get('_daytrade_completed_second'))
@@ -21239,6 +21264,9 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
         if not held and (eligible or preview):
             eligible = False
             rule = '觀察：逆勢延伸突破，等待回測守穩' if is_long else '觀察：逆勢延伸跌破，等待反測遇壓'
+    if adaptive and adverse_market and breakout and eligible and not (held or proof['回測守穩']):
+        eligible, preview = False, True
+        rule = '觀察：逆勢等守價'
     data_source = str(row.get('_daytrade_source', '—'))
     missing = []
     if not vwap_aligned:
@@ -21266,8 +21294,8 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
                 missing.append('守價' if minutes > 25 else '尾盤確認')
             elif clock >= '12:30' and proof['急勢']:
                 rule += '｜順勢放量'
-    if guard_reason or row.get('_daytrade_guard_ready') is False or '逆勢延伸' in rule:
-        missing.append('守價' if '逆勢延伸' in rule else '確認')
+    if guard_reason or row.get('_daytrade_guard_ready') is False or '逆勢' in rule:
+        missing.append('守價' if '逆勢' in rule else '確認')
     return {
         'score': score, 'rule': rule, 'eligible': eligible, 'stock_setup': setup,
         'preview_only': preview, 'missing': missing,
@@ -23060,7 +23088,7 @@ def get_model_rules_version(stock):
         fingerprint = '04786be43f'  # Only stock execution gates changed.
     if not stock and fingerprint == '578502e861':
         fingerprint = '8cd2e45492'
-    return MODEL_VERSION + '-exec2-' + fingerprint + ('-sd3-rr12' if stock else '')
+    return MODEL_VERSION + '-exec2-' + fingerprint + ('-sd4-rr12' if stock else '')
 
 
 def model_market_open(row, now_value=None):
@@ -23584,7 +23612,7 @@ def apply_model_protection(rows, stock, mode, room=None):
             levels = parse_trade_plan_numbers(candidate)
             direction = row.get('_系統方向') if stock else row.get('方向')
             side = '多' if direction in ('多頭','偏多') else ('空' if direction in ('空頭','偏空') else '')
-            pattern_label = next((label for label in ('盤中順勢突破', '盤中回測再啟動', '開盤區間替代', '回測', '區間', '跳空延續', '跳空回測', '缺口回補')
+            pattern_label = next((label for label in ('回測續攻', '整理再突破', '盤中順勢突破', '盤中回測再啟動', '開盤區間替代', '回測', '區間', '跳空延續', '跳空回測', '缺口回補')
                                   if re.search(r'(?:^|｜)' + re.escape(label) + r'｜', probe)),
                                  '突破' if isinstance(row.get('_stock_daily_pattern'), dict) else '') if stock and mode == '當沖' else ''
             title = '·'.join(part for part in (side, pattern_label, '待進場') if part)
@@ -24281,14 +24309,14 @@ def _model_history_overview(frame):
 def _model_column_config(frame):
     descriptions = {
         '停損淨額差異': '實際模擬淨損益減原訂停損淨損益；負數代表比計畫多虧，兩者均含成本。',
-        '保利價': '微台夜盤五版 0.5R 起嘗試保利，四版 0.7R 減風險、1R 保利。股票當沖 SD3 在 0.5R 縮減風險，依進場情境於 0.5～0.65R 嘗試保本。其餘達 1R 後移動保護。',
+        '保利價': '微台夜盤五版 0.5R 起嘗試保利，四版 0.7R 減風險、1R 保利。股票當沖 SD3／SD4 在 0.5R 縮減風險，依進場情境於 0.5～0.65R 嘗試保本。其餘達 1R 後移動保護。',
         '保利淨額': '選擇權以實際各腿權利金計算的淨損益保護下限（元），不是指數點位。',
         '保利狀態': '未啟動、縮減風險、保利中、保利出場或資料待確認。',
         '初始風險': '進場時固定的 1R；股期／指數為點位距離，選擇權為實際建倉最大風險金額。',
         '初始風險單位': '股期／指數使用點位；選擇權使用實際建倉最大風險金額（元）。',
         '保利最大浮盈(R)': '保利規則使用的最大浮盈倍數；選擇權以各腿扣除費用後的淨浮盈計算。',
         'MFE(R)': '原有標的點位最大浮盈倍數；選擇權的現金保利倍數另見保利最大浮盈(R)。',
-        '保利規則': '股票當沖 SD2／SD3 和短波鎖定4、5 採分段保護，其餘均衡移動達 1R 啟動。',
+        '保利規則': '股票當沖 SD2／SD3／SD4 和短波鎖定4、5 採分段保護，其餘均衡移動達 1R 啟動。',
         '原始RR': '原計畫目標距離／停損距離；股票當沖兩根同向分 K 確認後最低 1.2，其餘股期當沖 1.3。',
         '淨RR': '發布時依相同成本與雙邊滑價計算的淨報酬／淨風險，至少 1；實際成交再驗證。',
         '計畫可執行性': '按原進場價成交是否通過成本檢查；不代表已成交。',
@@ -24511,7 +24539,7 @@ def render_model_tracking_room():
 - **開始記錄**　登入永豐，開啟股期戰略室自動更新。指數與選擇權請在各自的操作計畫開啟「記錄新交易」。
 - **查交易**　預設查今天。夜盤開盤後可在「日期區間」選「明天（下個開盤日）」，再依來源、版本和商品篩選。展開歷史明細可查進出場時間與原因。
 - **看績效**　完整驗證只計入證據齊全、已確認的平倉交易。缺口參考另列有進出場與損益的缺口交易，合併參考包含兩組。
-- **看保價**　1R 是進場時的風險。微台夜盤五版 0.5R 起嘗試保利，四版 0.7R 減風險、1R 保利。股票當沖 SD3 達 0.5R 減風險，逆勢或 12:30 後 0.5R、一般 0.55R、順勢放量 0.65R 嘗試保本、1R 保護至少 0.3R、1.3R 起跟隨高點保留 0.7R 回撤。其他策略沿用均衡保利。股期與微台恢復後的參考保價只供查看。SD3 進場後 3 分鐘動能偏弱會提醒，5／10 分鐘未守穩時分段檢查出場。
+- **看保價**　1R 是進場時的風險。微台夜盤五版 0.5R 起嘗試保利，四版 0.7R 減風險、1R 保利。股票當沖 SD3／SD4 達 0.5R 減風險，逆勢或 12:30 後 0.5R、一般 0.55R、順勢放量 0.65R 嘗試保本、1R 保護至少 0.3R、1.3R 起跟隨高點保留 0.7R 回撤。其他策略沿用均衡保利。股期與微台恢復後的參考保價只供查看。SD3／SD4 進場後 3 分鐘動能偏弱會提醒，5／10 分鐘未守穩時分段檢查出場。
 - **調成本**　「費用設定」套用於新訊號。模型依成交證據估算滑價、手續費與稅費，不會送出券商委託。
         """)
     tracker = get_model_tracker(get_app_secret('gsheet_api_url') or '')

@@ -7,12 +7,30 @@ def enabled(row):
     return (
         row.get("市場") == "股票"
         and row.get("策略") == "當沖"
-        and any(tag in str(row.get("策略版本", "")) for tag in ("-sd2-", "-sd3-"))
+        and any(tag in str(row.get("策略版本", "")) for tag in ("-sd2-", "-sd3-", "-sd4-"))
     )
 
 
 def adaptive_exit(row):
-    return "-sd3-" in str(row.get("策略版本", "")) and enabled(row)
+    return enabled(row) and ("-sd3-" in str(row.get("策略版本", "")) or sd4(row))
+
+
+PLAN_LIFETIME_SECONDS = 12 * 60
+
+
+def sd4(row):
+    return enabled(row) and "-sd4-" in str(row.get("策略版本", ""))
+
+
+def awaiting_auction(row, last, now):
+    # Delay only the watchdog. Actual fills must still pass auction_bridge.
+    if (row.get("市場") != "股票" or row.get("策略") != "當沖"
+            or row.get("狀態") != "模擬持倉" or row.get("資料缺口")
+            or not row.get("串流識別") or row.get("最後序號") is None
+            or row.get("交易日") != now.date().isoformat()):
+        return False
+    close = now.replace(hour=13, minute=30, second=0, microsecond=0)
+    return -300 <= (now - close).total_seconds() <= 30 and auction_bridge(last, close)
 
 
 def fill_context(row, quote, sign, price, clock):
@@ -95,12 +113,14 @@ def evidence(row, sign):
         and sign * (price - second) > 0
     )
     breakout = trend and sign * (price - edge) > 0
+    local_edge = read("completed_high" if sign > 0 else "completed_low")
     # A pullback through the previous close followed by a directional recovery.
     held = trend and sign * (test - first) <= 0 and sign * (test - vwap) >= 0
     return {
         "急勢": breakout and (recent >= 1.5 or (not recent and volume >= 1.5)),
         "回測守穩": held,
         "新突破": breakout,
+        "兩分突破": bool(breakout and local_edge and sign * (price - local_edge) > 0),
         "兩分動能": abs(price - first) if trend else 0.0,
     }
 
@@ -134,6 +154,15 @@ def retry_reason(previous, candidate, evidence, elapsed):
     old = abs(previous["進場價"] - previous["停損價"])
     wider = abs(candidate["進場價"] - candidate["停損價"]) > 1.5 * old
     repeated = previous.get("連續停損", 0) >= 1
+    if sd4(previous):
+        # Only new bars after a stop, with a fresh local break and recovered volume.
+        sign = 1 if previous["方向"] == "多頭" else -1
+        vwap = evidence.get("VWAP")
+        if (elapsed < 180 or not vwap or sign * (candidate["進場價"] - vwap) <= 0
+                or not evidence.get("兩分突破") or (evidence.get("近5分量比") or 0) < 1
+                or ((repeated or wider) and not (evidence.get("回測守穩") or evidence.get("急勢")))):
+            return "停損後等量價重啟"
+        return ""
     if not (same or wider or repeated):
         return ""
     # Both completed one-minute bars must begin after the exit.

@@ -911,6 +911,11 @@ def advance(record, quote):
         if invalid or (row.get('策略') == '當沖' and str(row.get('交易日')) != str(quote.get('交易日'))):
             event(row, '訊號失效', text, '未進場前已越過停損或交易日已結束')
             return row
+        if stock_day.sd4(row):
+            created = stamp(row.get('建立時間'))
+            if created is None or (ts - created).total_seconds() >= stock_day.PLAN_LIFETIME_SECONDS:
+                event(row, '訊號失效', text, '等待滿12分鐘，重新評估')
+                return row
         pattern_changed = quote.get('進場型態識別') and (
             quote['進場型態識別'] != row.get('進場型態識別', '突破')
             or (quote.get('進場型態版本') and quote['進場型態版本'] != row.get('策略版本')))
@@ -2317,7 +2322,11 @@ class ModelTracker:
                     old_hit = price >= row['進場價'] if row['方向'] in ('多頭','偏多') else price <= row['進場價']
                     new_shape = (permission.get('進場型態識別')
                                  and permission['進場型態識別'] != row.get('進場型態識別', '突破'))
-                    if new_shape and allowed and cleared is None:
+                    expired = stock_day.sd4(row) and row.get('訊號失效原因') == '等待滿12分鐘，重新評估'
+                    if expired and allowed and continuous and cleared is None and permission_time > invalidated:
+                        cleared = {'來源時間': ts.isoformat(), '序號': seq, '串流識別': stream, '型態': '逾時重估'}
+                        row['新訊號觸發狀態'] = '已解除'
+                    elif new_shape and allowed and cleared is None:
                         cleared = {**{k:tick.get(k) for k in ('來源時間','序號','串流識別','價格')}, '型態': '新型態'}
                         row['新訊號觸發狀態'] = '已解除'
                     elif allowed is False or (not old_hit and not new_shape):
@@ -2480,6 +2489,8 @@ class ModelTracker:
                 if any(lease is not None and now - lease[0] <= lease[1] for lease in leases):
                     continue
                 if self._index_monitored(db, row):
+                    continue
+                if stock_day.awaiting_auction(row, stamp(row.get('來源時間')), datetime.now(TZ)):
                     continue
                 row['資料缺口'] = True
                 # A watchdog event is not a market print. Preserve the evidence cursor.
