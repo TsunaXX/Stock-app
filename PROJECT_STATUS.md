@@ -1,6 +1,6 @@
 # Stock-app 專案狀態
 
-最後來源核對：2026-12-17（Asia/Taipei）。功能發布與執行版本各自以 GitHub 和 Streamlit 實際狀態為準。
+最後來源核對：2026-12-18（Asia/Taipei）。功能發布與執行版本各自以 GitHub 和 Streamlit 實際狀態為準。
 
 | 欄位 | 已核對內容 |
 | --- | --- |
@@ -8,12 +8,17 @@
 | 主要倉庫 | TsunaXX/Stock-app |
 | 備份倉庫 | XTsunaX/Stock-app；本檔不代表備份已完成最新同步 |
 | 開發分支 | main |
-| 最近功能程式基準 | 202272d（微台 IG1，基於 main d4ee29f） |
+| 最近功能程式基準 | 0cfd6cb（微台 IG2，基於 main c5196d0） |
 | 正式 Release | 本次未建立 Release |
 | 正式部署版本 | [PR #168](https://github.com/TsunaXX/Stock-app/pull/168) 2026-12-17 18:45:23 合併至 main 6bea92f。18:51 依授權重啟，18:52:55 核對正式站新計畫 IG1-dc2b0349，程序 SHA 未顯示。 |
-| 電腦本機版本／未提交修改 | 本機已快轉至 6bea92f，未納入原附件與本機快取。 |
+| 電腦本機版本／未提交修改 | 本機 codex/ig2-night 已完成 IG2，未納入原附件與本機快取。 |
 
 ## 當前結果
+
+### 2026-12-18 微台 IG2
+
+- [PR #169](https://github.com/TsunaXX/Stock-app/pull/169) 更新 5／15／60 分 K 模擬。新計畫 IG2-3d8e2de8，舊倉依原快照。詳見維護參考及 tests/test_index_ig2.py。
+- 本機 IG1／IG2 共 55 項測試通過。待 GitHub 雙版本 CI、正式站執行版本與下一交易時段驗收。12/17 夜盤為改版依據，不能當成新版回測。
 
 ### 2026-12-17 微台 IG1
 
