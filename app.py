@@ -21088,14 +21088,30 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
     clock = str(row.get('_daytrade_data_time') or '')[11:16]
     side = 1 if is_long else -1
     proof = stock_day.evidence(row, side) if adaptive else None
-    # A late local breakout can form inside the morning range. Keep the normal
-    # permission, score, chase, execution cost and evidence gates below.
-    if (adaptive and '12:30' <= clock < '13:25' and not range_broken
-            and proof['急勢'] and row.get('_daytrade_confirmation') == direction
+    guard_value = row.get('_daytrade_guard_reason')
+    guard_reason = guard_value if isinstance(guard_value, str) else ''
+    # Second chance inside the fixed opening range. Require an actual local
+    # break, with either a held pullback or a stronger burst of participation.
+    adverse_market = row.get('_stock_market_bias') == ('偏空' if is_long else '偏多')
+    intraday_break = (
+        aligned and '09:15' <= clock < '12:30' and opening_phase == '開盤區間完成'
+        and not range_broken and opening_low < close < opening_high
+        and not adverse_market and row.get('_daytrade_guard_ready') == True
+        and not row.get('_data_stale', False) and proof['新突破']
+        and not guard_reason
+        and recent_ratio is not None and volume_ratio is not None
+        and ((proof['回測守穩'] and volume_ratio >= .65 and recent_ratio >= 1.0)
+             or (volume_ratio >= .55 and recent_ratio >= 1.25))
+    )
+    late_break = adaptive and '12:30' <= clock < '13:25' and proof['急勢']
+    if ((intraday_break or late_break) and not range_broken
+            and row.get('_daytrade_confirmation') == direction
             and row.get('_daytrade_open_confirmed') == True and vwap_aligned):
         edge = _as_float(row.get('_daytrade_completed_high' if is_long else '_daytrade_completed_low'))
         extreme = _as_float(row.get('_daytrade_completed_low' if is_long else '_daytrade_completed_high'))
-        if edge and extreme and side * (close - edge) > 0:
+        inside = not intraday_break or (edge and extreme and opening_low < extreme < opening_high
+                                         and opening_low < edge < opening_high and side * (edge - extreme) > 0)
+        if inside and edge and extreme and side * (close - edge) > 0:
             entry = move_tick(edge, side)
             stop = move_tick(extreme, -side)
             risk = side * (entry - stop)
@@ -21105,7 +21121,10 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
                 objective = min(objective, barrier) if is_long else max(objective, barrier)
             if (risk > 0 and 0 <= side * (close - entry) <= .25 * risk + 1e-9
                     and side * (objective - entry) >= 1.2 * risk - 1e-9):
-                setup = {'kind':'盤中開盤區間型', 'label':'尾盤順勢突破', 'anchor':edge,
+                label = '盤中順勢突破' if intraday_break else '尾盤順勢突破'
+                if intraday_break and volume_ratio < .85 and not local_breakout:
+                    steady_volume = True
+                setup = {'kind':'盤中開盤區間型', 'label':label, 'anchor':edge,
                          'entry':entry, 'stop':stop, 'target':objective}
                 range_broken, range_score, preview = True, 15, False
     minimum_volume_ratio = ((0.7 if aligned and early else 0.8) if is_opening_micro
@@ -21146,8 +21165,6 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
         not risk_blocked and vwap_aligned and range_broken and not opening_volume_unconfirmed
         and (volume_ratio is None or volume_ratio >= minimum_volume_ratio or local_breakout or steady_volume)
     )
-    guard_value = row.get('_daytrade_guard_reason')
-    guard_reason = guard_value if isinstance(guard_value, str) else ''
     if row.get('_daytrade_guard_ready') is False or guard_reason:
         eligible = False
     confirmation = row.get('_daytrade_confirmation')
@@ -21208,7 +21225,6 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
     elif eligible and steady_volume:
         rule += f'｜同向量能回升 {volume_ratio:.2f}／{recent_ratio:.2f}倍'
     side = 1 if is_long else -1
-    adverse_market = row.get('_stock_market_bias') == ('偏空' if is_long else '偏多')
     breakout = not setup or setup.get('kind') in ('趨勢突破型', '盤中開盤區間型', '整理區間突破型')
     atr = _as_float(row.get('_risk_atr14'))
     edge = (setup or {}).get('anchor', breakout_high if is_long else breakout_low)
@@ -23557,7 +23573,7 @@ def apply_model_protection(rows, stock, mode, room=None):
             levels = parse_trade_plan_numbers(candidate)
             direction = row.get('_系統方向') if stock else row.get('方向')
             side = '多' if direction in ('多頭','偏多') else ('空' if direction in ('空頭','偏空') else '')
-            pattern_label = next((label for label in ('盤中回測再啟動', '開盤區間替代', '回測', '區間', '跳空延續', '跳空回測', '缺口回補')
+            pattern_label = next((label for label in ('盤中順勢突破', '盤中回測再啟動', '開盤區間替代', '回測', '區間', '跳空延續', '跳空回測', '缺口回補')
                                   if re.search(r'(?:^|｜)' + re.escape(label) + r'｜', probe)),
                                  '突破' if isinstance(row.get('_stock_daily_pattern'), dict) else '') if stock and mode == '當沖' else ''
             title = '·'.join(part for part in (side, pattern_label, '待進場') if part)

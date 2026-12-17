@@ -471,3 +471,51 @@ def test_early_pattern_needs_complete_window_and_reclaim(patterns):
     for change in [dict(_daytrade_early_low=None),dict(_daytrade_completed_low=98),
                    dict(_daytrade_completed_second=100),dict(_daytrade_open_confirmed=False)]:
         assert not confirm({**row,**change},setup,'多頭')
+
+
+@pytest.mark.parametrize('sign', [1, -1])
+def test_midday_breakout_inside_opening_range(patterns, monkeypatch, sign):
+    monkeypatch.setitem(patterns, 'stock_pattern_plan', lambda *a, **kw: {})
+    direction = '多頭' if sign == 1 else '空頭'
+    row = base(代號='2330', 收盤價=80.0, _交易日漲停價=88, _交易日跌停價=72, _ma5=80.0-2*sign, _risk_ma20=80.0-3*sign,
+               _daytrade_close=80.0, _daytrade_adaptive=True, _daytrade_data_time='2026/12/17 10:00:00',
+               _daytrade_open_confirmed=True, _daytrade_vwap=80.0-3*sign, _risk_atr14=6,
+               _daytrade_phase='開盤區間完成', _daytrade_confirmation=direction,
+               _daytrade_or_high=86.0, _daytrade_or_low=74.0, _daytrade_guard_ready=True,
+               _daytrade_volume_ratio=.65, _daytrade_recent_volume_ratio=1.0,
+               _daytrade_completed_first=80.0-1.5*sign, _daytrade_completed_second=80.0-sign,
+               _daytrade_first_high=79.9 if sign == 1 else 82.0,
+               _daytrade_first_low=78.0 if sign == 1 else 80.1,
+               _daytrade_second_high=79.9 if sign == 1 else 82.0,
+               _daytrade_second_low=78.0 if sign == 1 else 80.1,
+               _daytrade_completed_high=79.9 if sign == 1 else 82.0,
+               _daytrade_completed_low=78.0 if sign == 1 else 80.1)
+    evaluate = patterns['calculate_daytrade_filter_result']
+    result = evaluate(row, direction, market_lists_updated=True)
+    assert result['eligible'] and result['score'] >= 75 and not result['preview_only']
+    assert result['stock_setup']['label'] == '盤中順勢突破'
+    plan = patterns['build_trade_plan'](row, direction, True, result, DEFAULT_COSTS)
+    assert plan['valid'] and plan['reward_risk'] >= 1.2, plan
+    assert result['stock_setup']['entry'] == 80.0
+    costly = dict(DEFAULT_COSTS, slippage_ticks=10)
+    assert not patterns['build_trade_plan'](row, direction, True, result, costly)['valid']
+    assert not evaluate(dict(row, _daytrade_guard_reason='盤整'), direction)['eligible']
+    # Without a held pullback only the stronger volume path is allowed.
+    unheld = dict(row, **({'_daytrade_second_low': 78.7} if sign == 1 else {'_daytrade_second_high': 81.3}))
+    assert not evaluate(unheld, direction)['eligible']
+    assert not evaluate(row, direction, disposition_codes=['2330'])['eligible']
+    assert not evaluate(row, direction, attention_counts={'2330': 2})['eligible']
+    for changes in [
+        {'_daytrade_recent_volume_ratio': .99}, {'_daytrade_recent_volume_ratio': None},
+        {'_daytrade_volume_ratio': .64}, {'_daytrade_guard_ready': False},
+        {'_daytrade_confirmation': ''}, {'_daytrade_completed_second': 80.0},
+        {'_stock_market_bias': '偏空' if sign == 1 else '偏多'},
+        {'_daytrade_data_time': '2026/12/17 12:30:00'}, {'_daytrade_data_time': '2026/12/17 09:14:59'},
+        {'_data_stale': True}, {'_daytrade_adaptive': False},
+        {'_daytrade_or_high': 81.0, '_daytrade_or_low': 79.0},
+        {'_daytrade_close': 80.0 + sign},
+    ]:
+        assert not evaluate({**row, **changes}, direction)['eligible'], changes
+    burst = dict(unheld, _daytrade_volume_ratio=.55, _daytrade_recent_volume_ratio=1.25)
+    assert evaluate(burst, direction)['eligible']
+    assert not evaluate(dict(burst, _daytrade_volume_ratio=.54), direction)['eligible']
