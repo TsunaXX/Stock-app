@@ -7,23 +7,23 @@
 | 專案識別 | stock-app |
 | 主要倉庫 | TsunaXX/Stock-app |
 | 備份倉庫 | XTsunaX/Stock-app；本檔不代表備份已完成最新同步 |
-| 開發分支 | codex/stock-daytrade-recheck |
+| 開發分支 | main |
 | 最近功能程式基準 | 0fe3c31（股票當沖 SD4，基於 main 9c4726a） |
 | 正式 Release | 本次未建立 Release |
-| 正式部署版本 | [PR #162](https://github.com/TsunaXX/Stock-app/pull/162) 於 2026-12-16 16:19:18 合併至 main 957f7aa。台北時間 16:22:39 正式站重新啟動，16:23 核對 SD3 說明與永豐流量，程序 SHA 未顯示。 |
-| 電腦本機版本／未提交修改 | 本機已提交 0fe3c31，未納入原附件與本機快取。 |
+| 正式部署版本 | [PR #166](https://github.com/TsunaXX/Stock-app/pull/166) 於 2026-12-17 16:43:44 合併至 main c5c9723。16:46:12 正式站重啟，已核對 SD4 十二分鐘重估說明。程序 SHA 未顯示。 |
+| 電腦本機版本／未提交修改 | 本機已快轉至 c5c9723，未納入原附件與本機快取。 |
 
 ## 當前結果
 
 ### 2026-12-17 股票當沖 SD4（P0、P1）
 
 - app.py、stock_day.py、model_tracking.py 更新收盤競價逾時、停損後新結構重驗、12 分鐘計畫期限、回測續攻與整理再突破、逆勢守價。維持選股、成本、追價與保護，回退 9c4726a。詳見維護參考與 tests/test_stock_sd4.py。
-- 本機語法、Ruff 與 114 項相關測試通過。待 CI、合併、正式站重啟及恢復指數操作計畫新交易記錄。下個股市交易日核對收盤成交銜接及重估結果，尚無新版本實盤績效。
+- 本機語法、Ruff 與 114 項相關測試通過。[CI](https://github.com/TsunaXX/Stock-app/actions/runs/50011715586) Python 3.12／3.14 各 876 項通過。16:48:07 已確認指數操作計畫記錄開啟、永豐已登入、微台每兩秒更新，原七筆有效交易計數恢復、雲端已回讀且待同步零。切換期間未補造訊號。下個股市交易日核對收盤成交銜接及重估結果，尚無新版本實盤績效。
 
 ### 2026-12-17 行情完整性修復
 
 - app.py 的股票分 K 載入、盤中更新與簡短提示，stock_history.py 的分鐘對齊、交易日檢查與限次修補。未改交易策略及逐筆確認。回退基準 0f9fe9e。
-- 本機回歸 853 項通過，後增案例另跑 tests/test_stock_history.py 共 10 項通過，含 AppTest。靜態檢查通過。[CI](https://github.com/TsunaXX/Stock-app/actions/runs/49982289769) Python 3.12／3.14 各 856 項通過。[PR #165](https://github.com/TsunaXX/Stock-app/pull/165) 於 13:24:42 台北時間合併至 main d186e22。正式站執行版本未核對，待實盤驗收。下次以重連後逐分鐘資料與量比核對，避免盤中強制重啟。執行與下階段沿用環境預設，額度及重置時間未提供。
+- 本機回歸 853 項通過，後增案例另跑 tests/test_stock_history.py 共 10 項通過，含 AppTest。靜態檢查通過。[CI](https://github.com/TsunaXX/Stock-app/actions/runs/49982289769) Python 3.12／3.14 各 856 項通過。[PR #165](https://github.com/TsunaXX/Stock-app/pull/165) 於 13:24:42 台北時間合併至 main d186e22。已隨 #166 重啟，待股票實盤驗收。下次以重連後逐分鐘資料與量比核對，避免盤中強制重啟。執行與下階段沿用環境預設，額度及重置時間未提供。
 
 ### 2026-12-17 股票當沖盤中順勢突破
 
