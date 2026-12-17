@@ -19,7 +19,7 @@ NOW = pytz.timezone('Asia/Taipei').localize(datetime(2026, 10, 12, 10))
 
 def adapter():
     ns = load_app_symbols('operation_model_spec', 'operation_model_samples', 'record_operation_models',
-                          'index_operation_model_specs', 'calculate_short_wave_plan',
+                          'index_operation_model_specs', 'index_timeframe_specs', 'calculate_short_wave_plan',
                           '_stream_payload', '_stream_number', '_stream_datetime',
                           'cathay_futures_fee', 'cathay_option_fee',
                           '_safe_number', 'parse_strategy_data_time')
@@ -717,3 +717,49 @@ def test_short_wave_replans_after_new_completed_structure():
     assert prepare([{**draft, '進場價': 36590}], [], snapshot, cursors, True) is None
     assert prepare([{**draft, '進場許可': False}], [], snapshot, cursors, True) is None
     assert prepare([draft], [], snapshot, cursors, True)['策略版本'].endswith('短波鎖定4')
+
+
+def test_index_three_independent_positions_one_tmf_stream(tmp_path):
+    from model_tracking import entry_economics
+    ns, state = adapter()
+    ns['entry_economics'] = entry_economics
+    tracker = ModelTracker(tmp_path / 'parallel.sqlite', start=False)
+
+    class Recorder:
+        active_plans = tracker.active_plans
+
+        def submit(self, signals, quotes):
+            tracker.process(signals, quotes)
+            return True
+
+    snapshot = dict(fresh=True, plan=dict(direction='偏多', trigger='日線計畫'),
+                    live_snapshot=dict(contract_code='TMFJ6'),
+                    trade_state=dict(can_enter=True, entry_level=20000, invalidation=19950, target=20200),
+                    intraday_state=dict(vwap=19990), short_wave_direction='偏多',
+                    short_wave=dict(entry=20000, stop=19950, target=20100, trigger='突破', momentum_ready=True),
+                    hourly=dict(direction='偏多', entry=20000, stop=19950, target=20150,
+                                source_time=NOW, ema=19995))
+    def plans(**patch):
+        return ns['index_timeframe_specs']({**snapshot, **patch}, 1, 'default', DEFAULT_COSTS, 'v')
+
+    assert len(plans()) == 3
+    for patch in [dict(fresh=False), dict(hourly=None), dict(hourly={'direction': '盤整'}),
+                  dict(hourly=dict(snapshot['hourly'], source_time=NOW-timedelta(hours=1))),
+                  dict(hourly=dict(snapshot['hourly'], target=20001))]:
+        assert plans(**patch) == plans()[:2]
+    cursors = {'_record_from': (NOW-timedelta(seconds=5)).isoformat()}
+    def refresh():
+        ns['record_operation_models']('指數操作計畫', plans(), object(), 5, tracker=Recorder(), cursors=cursors)
+
+    tick(state, 'TMFJ6', 19999, -3)
+    refresh()
+    tick(state, 'TMFJ6', 20000, -2)
+    refresh()
+    refresh()
+    rows = tracker.records()
+    assert len(rows) == len({r['交易ID'] for r in rows}) == 3
+    assert all(r['狀態'] == '模擬持倉' for r in rows)
+    tick(state, 'TMFJ6', 20100, -1)
+    refresh()
+    assert {r['計畫類型']: r['狀態'] for r in tracker.records()} == {
+        '短波5分K': '已平倉', '日線／15分K': '模擬持倉', '日線／60分K': '模擬持倉'}

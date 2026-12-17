@@ -125,7 +125,7 @@ def plan_labels(row):
     if not source:
         if row.get('選擇權腿'):
             source = '選擇權操作計畫'
-        elif kind in ('日線／15分K', '短波5分K') or str(row.get('商品鍵', '')).endswith(('|日線／15分K', '|短波5分K')):
+        elif kind in ('日線／15分K', '日線／60分K', '短波5分K') or str(row.get('商品鍵', '')).endswith(('|日線／15分K', '|日線／60分K', '|短波5分K')):
             source = '指數操作計畫'
         elif row.get('市場') in ('股票', '期貨') and not row.get('觸發商品'):
             source = '股期戰略室'

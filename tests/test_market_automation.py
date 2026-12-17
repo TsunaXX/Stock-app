@@ -520,12 +520,15 @@ def intraday_auto_interval(room, enabled, seconds):
 render_postclose_maintenance = lambda: None
 refresh_index_background_history = lambda api, seed: seed
 def protection_plans(market, keys, mode, day, source):
-    assert source == '指數操作計畫' and keys == ['TMF|日線／15分K']
+    assert source == '指數操作計畫' and keys == ['TMF|日線／15分K', 'TMF|日線／60分K']
     return {keys[0]:{'保利狀態':'保利中','保利價':19876,'狀態':'模擬持倉','模擬進場價':20000,
                     '方向':'偏空','進場價':19995.4,'停損價':20035.2,'目標價':19875.3}}
 def short_wave_summary(key, day):
     assert key == 'TMF|短波5分K' and day == '2026-10-06'
-    return {'current': {'資料缺口':True,'狀態':'資料不足','方向':'偏空',
+    return {'recent': [{'方向':'偏空', '狀態':'已平倉', '進場時間':'2026-10-06T01:01:02Z',
+                        '結案時間':'2026-10-06T01:03:04Z', '模擬進場價':19985, '模擬出場價':19980},
+                       {'方向':'偏多', '狀態':'模擬持倉', '進場時間':'2026-10-06T01:05:06Z'}],
+            'current': {'資料缺口':True,'狀態':'資料不足','方向':'偏空',
                         '短波鎖定':True,'原始計畫ID':'test-plan-id','代碼':'TMF',
                         '進場價':19985,'停損價':20036,'目標價':19875}}
 get_model_tracker = lambda *a: SimpleNamespace(revision=0, protection_plans=protection_plans, short_wave_summary=short_wave_summary)
@@ -574,6 +577,10 @@ def record_operation_models(source, specs, api, seconds, **kw):
         main = next(i for i, value in enumerate(sections) if '計畫風險點數' in value)
         hourly = next(i for i, value in enumerate(sections) if '60 分 K 風險點數' in value)
         assert short < main < hourly
+        recent = next(df.value for df in app.dataframe if '出場時間' in df.value.columns)
+        assert list(recent.columns)[2:4] == ['進場時間', '出場時間']
+        assert recent.iloc[0, 2:4].tolist() == ['2026/10/06 09:01:02', '2026/10/06 09:03:04']
+        assert recent.iloc[1]['出場時間'] == '—'
         assert '移動保利' in sections[short] and '保 —' in sections[short] and '等待成交證據' in sections[short]
         assert '移動保利' in sections[main] and '保 19876' in sections[main] and '保利中' in sections[main]
         assert any('日線費波撐壓 × 15 分 K 確認' in value for value in sections)

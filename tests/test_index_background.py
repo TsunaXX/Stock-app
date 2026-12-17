@@ -14,7 +14,7 @@ from test_intraday_background import wait_result
 
 def harness():
     ns = load_app_symbols('index_operation_snapshot', 'calculate_operation_snapshot',
-                          'get_stable_index_trade_plan', 'index_operation_model_specs', '_safe_number', 'calculate_hourly_index_plan')
+                          'get_stable_index_trade_plan', 'index_operation_model_specs', 'index_timeframe_specs', '_safe_number', 'calculate_hourly_index_plan')
     api = object()
     state = {'lock': threading.RLock()}
     recording = threading.Event()
