@@ -8444,7 +8444,13 @@ def index_operation_snapshot(seed_data, seconds, *, is_visible=True):
     def update(previous):
         nonlocal seed_data
         page_visible = visible.is_set()
+        # A transient contract lookup miss must not release the live TMF buffer.
         contracts = [get_near_futures_contract(api, 'TMF'), get_taiex_contract(api)] if page_visible else []
+        if recording.is_set() and not any(c and str(c.code).startswith('TMF') for c in contracts):
+            with stream['lock']:
+                prior_codes = stream.get('strategy_stream_scopes', {}).get(scope, ())
+                contracts.extend(stream.get('subscriptions', {}).get(code, {}).get('contract')
+                                 for code in prior_codes if code.startswith('TMF'))
         contracts = [contract for contract in contracts if contract is not None]
         if not recording.is_set() and hasattr(tracker, 'submit_confirmed'):
             held_count = update_index_held_evidence(tracker, api, stream, scope, contracts, cursors)
@@ -8607,6 +8613,14 @@ def render_short_wave_status(summary, snapshot, current):
                 if price is not None and not permission and 0 < delta * (-1 if side == '多' else 1) <= max(
                         1, abs(current['進場價'] - current['停損價']) * .1):
                     warning = '接近計畫價，等確認'
+                if price is not None and not permission and current.get('追價界線') is not None:
+                    remaining = (current['追價界線'] - price) * (1 if side == '多' else -1)
+                    if delta * (1 if side == '多' else -1) < 0:
+                        detail += f"｜追至 {current['追價界線']:,.0f}"
+                        if abs(delta) <= max(2, abs(current['進場價']-current['停損價'])*.2):
+                            warning = f"接近 {current['進場價']:,.0f}｜追至 {current['追價界線']:,.0f}・等確認"
+                    else:
+                        detail += f'｜距追價線 {remaining:g} 點' if remaining >= 0 else '｜已超追價線'
             elif current.get('狀態') == '模擬持倉' and current.get('動能偏弱'):
                 warning = '進場後動能偏弱'
                 detail = '｜動能偏弱'
@@ -8892,8 +8906,8 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
                 st.caption(
                     "以最近 6 根 5 分 K、EMA5 與前根收盤計算；短波停損為日 ATR 的 "
                     f"{_format_compact_number(short_risk_ratio, 2)} 倍。"
-                    f"日盤 0.7R 減風險。夜盤一般 0.5R、共振 {(snapshot.get('index_policy') or {}).get('night_start_r', .5):g}R 起嘗試保利。"
-                    f"逆勢等回測、收復及守價。新計畫 {(snapshot.get('index_policy') or {}).get('tag', '—')}。"
+                    f"日盤共振 0.7R 減風險。夜盤共振 {(snapshot.get('index_policy') or {}).get('night_start_r', .5):g}R 起嘗試保利。"
+                    f"逆勢或延伸等回測，連敗重驗。非共振 {(snapshot.get('index_policy') or {}).get('weak_floor_r', .5):g}R 起嘗試護本。新計畫 {(snapshot.get('index_policy') or {}).get('tag', '—')}。"
                 )
             elif short_wave_direction:
                 st.info("5 分 K 資料尚未就緒，暫不提供短波點位；目前僅有觀察方向，不代表進場條件已通過。")
@@ -24729,8 +24743,8 @@ def render_model_tracking_room():
         short_metrics, short_reasons = short_wave_operability(records)
         if short_metrics:
             with st.expander('微台短波手動可操作性'):
-                st.caption('按逐筆行情的連續有效許可計算。四版另記 2／3／5 秒後首筆仍有效成交，沿用原出場估算淨損益。缺口及未同步結案不列入估算，也不計入正式勝率。')
-                table = pd.DataFrame([short_metrics])
+                st.caption('按逐筆行情的連續有效許可計算。即時與延遲 2／3／5 秒分列。延遲採許可仍連續有效的首筆成交，沿用原出場估算，樣本可能不同。缺口及未同步結案不列入估算，也不計入正式勝率。')
+                table = pd.DataFrame([short_metrics]).rename(columns=lambda key: key.removeprefix('四版'))
                 st.dataframe(_model_display_frame(table), hide_index=True, width='stretch',
                              column_config=_model_column_config(table))
                 if short_reasons:

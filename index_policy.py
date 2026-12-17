@@ -26,6 +26,12 @@ def _read(path, window):
             or not 1 <= settings['trend_trail_r'] <= 2
             or not 0 < settings['reset_r'] < 1):
         raise ValueError('invalid index policy')
+    if settings['revision'] >= 2 and not (
+            .5 <= settings['extension_atr'] <= 3 and 60 <= settings['failure_window'] <= 1800
+            and settings['failure_loss_r'] <= settings['fast_loss_r'] < 1
+            and 0 < settings['fast_peak_r'] <= settings['weak_peak_r']
+            and .3 <= settings['weak_floor_r'] <= .5):
+        raise ValueError('invalid IG2 policy')
     digest = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:8]
     return dict(settings, tag=f"IG{settings['revision']}-{digest}")
 
@@ -40,6 +46,10 @@ def current():
 def policy(row):
     if row.get('計畫來源') == '指數操作計畫' and row.get('計畫類型') in KINDS:
         return (row.get('條件快照') or {}).get('指數規則')
+
+
+def adaptive(row):
+    return (policy(row) or {}).get('revision', 0) >= 2
 
 
 def attach(specs, snapshot, settings):
@@ -59,10 +69,18 @@ def attach(specs, snapshot, settings):
                else intraday.get('completed_bar_end') if kind == KINDS[1] else hourly.get('source_time'))
         spec['條件快照'] = dict(spec['條件快照'], 指數規則=settings, 逆勢=opposite in peers,
                             趨勢共振=aligned, 結構時間=str(bar or ''))
+        if settings['revision'] >= 2:
+            # A shared fast observation measures extension even for a slower plan.
+            wave = snapshot.get('short_wave') or {}
+            ema, atr = wave.get('ema_fast'), wave.get('atr')
+            sign = 1 if direction == '偏多' else -1
+            if ema and atr and atr > 0 and spec.get('進場價'):
+                # Evaluate at the observed price; a distant daily level alone is not an extension.
+                spec['條件快照']['延伸'] = sign*((snapshot.get('live_price') or spec['進場價']) - ema) >= settings['extension_atr']*atr
 
 
 def confirm(row, quote, ts, delta, tick):
-    """Countertrend only: ordered breakout, retest, then recovery and a held print."""
+    """Require ordered evidence only for guarded plans."""
     cfg = policy(row)
     if not cfg:
         return ''
@@ -70,10 +88,16 @@ def confirm(row, quote, ts, delta, tick):
     live = quote.get('條件快照') or {}
     if row.get('資料缺口'):
         return '行情不連續'
-    if not live.get('逆勢', ctx.get('逆勢')) and live.get('趨勢共振'):
+    adaptive_guard = adaptive(row)
+    reverse = live.get('逆勢', ctx.get('逆勢'))
+    extended = adaptive_guard and (ctx.get('延伸') or live.get('延伸'))
+    stressed = (adaptive_guard and row.get('連敗重驗') is not None
+                and ts <= datetime.fromisoformat(row['連敗截止']))
+    required = extended or stressed
+    if not required and not reverse and live.get('趨勢共振') and not (adaptive_guard and row.get('逆勢確認')):
         row.pop('逆勢確認', None)
         return ''
-    if not (live.get('逆勢', ctx.get('逆勢')) or row.get('逆勢確認')):
+    if not (required or reverse or row.get('逆勢確認')):
         return ''
     def reset():
         row['逆勢確認'] = {'階段': '等突破'}
@@ -83,11 +107,17 @@ def confirm(row, quote, ts, delta, tick):
         reset()
         return '等同向許可'
     proof = row.setdefault('逆勢確認', {'階段': '等突破'})
+    if (adaptive_guard and proof.get('階段') == '已守價' and proof.get('序號') == seq
+            and proof.get('串流') == stream):
+        return ''  # The re-entry candidate validates the same confirmed print.
     if proof.get('串流', stream) != stream or seq != proof.get('序號', seq-1) + 1:
         reset()
         proof = row['逆勢確認']
     proof.update(串流=stream, 序號=seq)
     stage = proof['階段']
+    if stressed and not (reverse or extended) and stage in ('等突破', '等回測') and delta >= tick and delta > row['連敗重驗']:
+        proof.update(階段='等守價', 時間=ts.isoformat(), 收復距離=delta)
+        return '等守價'
     if stage == '等突破' and delta >= tick:
         proof['階段'] = '等回測'
     elif stage == '等回測' and delta <= 0:
@@ -96,7 +126,11 @@ def confirm(row, quote, ts, delta, tick):
         if delta < tick:
             proof['階段'] = '等收復'
         elif stage == '等收復' or not 0 <= (ts-datetime.fromisoformat(proof['時間'])).total_seconds() <= cfg['hold_seconds']:
-            proof.update(階段='等守價', 時間=ts.isoformat())
+            proof.update(階段='等守價', 時間=ts.isoformat(), 收復距離=delta)
+        elif adaptive_guard and delta < proof.get('收復距離', tick) + (tick if reverse else 0):
+            # A retreat is not follow-through. Require another advancing print against the prior trend.
+            proof.update(時間=ts.isoformat(), 收復距離=delta)
+            return '等守價'
         else:
             proof['階段'] = '已守價'
             return ''
@@ -112,6 +146,8 @@ def weakness(row, ts, entered, price, sign):
     adverse = sign * (row['進場價'] - price)
     weak = (age >= delay and row['MFE(R)'] < cfg['weak_peak_r']
             and adverse >= cfg['failure_loss_r'] * row['初始風險'])
+    if adaptive(row) and age >= delay / 3 and row['MFE(R)'] < cfg['fast_peak_r']:
+        weak = weak or adverse >= cfg['fast_loss_r'] * row['初始風險']
     prev = row.pop('弱勢序號', None)
     seq = row.get('最後序號')
     if weak and seq is not None and row.get('串流識別'):
