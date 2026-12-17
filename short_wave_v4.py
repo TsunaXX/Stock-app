@@ -14,6 +14,13 @@ def night_session(now):
     return bool(now and (local(now).hour >= 15 or local(now).hour < 5))
 
 
+def use_v5(row, now):
+    # IG3 and later share the same publishing and admission policy across sessions.
+    # Keep the clock-based selection only for legacy snapshots and rollback.
+    cfg = (row.get('條件快照') or {}).get('指數規則') or {}
+    return cfg.get('revision', 0) >= 3 or night_session(now)
+
+
 def enabled(row):
     return bool(row.get('短波鎖定') and str(row.get('策略版本')).endswith(('-短波鎖定4', NIGHT_VERSION)))
 
@@ -57,8 +64,9 @@ def local(value):
 
 def cooldown(history, now, ctx):
     count = history.get('stops', 0)
-    night_stop = count > 0 and night_session(now)
-    if night_session(now) and history.get('failures', 0) > count:
+    v5 = use_v5(ctx, now)
+    recent_stop = count > 0 and v5
+    if v5 and history.get('failures', 0) > count:
         count = history['failures']
         history = dict(history, last_stop=history.get('last_failure'))
     if not count:
@@ -67,21 +75,21 @@ def cooldown(history, now, ctx):
     if not now or pd.isna(end):
         return '等待停損時間確認'
     current = local(now)
-    if night_stop and (current - end).total_seconds() < 30:
+    if recent_stop and (current - end).total_seconds() < 30:
         return '停損冷卻 30 秒'
     if count >= 3:
         bar = ctx.get('短波完成K')
         if not (bar and end < local(bar) <= current):
             return '連續失敗，等出場後新 5 分 K'
         if not ctx.get('短波共振'):
-            if not night_session(now):
+            if not v5:
                 return '連續停損，等多週期同向'
             if not ctx.get('短波雙週期同向'):
                 return '等 5 分與 15 分 K 同向'
             hourly = ctx.get('短波小時方向')
             if hourly != '盤整':
                 return '60 分 K 逆向，等轉向或盤整' if hourly else '等完整 60 分 K'
-    elif not night_stop and (current - end).total_seconds() < (60 if count == 1 else 180):
+    elif not recent_stop and (current - end).total_seconds() < (60 if count == 1 else 180):
         return '停損冷卻 60 秒' if count == 1 else '連續停損冷卻 180 秒'
     return ''
 

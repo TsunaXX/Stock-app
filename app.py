@@ -5336,8 +5336,11 @@ def index_plan_protection_card(row):
             status += '｜' + confirmed
         elif state == '模擬持倉' and status == '未啟動':
             threshold = '0.5R' if str(row.get('策略版本','')).endswith('-短波鎖定5') else '0.7R' if str(row.get('策略版本', '')).endswith('-短波鎖定4') else '1R'
+            rules = (row.get('條件快照') or {}).get('指數規則') or {}
             if threshold == '0.5R' and row.get('進場共振'):
-                threshold = str(row['條件快照']['指數規則']['night_start_r']) + 'R'
+                threshold = f"{rules.get('night_start_r', .75):g}R"
+            elif rules.get('revision', 0) >= 2 and not row.get('進場共振'):
+                threshold = f"{rules['weak_floor_r']:g}R"
             status = f"未達 {threshold}（{row.get('保利最大浮盈(R)', 0) or 0:.2f}R）"
     return {'label': '移動保利', 'value': value, 'detail': status,
             'color': '#ffc107' if row and (row.get('資料缺口') or '待確認' in status) else '#40c4ff'}
@@ -8308,9 +8311,8 @@ def prepare_short_wave_spec(specs, active, snapshot, cursors, enabled):
     if draft is None or not available or not draft.get('進場許可'):
         snapshot['short_wave_permission'] = (draft or {}).get('未建立原因') or '等待有效短波條件'
         return None
-    night = (hasattr(wave4, 'night_session') and str(contract).startswith('TMF')
-             and wave4.night_session(snapshot.get('decision_time')))
-    if night:
+    v5 = str(contract).startswith('TMF') and wave4.use_v5(draft, snapshot.get('decision_time'))
+    if v5:
         # Check only unpublished candidates. Published plans still require ordered ticks.
         sign = 1 if direction == '偏多' else -1
         if sign * (price - draft['停損價']) <= 0:
@@ -8325,7 +8327,7 @@ def prepare_short_wave_spec(specs, active, snapshot, cursors, enabled):
         snapshot['short_wave_permission'] = '原計畫失效，等新結構'
         return None
     if previous.get('contract') == contract and previous.get('day') == snapshot.get('short_wave_trading_day'):
-        pause = wave4.cooldown(previous, snapshot.get('decision_time'), context)
+        pause = wave4.cooldown(previous, snapshot.get('decision_time'), {**draft, **context})
         if pause:
             snapshot['short_wave_permission'] = pause
             return None
@@ -8350,7 +8352,7 @@ def prepare_short_wave_spec(specs, active, snapshot, cursors, enabled):
             if not new_structure:
                 previous['reset'] = True
     snapshot['short_wave_permission'] = ''
-    version = '-r2-n30-短波鎖定5' if night else '-短波鎖定4'
+    version = '-r2-n30-短波鎖定5' if v5 else '-短波鎖定4'
     return {**draft, **context, '策略版本': draft['策略版本'] + version, '短波鎖定': True, '短波管理': True}
 
 
@@ -8915,7 +8917,7 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
                 st.caption(
                     "以最近 6 根 5 分 K、EMA5 與前根收盤計算；短波停損為日 ATR 的 "
                     f"{_format_compact_number(short_risk_ratio, 2)} 倍。"
-                    f"日盤共振 0.7R 減風險。夜盤共振 {(snapshot.get('index_policy') or {}).get('night_start_r', .5):g}R 起嘗試保利。"
+                    f"日夜盤同標準，停損冷卻 30 秒，突破需兩筆成交確認。共振 {(snapshot.get('index_policy') or {}).get('night_start_r', .5):g}R 起嘗試保利。"
                     f"逆勢或延伸等回測，連敗重驗。非共振 {(snapshot.get('index_policy') or {}).get('weak_floor_r', .5):g}R 起嘗試護本。新計畫 {(snapshot.get('index_policy') or {}).get('tag', '—')}。"
                 )
             elif short_wave_direction:
@@ -24406,7 +24408,7 @@ def _model_history_overview(frame):
 def _model_column_config(frame):
     descriptions = {
         '停損淨額差異': '實際模擬淨損益減原訂停損淨損益；負數代表比計畫多虧，兩者均含成本。',
-        '保利價': '微台 IG2 非共振 0.45R 嘗試護本、夜盤短波共振 0.75R 起嘗試保利，舊倉沿用發布版本。股票當沖 SD3／SD4 在 0.5R 縮減風險，依進場情境於 0.5～0.65R 嘗試保本。其餘達 1R 後移動保護。',
+        '保利價': '微台 IG3 日夜盤非共振 0.45R 嘗試護本、短波共振 0.75R 起嘗試保利，舊倉沿用發布版本。股票當沖 SD3／SD4 在 0.5R 縮減風險，依進場情境於 0.5～0.65R 嘗試保本。其餘達 1R 後移動保護。',
         '保利淨額': '選擇權以實際各腿權利金計算的淨損益保護下限（元），不是指數點位。',
         '保利狀態': '未啟動、縮減風險、保利中、保利出場或資料待確認。',
         '初始風險': '進場時固定的 1R；股期／指數為點位距離，選擇權為實際建倉最大風險金額。',
@@ -24636,7 +24638,7 @@ def render_model_tracking_room():
 - **開始記錄**　登入永豐，開啟股期戰略室自動更新。指數與選擇權請在各自的操作計畫開啟「記錄新交易」。
 - **查交易**　預設查今天。夜盤開盤後可在「日期區間」選「明天（下個開盤日）」，再依來源、版本和商品篩選。展開歷史明細可查進出場時間與原因。
 - **看績效**　完整驗證只計入證據齊全、已確認的平倉交易。缺口參考另列有進出場與損益的缺口交易，合併參考包含兩組。
-- **看保價**　1R 是進場時的風險。微台 IG2 非共振 0.45R 嘗試護本、夜盤短波共振 0.75R 起嘗試保利，舊倉沿用發布版本。股票當沖 SD3／SD4 達 0.5R 減風險，逆勢或 12:30 後 0.5R、一般 0.55R、順勢放量 0.65R 嘗試保本、1R 保護至少 0.3R、1.3R 起跟隨高點保留 0.7R 回撤。其他策略沿用均衡保利。股期與微台恢復後的參考保價只供查看。SD3／SD4 進場後 3 分鐘動能偏弱會提醒，5／10 分鐘未守穩時分段檢查出場。
+- **看保價**　1R 是進場時的風險。微台 IG3 日夜盤非共振 0.45R 嘗試護本、短波共振 0.75R 起嘗試保利，舊倉沿用發布版本。股票當沖 SD3／SD4 達 0.5R 減風險，逆勢或 12:30 後 0.5R、一般 0.55R、順勢放量 0.65R 嘗試保本、1R 保護至少 0.3R、1.3R 起跟隨高點保留 0.7R 回撤。其他策略沿用均衡保利。股期與微台恢復後的參考保價只供查看。SD3／SD4 進場後 3 分鐘動能偏弱會提醒，5／10 分鐘未守穩時分段檢查出場。
 - **調成本**　「費用設定」套用於新訊號。模型依成交證據估算滑價、手續費與稅費，不會送出券商委託。
         """)
     tracker = get_model_tracker(get_app_secret('gsheet_api_url') or '')
