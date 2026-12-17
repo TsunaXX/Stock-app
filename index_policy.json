@@ -1,5 +1,10 @@
 {
-  "revision": 1,
+  "revision": 2,
+  "extension_atr": 1.25,
+  "failure_window": 600,
+  "fast_loss_r": 0.35,
+  "fast_peak_r": 0.12,
+  "weak_floor_r": 0.45,
   "hold_seconds": 5,
   "failure_seconds": [30, 90, 360],
   "weak_peak_r": 0.15,
