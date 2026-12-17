@@ -3513,7 +3513,7 @@ def test_intraday_history_seed_is_background_and_reused():
         def kbars(self, **kwargs):
             calls.append(kwargs['contract'].code)
             time.sleep(0.2)
-            return Raw(ts=[pd.Timestamp.now().value], Open=[100], High=[101], Low=[99], Close=[100], Volume=[1])
+            return Raw(ts=[pd.Timestamp('2026-12-17 09:01').value], Open=[100], High=[101], Low=[99], Close=[100], Volume=[1])
     api = API()
     contract = SimpleNamespace(code='2330')
     get_history = ns['get_strategy_intraday_history']
