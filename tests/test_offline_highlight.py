@@ -30,10 +30,42 @@ def test_prediction_name_highlight():
     for text in (None,np.nan,'命中','昨高 100','等待｜進 100｜停 98｜目 104',
                  '行情待確認｜進 100｜停 98｜目 104','計畫待調整｜扣成本風報比不足'):
         assert not check(text)
-    source=APP_PATH.read_text(encoding='utf-8')
-    assert "has_trade_prediction_signal(source_row.get('進出場預判'))" in source
-    assert "has_trade_prediction_signal(source_row.get('進出場點位'))" in source
+    for prefix in ('多·突破·待進場', '距進 0.5｜多·待進場', '缺量｜空·區間·待進場2次'):
+        assert check(prefix + '｜進 100｜目 104｜停 98')
+    for prefix in ('多·觀望·沿用', '空·已出場', '取消進場', '多·開盤參考·候選'):
+        assert not check(prefix + '｜進 100｜目 104｜停 98')
 
+
+def test_model_highlight_in_all_rooms():
+    from types import SimpleNamespace
+    from model_tracking import trade_display
+    ns = load_app_symbols('apply_model_protection', 'parse_trade_plan_numbers', 'has_trade_prediction_signal')
+    records = {}
+    ns.update(st=SimpleNamespace(session_state={'sj_logged_in': True}, caption=lambda *a, **kw: None),
+              trade_display=trade_display, fmt_price=str, get_app_secret=lambda key: '',
+              get_futures_trading_date=lambda day: day,
+              get_model_tracker=lambda url: SimpleNamespace(protection_plans=lambda *a: records))
+    check = ns['has_trade_prediction_signal']
+    for stock, room in ((True, 'stock'), (True, 'stock_independent'), (False, 'futures'), (False, 'futures_independent')):
+        column = '進出場預判' if stock else '進出場點位'
+        rows = []
+        for i, (state, entered, gap, retained) in enumerate([
+            ('等待進場', False, False, False), ('模擬持倉', True, True, True),
+            ('已平倉', True, False, False), ('訊號失效', False, False, False),
+            ('等待進場', False, False, True), ('等待進場', False, True, False),
+        ]):
+            records[str(i)] = {'狀態': state, '模擬進場價': 100 if entered else None, '資料缺口': gap,
+                               '進場價': 100, '停損價': 98, '目標價': 104, '方向': '偏多', '策略情境': '突破'}
+            rows.append({'代號': str(i), '契約鍵': str(i), column: '觀望', '_預判僅追蹤': retained})
+        frame = pd.DataFrame(rows)
+        ns['apply_model_protection'](frame, stock, '當沖', room)
+        assert [check('不同摘要', row) for _, row in frame.iterrows()] == [True, True, False, False, False, False]
+    assert not check('進 100｜目 104｜停 98', {'_預判階段': 'plan', '資料狀態': '🔴 資料過期'})
+    assert check('已進場⚠', {'_預判階段': 'holding', '資料狀態': '🔴 資料過期'})
+    for state in ('✅ 已觸發', '🟡 接近觸發', '⚪ 等待'):
+        assert check('摘要', {'進出場點位': '摘要', '訊號狀態': state})
+    for state in ('⚪ 等待分 K', '⛔ 已過目標', '⚪ 開盤參考·候選'):
+        assert not check('進 100｜目 104｜停 98', {'訊號狀態': state})
 
 
 def test_stock_and_futures_styler_signal_and_limit_priority():
@@ -45,10 +77,16 @@ def test_stock_and_futures_styler_signal_and_limit_priority():
         exec(compile(ast.Module(body=[function],type_ignores=[]),str(APP_PATH),'exec'),symbols)
         frame=pd.DataFrame([{'名稱':'備援股票','狀態':'命中',column:'等待'},
                             {'名稱':'訊號股票',column:'多·已進場｜進 100｜停 98｜目 104'},
-                            {'名稱':'漲停股票',column:'多｜進 100｜停 98｜目 104','_limit':'up'}]).fillna('')
+                            {'名稱':'漲停股票',column:'多｜進 100｜停 98｜目 104','_limit':'up'},
+                            {'名稱':'計畫',column:'缺量｜多·突破·待進場','_預判階段':'plan'},
+                            {'名稱':'參考',column:'進 100｜目 104｜停 98','_預判階段':'reference'},
+                            {'名稱':'跌停',column:'已進場','_預判階段':'holding','_limit':'down'}]).fillna('')
         display=frame[['名稱']]
         styled=display.style.apply(symbols[name],axis=1,source_frame=frame)
         styled._compute()
         assert ('background-color','#ffeb3b') not in styled.ctx.get((0,0),[])
         assert ('background-color','#ffeb3b') in styled.ctx[(1,0)]
         assert ('background-color','#ff4b4b') in styled.ctx[(2,0)]
+        assert ('background-color','#ffeb3b') in styled.ctx[(3,0)]
+        assert ('background-color','#ffeb3b') not in styled.ctx.get((4,0),[])
+        assert ('background-color','#00e676') in styled.ctx[(5,0)]
