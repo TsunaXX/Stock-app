@@ -12977,12 +12977,28 @@ def parse_trade_plan_numbers(plan_text):
         values[key] = float(match.group(1).replace(',', '')) if match else None
     return values
 
-def has_trade_prediction_signal(value):
+def has_trade_prediction_signal(value, source_row=None):
+    """名稱底色優先讀取交易狀態，缺少狀態的舊快照才解析摘要。"""
+    if source_row is not None:
+        phase = str(source_row.get('_預判階段', ''))
+        if phase in ('holding', 'inactive', 'reference'):
+            return phase == 'holding'
+        status = str(source_row.get('訊號狀態', ''))
+        if ('開盤參考' in status or '候選預判' in status or status.startswith('⛔')
+                or status in ('⚪ 待即時報價', '⚪ 等待分 K', '⚪ 資料不足')
+                or str(source_row.get('_預判僅追蹤')) == 'True'
+                or str(source_row.get('_data_stale')) == 'True'
+                or any(tag in str(source_row.get('資料狀態', '')) for tag in ('過期', '中斷', '未取得'))):
+            return False
+        if phase == 'plan':
+            return True
+        if '進出場點位' in source_row and status in ('✅ 已觸發', '🟡 接近觸發', '⚪ 等待'):
+            return True
     text = value if isinstance(value, str) else ''
     if '已出場' in text or '取消進場' in text:
         return False
-    text = re.sub(r'^(?:[多空]·)?待進場｜', '', text)
-    if any(word in text for word in ('等待', '觀望', '資料不足', '待調整', '不建立', '待確認', '待進', '失效', '不追價', '追蹤', '沿用', '開盤參考')):
+    text = re.sub(r'距進[^｜]*｜|待進場⚠?(?:[0-9]+次)?(?=｜|$)', '', text)
+    if any(word in text for word in ('等待', '觀望', '資料不足', '待調整', '不建立', '待確認', '待進', '失效', '不追價', '追蹤', '沿用', '開盤參考', '候選預判', '已收盤', '目標觸價')):
         return False
     return all(value is not None for value in parse_trade_plan_numbers(text).values())
 
@@ -23273,6 +23289,7 @@ def render_stock_preopen_reference(rows, room, now, expected_day, direction_choi
             if price and not min(stop, target_price) < price < max(stop, target_price):
                 continue
             label = '開盤參考' if diagnostic['預判分級'] == '開盤參考' else '開盤參考·候選'
+            rows.at[index, '_預判階段'] = 'reference'
             rows.at[index, '進出場預判'] = f"{side[0]}·{label}｜{summary}"
             original = str(row['進出場預判'])
             reason = original.partition('｜')[2] or str(row.get('訊號狀態') or '待盤中確認').removeprefix('⚪ ')
@@ -23281,6 +23298,7 @@ def render_stock_preopen_reference(rows, room, now, expected_day, direction_choi
             if '訊號狀態' in rows:
                 rows.at[index, '訊號狀態'] = '⚪ ' + reason
             continue
+        rows.at[index, '_預判階段'] = 'reference'
         rows.at[index, '進出場預判'] = summary
         if '訊號狀態' in rows:
             rows.at[index, '訊號狀態'] = status
@@ -23317,6 +23335,7 @@ def apply_opening_reference(rows, stock, mode, direction_choice='系統自動', 
                     continue
                 reference_row = row.drop(labels=['_stock_daily_pattern'], errors='ignore') if mode != '當沖' else row
                 summary, status = stock_opening_reference(reference_row, expected_day, direction_choice)
+                rows.at[index, '_預判階段'] = 'reference'
                 rows.at[index, plan_column] = summary
                 if '訊號狀態' in rows:
                     rows.at[index, '訊號狀態'] = status
@@ -23346,6 +23365,7 @@ def apply_opening_reference(rows, stock, mode, direction_choice='系統自動', 
         _, _, entry, stop, target = references[key]
         activation = entry + (entry - stop)
         protect = f'保啟≈{fmt_price(activation)}' if min(entry, target) < activation < max(entry, target) else '保啟 —'
+        rows.at[index, '_預判階段'] = 'reference'
         rows.at[index, plan_column] = (
             f"進 {fmt_price(entry)}｜停 {fmt_price(stop)}｜目 {fmt_price(target)}｜{protect}"
         )
@@ -23472,6 +23492,13 @@ def apply_model_protection(rows, stock, mode, room=None):
             if stock and pattern_label:
                 side += '·' + pattern_label
             if not fresh_plan:
+                phase = 'inactive'
+                if entered and record.get('狀態') in ('模擬持倉', '監控中斷', '資料不足'):
+                    if not (record.get('暫定收盤') or record.get('到期未確認') or record.get('重複持倉隔離')):
+                        phase = 'holding'
+                elif not entered and record.get('狀態') == '等待進場' and not record.get('資料缺口'):
+                    phase = 'plan'
+                rows.at[index, '_預判階段'] = phase
                 label = state.replace('（停利）','(利)').replace('（停損）','(損)').replace('（保利）','(保)').replace('（收盤）','(收)')
                 if not entered and record.get('狀態') != '訊號失效' and row.get('_預判僅追蹤') == True:
                     label = '行情待確認·沿用' if '行情待確認' in str(candidate) else '觀望·沿用'
@@ -25632,7 +25659,7 @@ def render_futures_strategy_room():
                 name_style = 'background-color: #ff4b4b; color: #ffffff; font-weight: bold;'
             elif limit_state == 'down':
                 name_style = 'background-color: #00e676; color: #ffffff; font-weight: bold;'
-            elif has_trade_prediction_signal(source_row.get('進出場點位')):
+            elif has_trade_prediction_signal(source_row.get('進出場點位'), source_row):
                 name_style = 'background-color: #ffeb3b; color: #000000; font-weight: bold;'
             else:
                 name_style = 'color:#ff4b4b;font-weight:bold;' if direction == '偏多' else ('color:#00c853;font-weight:bold;' if direction == '偏空' else '')
@@ -26658,9 +26685,7 @@ def style_tab1_df(row, source_frame):
         name_c = 'background-color: #ff4b4b; color: #ffffff; font-weight: bold;'
     elif limit_state == 'down':
         name_c = 'background-color: #00e676; color: #ffffff; font-weight: bold;'
-    elif has_trade_prediction_signal(source_row.get('進出場預判')) and (
-        source_row.get('訊號狀態') != '⚪ 開盤參考'
-    ):
+    elif has_trade_prediction_signal(source_row.get('進出場預判'), source_row):
         name_c = 'background-color: #ffeb3b; color: #000000; font-weight: bold;'
     else:
         name_c = (
@@ -27528,6 +27553,7 @@ if tab1.open and stock_strategy_tab.open:
                         df_display.at[i, '_系統方向'] = row_direction
                         set_futures_row_values(df_display, i, {'_計畫可執行性': trade_plan.get('execution', {})})
                         df_display.at[i, '進出場預判'] = trade_plan['summary']
+                        df_display.at[i, '_預判階段'] = 'plan' if trade_plan.get('valid') and not trade_plan.get('tracking_only') else 'inactive'
                         df_display.at[i, '_預判僅追蹤'] = bool(trade_plan.get('tracking_only'))
                         signal_state = classify_signal_state(result['rule'], result['eligible'], result['score'], risk_min_score)
                         quote_time = row.get('_quote_time') or (row.get('_daytrade_data_time') if is_daytrade_mode else None)
@@ -28225,6 +28251,7 @@ if tab1.open and stock_strategy_tab.open:
                                 df_indep.at[i, '方向依據'] = direction_info['basis']
                                 set_futures_row_values(df_indep, i, {'_計畫可執行性': trade_plan.get('execution', {})})
                                 df_indep.at[i, '進出場預判'] = trade_plan['summary']
+                                df_indep.at[i, '_預判階段'] = 'plan' if trade_plan.get('valid') and not trade_plan.get('tracking_only') else 'inactive'
                                 df_indep.at[i, '_預判僅追蹤'] = bool(trade_plan.get('tracking_only'))
                                 df_indep.at[i, '支撐壓力'] = build_stock_support_resistance(row, indep_is_daytrade)
                                 df_indep.at[i, '訊號狀態'] = signal_state
