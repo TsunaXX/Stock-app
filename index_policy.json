@@ -1,0 +1,11 @@
+{
+  "revision": 1,
+  "hold_seconds": 5,
+  "failure_seconds": [30, 90, 360],
+  "weak_peak_r": 0.15,
+  "failure_loss_r": 0.25,
+  "night_start_r": 0.75,
+  "night_trail_r": 0.8,
+  "trend_trail_r": 1.2,
+  "reset_r": 0.15
+}
