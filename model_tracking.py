@@ -19,6 +19,7 @@ import requests
 
 import short_wave_v4 as wave4
 import stock_day
+import index_policy
 
 logger = logging.getLogger(__name__)
 
@@ -638,7 +639,11 @@ def update_profit_protection(row, price, text, pnl=None):
         row['保利最大浮盈'] = peak
         row['保利最大浮盈(R)'] = round(peak / risk, 4)
         staged = wave4.enabled(row)
-        if peak < (.5 * risk if stock_day.enabled(row) or wave4.night(row) else .7 * risk if staged else risk):
+        trend = index_policy.trend(row)
+        start = .5 if stock_day.enabled(row) or wave4.night(row) else .7 if staged else 1.
+        if trend and wave4.night(row):
+            start = trend['night_start_r']
+        if peak < start * risk:
             return
         slip = row['跳動點'] * row['成本設定']['slippage_ticks']
         # Solve the exact existing fee/tax definition, including adverse exit slippage.
@@ -657,6 +662,10 @@ def update_profit_protection(row, price, text, pnl=None):
         distance = wave4.floor_distance(peak, risk, hi) if staged else max(hi, peak - risk)
         if wave4.night(row):
             distance = wave4.night_floor(peak, risk, hi, row['跳動點'])
+        if trend and wave4.night(row):
+            distance = max(hi + row['跳動點'], peak - trend['night_trail_r'] * risk)
+        elif trend and peak >= risk:
+            distance = max(hi, peak - trend['trend_trail_r'] * risk)
         if stock_day.enabled(row):
             distance = stock_day.floor_distance(peak, risk, hi, threshold)
         candidate = entry + sign * distance
@@ -904,6 +913,7 @@ def advance(record, quote):
         # Cross-device continuity compares the price and time of the same observed tick.
         row['最新價'] = price
         if quote.get('暫停記錄新交易'):
+            row.pop('逆勢確認', None)
             row.pop('夜盤突破證據', None)
             row['來源時間'] = text
             return row
@@ -924,6 +934,16 @@ def advance(record, quote):
                 and (published := stamp(quote.get('進場品質時間'))) is not None and ts >= published):
             event(row, '訊號失效', text, '原型態已失效，等待新計畫重新確認')
             return row
+        guard = index_policy.policy(row)
+        if guard and row.get('資料缺口'):
+            event(row, '訊號失效', text, '進場前行情不連續，重新確認計畫')
+            return row
+        hold = ''
+        if guard and not row.get('短波鎖定'):
+            hold = index_policy.confirm(row, quote, ts, sign * (price - entry), tick)
+            if hold:
+                waiting(row, text, '策略未放行', hold)
+                return row
         if wave4.enabled(row):
             if row.get('資料缺口'):
                 event(row, '訊號失效', text, '進場前行情不連續，重新確認計畫')
@@ -934,7 +954,8 @@ def advance(record, quote):
             if sign * (price + sign * slip - target) >= 0:
                 event(row, '訊號失效', text, '未進場已越過目標')
                 return row
-            stage = wave4.retest(row, quote, sign * (price - entry), tick)
+            hold = index_policy.confirm(row, quote, ts, sign * (price - entry), tick)
+            stage = wave4.retest(row, quote, sign * (price - entry), tick) or hold
             if wave4.night(row):
                 if not quote.get('進場許可'):
                     stage = stage or '等待進場許可'
@@ -1010,6 +1031,10 @@ def advance(record, quote):
                     if option_legs else abs(fill - stop))
             row.update({'初始風險': risk, '初始風險單位': '元' if option_legs else '點',
                         '保利狀態': '未啟動', '保利最大浮盈': 0., '保利最大浮盈(R)': 0.})
+        if guard:
+            context = quote.get('條件快照') or row['條件快照']
+            row['進場共振'] = bool(context.get('趨勢共振') and not context.get('逆勢')
+                                  and (not row.get('短波鎖定') or quote.get('短波共振')))
         event(row, '模擬持倉', text)
         return row  # The entry sample cannot also prove a later exit.
     fill = row['模擬進場價']
@@ -1059,6 +1084,8 @@ def advance(record, quote):
     if stock_day.adaptive_exit(row) and not (stopped or targeted or protected or close_session):
         early = stock_day.weakness(row, quote, ts, stamp(row.get('進場時間')), sign, price,
                                    stamp(quote.get('進場品質時間')))
+    if index_policy.policy(row) and not (stopped or targeted or protected or close_session or early):
+        early = index_policy.weakness(row, ts, stamp(row['進場時間']), price, sign)
     closing_now = bool(stopped or targeted or protected or close_session or early)
     if row.get('短波鎖定'):
         short_wave_observe(row, quote, ts, price, closed=closing_now)
@@ -1928,13 +1955,20 @@ class ModelTracker:
                         AND json_extract(body,'$.交易日')=?
                         AND json_extract(body,'$.模擬進場價') IS NOT NULL LIMIT 1""",
                         (prefix, prefix + '\\uffff', row['交易日'])).fetchone() is not None
-                if not same_open and row.get('短波鎖定'):
+                if not same_open and (row.get('短波鎖定') or index_policy.policy(row)):
                     prefix = row['商品鍵'] + '|期貨|當沖|'
                     same_open = db.execute("""SELECT 1 FROM trades WHERE slot>=? AND slot<?
                         AND state IN ('等待進場','模擬持倉','監控中斷','資料不足')
                         AND json_extract(body,'$.交易日')=? LIMIT 1""",
                         (prefix, prefix + '\\uffff', row['交易日'])).fetchone() is not None
                 if not existing and not same_open and wave4.enabled(row):
+                    if index_policy.policy(row):
+                        last = db.execute('''SELECT json_remove(body,'$.事件') FROM trades
+                            WHERE slot>=? AND slot<? AND state='訊號失效' AND json_extract(body,'$.交易日')=?
+                            ORDER BY json_extract(body,'$.訊號失效時間') DESC LIMIT 1''',
+                            (prefix, prefix + chr(65535), row['交易日'])).fetchone()
+                        if last and index_policy.duplicate(json.loads(last[0]), row):
+                            continue
                     # Another session may have closed a trade since this producer last read the ledger.
                     latest = [dict(狀態='已平倉', 結案時間=end, 出場原因=reason) for end, reason in db.execute(
                         """SELECT json_extract(body,'$.結案時間'),json_extract(body,'$.出場原因')
@@ -1979,6 +2013,14 @@ class ModelTracker:
                 quote = quotes.get(row['市場'] + '|' + row['商品鍵'])
                 if (quote is None or (quote.get('休市') and not quote.get('收盤確認') and not quote.get('短波撤銷原因'))
                         or row['狀態'] not in ACTIVE):
+                    continue
+                if (row.get('計畫來源') == '指數操作計畫' and row.get('模擬進場價') is None
+                        and quote.get('指數版本') and quote.get('有效')
+                        and (index_policy.policy(row) or {}).get('tag') != quote['指數版本']
+                        and quote['來源時間'] >= row['來源時間']):
+                    event(row, '訊號失效', quote['來源時間'], '策略升版，舊待進場計畫已取消')
+                    self.store(db, row)
+                    self.revision += 1
                     continue
                 lane = (row['商品鍵'], row['交易日'])
                 if (row.get('短波鎖定') and row.get('模擬進場價') is None
@@ -2136,6 +2178,8 @@ class ModelTracker:
                 row = json.loads(raw)
                 stop_with_gap = (row.get('資料缺口') and fresh and row['策略'] == '當沖'
                                  and row.get('出場原因') == '停損' and row.get('模擬進場價') is not None)
+                if '指數版本' in quote and (not quote['指數版本'] or (index_policy.policy(row) or {}).get('tag') != quote['指數版本']):
+                    continue
                 if (row['狀態'] != '已平倉' or (row.get('資料缺口') and not stop_with_gap)
                         or (row['策略'] == '當沖' and row['交易日'] != quote.get('交易日'))):
                     continue
@@ -2165,6 +2209,7 @@ class ModelTracker:
                     continuous = (cursor_time is not None and 0 <= (ts - cursor_time).total_seconds() <= max(30, float(quote.get('更新秒數', 5)) * 3)
                                   and stream == cursor_stream and seq is not None and cursor_seq is not None and seq == cursor_seq + 1)
                     if not continuous or not sample.get('有效'):
+                        row.pop('再入守價', None)
                         cleared = None
                     cursor_time, cursor_seq, cursor_stream = ts, seq, stream
                     if row['狀態'] != '已平倉':
@@ -2214,6 +2259,27 @@ class ModelTracker:
                     if (sample.get('進場許可識別') and sample['進場許可識別'] != row.get('進場許可識別')
                             and permit_time is not None and closed_time < permit_time <= ts):
                         cleared = {'來源時間': permit_time.isoformat(), '許可識別': sample['進場許可識別'], '型態': '新許可'}
+                    guard = index_policy.policy(row)
+                    if guard:
+                        if not continuous or not allowed:
+                            row.pop('再入守價', None)
+                        sign = 1 if row['方向'] == '偏多' else -1
+                        delta = sign * (price - reference_entry)
+                        ctx = sample.get('條件快照') or {}
+                        same_bar = ctx.get('結構時間') == row['條件快照'].get('結構時間')
+                        if (not hit and not cleared and same_bar and ctx.get('逆勢')
+                                and delta > -guard['reset_r'] * row['初始風險']):
+                            continue
+                        if allowed and continuous and cleared and not hit:
+                            state = {'條件快照': sample.get('條件快照') or row['條件快照'],
+                                     '計畫來源': row['計畫來源'], '計畫類型': row['計畫類型']}
+                            if row.get('再入守價'):
+                                state['逆勢確認'] = row['再入守價']
+                            reason = index_policy.confirm(state, sample, ts, delta, row['跳動點'])
+                            row['再入守價'] = state.get('逆勢確認')
+                            if reason:
+                                row['重入等待原因'] = reason
+                                continue
                     if not allowed or not hit:
                         if cleared is None:
                             cleared = {'來源時間': ts.isoformat(), '序號': seq, '串流識別': stream, '價格': price}
@@ -2232,6 +2298,8 @@ class ModelTracker:
                         for field in ('指標快照', '條件快照', '市場環境', '觸發條件'):
                             if field in quote:
                                 seed[field] = quote[field]
+                        if guard:
+                            seed['條件快照'] = sample.get('條件快照') or seed['條件快照']
                         if seed.get('失效重觸規則') == 'executable-reset-v1':
                             quality = entry_economics(seed,seed['進場價'])
                             seed.update(quality)
@@ -2241,7 +2309,12 @@ class ModelTracker:
                                 continue
                         if stock_day.enabled(row):
                             seed['連續停損'] = row.get('連續停損', 0) + 1 if row.get('出場原因') == '停損' else 0
-                        candidate = advance(new_trade(seed), sample)
+                        candidate = new_trade(seed)
+                        if guard and row.get('再入守價'):
+                            candidate['逆勢確認'] = dict(row['再入守價'])
+                        candidate = advance(candidate, sample)
+                        if guard and candidate.get('逆勢確認'):
+                            row['再入守價'] = candidate['逆勢確認']
                         if candidate.get('模擬進場價') is not None and not candidate.get('資料缺口'):
                             candidate['同步確認'] = not bool(self.url)
                             row['重入解除'] = cleared
