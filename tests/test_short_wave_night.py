@@ -193,3 +193,52 @@ def test_night_reversal_after_three_losses_in_neutral_hour(direction):
     assert publish() is None and '反向突破' in snap['short_wave_permission']
     snap['intraday_state'] = {}
     assert publish() is None and '15 分' in snap['short_wave_permission']
+
+
+@pytest.mark.parametrize('sign', [1, -1])
+def test_ig3_session_parity(sign):
+    from datetime import datetime, timedelta
+    import index_policy
+    ns = load_app_symbols('prepare_short_wave_spec', '_safe_number', 'index_plan_protection_card', 'model_protection_text')
+    prepare = ns['prepare_short_wave_spec']
+    direction = '偏多' if sign == 1 else '偏空'
+    cfg = index_policy.current()
+    versions = set()
+    for hour in (10, 19, 2):
+        now = datetime.fromisoformat(f'2026-12-18T{hour:02}:05:00+08:00')
+        def time_at(s):
+            return (now + timedelta(seconds=s)).isoformat()
+        plan = dict(draft(sign), 進場許可=True, 策略版本='V1.2-'+cfg['tag'],
+                    計畫發布時間=time_at(0), 來源時間=time_at(0), 條件快照={})
+        snap = dict(fresh=True, live_price=40000, live_snapshot={'contract_code':plan['代碼']},
+                    decision_time=time_at(0), short_wave_direction=direction, short_wave_trading_day=plan['交易日'],
+                    hourly={'direction':direction}, intraday_state=dict(is_up_bar=sign>0, is_down_bar=sign<0),
+                    short_wave=dict(ema_fast=40000, ema_slow=40000-sign, completed_bar_end=time_at(0)))
+        index_policy.attach([plan], snap, cfg)
+        for count in (1, 2, 3):
+            prev = dict(contract=plan['代碼'], day=plan['交易日'], direction=direction,
+                        stops=count, last_stop=time_at(-29))
+            cursors = {'_short_wave_direction':prev}
+            assert prepare([plan], [], snap, cursors, True) is None
+            assert snap['short_wave_permission'] == '停損冷卻 30 秒'
+            prev['last_stop'] = time_at(-30)
+            spec = prepare([plan], [], snap, cursors, True)
+            assert not wave.cooldown(prev, time_at(0), spec)
+        versions.add(spec['策略版本'])
+        assert wave.night(spec)
+        assert prepare([plan], [], dict(snap, live_price=plan['目標價']), {}, True) is None
+        row = new_trade(spec)
+        for i, distance in enumerate([1, 2, 78, 80], 1):
+            row = advance(row, dict(來源時間=time_at(i), 交易日=plan['交易日'], 有效=True,
+                價格=40000+sign*distance, 串流識別='tmf', 序號=i, 進場許可=True,
+                短波共振=True, 短波許可計畫ID=row['原始計畫ID']))
+            if i == 1:
+                assert not row.get('進場時間')
+            elif i == 2:
+                assert row['進場時間'] == time_at(2)
+                assert '0.75R' in ns['index_plan_protection_card'](row)['detail']
+            elif i == 3:
+                assert not row.get('保利價')
+            else:
+                assert sign*(row['保利價']-row['模擬進場價']) > 0
+    assert len(versions) == 1

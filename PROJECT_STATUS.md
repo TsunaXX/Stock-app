@@ -8,12 +8,17 @@
 | 主要倉庫 | TsunaXX/Stock-app |
 | 備份倉庫 | XTsunaX/Stock-app；本檔不代表備份已完成最新同步 |
 | 開發分支 | main |
-| 最近功能程式基準 | 0cfd6cb（微台 IG2，基於 main c5196d0） |
+| 最近功能程式基準 | fc60d65（微台 IG3，基於 main dc5361c） |
 | 正式 Release | 本次未建立 Release |
 | 正式部署版本 | [PR #169](https://github.com/TsunaXX/Stock-app/pull/169) 2026-12-18 06:07:13 合併至 main 435aec3。06:07:16 Streamlit 已更新，06:08:28 重新啟動。06:11 驗收新版報表說明，程序 SHA 及休市中 IG2 標籤未核對。 |
 | 電腦本機版本／未提交修改 | main 已快轉至 435aec3，未納入附件與本機快取。 |
 
 ## 當前結果
+
+### 2026-12-18 微台 IG3
+
+- 日夜盤短波新計畫共用鎖定五版、30 秒停損冷卻、兩筆成交與共振保利。15／60 分既有共用條件不變。見 tests/test_short_wave_night.py。
+- 編譯、阻斷性 Ruff 與本機 83 項相關測試通過。待雙版本 CI、部署及開盤驗收。
 
 ### 2026-12-18 微台 IG2
 
