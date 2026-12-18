@@ -8,17 +8,19 @@
 | 主要倉庫 | TsunaXX/Stock-app |
 | 備份倉庫 | XTsunaX/Stock-app；本檔不代表備份已完成最新同步 |
 | 開發分支 | main |
-| 最近功能程式基準 | 43a3297（股票試撮與缺棒參考，基於 main 1a7b7dc） |
+| 最近功能程式基準 | 1c532eb（股票盤中參考與舊行情模組相容，基於 main a86be48） |
 | 正式 Release | 本次未建立 Release |
 | 正式部署版本 | [PR #170](https://github.com/TsunaXX/Stock-app/pull/170) 2026-12-18 06:25:58 合併至 main 03d5414。06:26:02 Streamlit 更新，休市重啟後確認 IG3 說明，程序 SHA 未核對。 |
-| 電腦本機版本／未提交修改 | codex/auction-reference 基於 PR #174 回退版，未納入附件與本機快取。 |
+| 電腦本機版本／未提交修改 | codex/auction-hot-load 基於 PR #175，未納入附件與本機快取。 |
 
 ## 當前結果
+
+- [PR #175](https://github.com/TsunaXX/Stock-app/pull/175) 10:25:08 合併，Streamlit 10:25:12 接收，10:26 看見舊版說明，有持倉與待同步未重啟。將顯示計算獨立至 stock_intraday_reference.py，避免快取舊模組時無法取得新函式。18 項相關測試、編譯與 Ruff 通過。待 CI 與實際行情驗收。
 
 ### 2026-12-18 股票緩撮行情與缺棒參考
 
 - 以 PR #174 恢復的開盤版為基準。股票主表和獨立分析保留末筆成交時間，盤中試撮另列。缺棒先用當日可用價格估算，再看完整日 K，僅供參考。股票與微台停損冷卻維持 180 秒及 30 秒。
-- 本機 85 項相關測試與新增 8 項案例通過，另通過編譯及 Ruff。待全套測試、CI、部署及實際緩撮驗收。詳見 docs/MAINTENANCE_REFERENCE.md。
+- 本機 85 項相關測試與新增 8 項案例通過，另通過編譯及 Ruff。[PR #175 CI](https://github.com/TsunaXX/Stock-app/actions/runs/50208119086) 3.12、3.14 各通過 942 項。詳見 docs/MAINTENANCE_REFERENCE.md。
 
 ### 2026-12-18 微台 IG3
 
