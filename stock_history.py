@@ -73,15 +73,20 @@ def update(entry, quote, now, closed, pool, fetch, overlay, monotonic, report):
     minute = stamp.floor("min")
     if not (540 <= minute.hour * 60 + minute.minute < 810) or quote is None:
         data.attrs.pop("stock_health", None)
+        data.attrs.pop("stock_diagnostic", None)
         return data
     data.attrs['stock_health'] = '缺資料'
+    data.attrs['stock_diagnostic'] = '成交時間待確認'
     raw_time = getattr(quote, "updated_at", None)
     if raw_time is None:
         return data
     source = pd.Timestamp(raw_time)
     if source.tzinfo is not None:
         source = source.tz_convert("Asia/Taipei").tz_localize(None)
-    if not 0 <= (stamp - source).total_seconds() <= 30:
+    age = (stamp - source).total_seconds()
+    if not 0 <= age <= 30:
+        if age > 30:
+            data.attrs['stock_diagnostic'] = '成交報價過期'
         return data
     minute = source.floor("min")
     if minute.hour < 9:
@@ -126,6 +131,12 @@ def update(entry, quote, now, closed, pool, fetch, overlay, monotonic, report):
     if issues or total is None:
         reason = "補齊中" if "repair" in entry else "缺資料"
     data.attrs["stock_health"] = reason
+    diagnostics = {'開盤': '開盤分 K 缺漏', '近五分': '近五分 K 缺漏', '分 K': '分 K 缺漏',
+                   '比較量': '歷史比較量不足', '累積量': '累積量不符'}
+    details = [f"{day:%m/%d} {diagnostics[issue]}" for day, issue in issues.items()]
+    if total is None:
+        details.append('缺累積成交量')
+    data.attrs["stock_diagnostic"] = '、'.join(details)
     return data
 
 
