@@ -3,14 +3,16 @@ from math import isfinite
 
 import pandas as pd
 
-HELP = "盤中試撮另列，成交價保留末筆。缺棒時以當日成交區間、均價或日 K 顯示參考，保 ≈ 為 1R 啟動估值。"
+HELP = "盤中試撮另列，成交價保留末筆。缺棒時以當日成交區間與均價，或最新成交一跳、四分之一 ATR 估停。仍無點位時檢查日 K 參考，保 ≈ 為 1R 啟動估值。"
 
 
 def reference_prices(frame, quote, now):
     """Display-only observations. Do not fill missing minutes or change the audited frame."""
     end = pd.Timestamp(now).tz_localize(None)
     start = end.normalize() + pd.Timedelta(hours=9)
-    stamp = pd.Timestamp(getattr(quote, 'updated_at', None))
+    stamp = pd.to_datetime(getattr(quote, 'updated_at', None), errors='coerce')
+    if stamp is None:
+        stamp = pd.NaT
     if stamp.tzinfo:
         stamp = stamp.tz_convert('Asia/Taipei').tz_localize(None)
     def price(key):
@@ -36,3 +38,54 @@ def reference_prices(frame, quote, now):
     typical = (bars.High + bars.Low + bars.Close) / 3
     mean = float((typical * bars.Volume).sum() / bars.Volume.sum())
     return stamp, latest, max(latest, float(bars.High.max())), min(latest, float(bars.Low.min())), mean
+
+
+def local_reference(row, basis, now, direction, move, rounded, fmt):
+    """Last observed trade, one tick trigger, quarter ATR stop. No execution state."""
+    def positive(value):
+        try:
+            n = float(value)
+            return n if isfinite(n) and n > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    end = pd.Timestamp(now).tz_localize(None)
+    start = end.normalize() + pd.Timedelta(hours=9)
+    choices = [(row.get('_quote_time'), row.get('收盤價'))]
+    if isinstance(basis, tuple) and len(basis) == 5:
+        choices.append(basis[:2])
+    valid = []
+    for raw, value in choices:
+        stamp = pd.to_datetime(raw, errors='coerce')
+        if pd.isna(stamp) or not positive(value):
+            continue
+        if stamp.tzinfo:
+            stamp = stamp.tz_convert('Asia/Taipei').tz_localize(None)
+        if start <= stamp <= end:
+            valid.append((stamp, float(value)))
+    if not valid:
+        return
+    stamp, price = max(valid, key=lambda pair: pair[0])
+    top = positive(row.get('_交易日漲停價')) or positive(row.get('當日漲停價'))
+    bottom = positive(row.get('_交易日跌停價')) or positive(row.get('當日跌停價'))
+    atr = positive(row.get('_risk_atr14'))
+    if not (bottom and top and bottom <= price <= top and atr):
+        return
+    if direction not in ('多', '多頭', '空', '空頭'):
+        direction = row.get('_系統方向')
+        if direction not in ('多', '多頭', '空', '空頭'):
+            anchor = positive(row.get('_strategy_close'))
+            if not anchor or anchor == price:
+                return
+            direction = '多' if price > anchor else '空'
+    sign = 1 if direction.startswith('多') else -1
+    entry = move(price, sign)
+    stop = rounded(price - sign * atr / 4)
+    if not bottom <= stop <= top or sign * (price - stop) <= 0:
+        return
+    target = rounded(min(top, max(bottom, entry + 1.5 * (entry - stop))))
+    if not bottom <= target <= top or sign * (target - entry) <= 0:
+        return
+    activation = rounded(2 * entry - stop)
+    protection = '≈' + fmt(activation) if min(entry, target) < activation < max(entry, target) else '—'
+    return (f'{direction[0]}·盤中參考｜進 {fmt(entry)}｜目 {fmt(target)}｜停 {fmt(stop)}｜保 {protection}', stamp)

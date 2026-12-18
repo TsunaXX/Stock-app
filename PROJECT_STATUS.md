@@ -15,6 +15,8 @@
 
 ## 當前結果
 
+- 股票當沖 SD5／A1 將原計畫同向冷卻調至 60 秒，補強盤中參考，另列含成本的加碼及攤平配對。舊交易、正式績效及其他市場不變。tests/test_stock_sd5.py 本機 20 項通過，完整回歸、CI 及正式站盤中驗收待核對。基準 0b3b08f。
+
 - 忽略名單改以股號為選項值，顯示股名及股號。既有選股名稱優先於本機名稱表，名稱未知只顯示股號，補入證交所核對的 6614 資拓宏宇。編譯與名稱、取消勾選 AppTest 通過，[PR #180](https://github.com/TsunaXX/Stock-app/pull/180) 2026-12-18 18:40:40 合併；[CI](https://github.com/TsunaXX/Stock-app/actions/runs/50277207273) Python 3.12／3.14 各 971 項通過。正式站執行版本及手機版待驗收。
 
 - 2026-12-18 18:01:42（台灣時間）[PR #179](https://github.com/TsunaXX/Stock-app/pull/179) 合併至 main c6cdcf5。[GitHub CI](https://github.com/TsunaXX/Stock-app/actions/runs/50270739919) Python 3.12、3.14 各通過 970 項。正式站執行版本未核對，待驗收。
