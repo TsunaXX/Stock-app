@@ -45,13 +45,22 @@ def verified_ticks(first, last, payload):
         return None
     if start[0].hour < 9 or (end[0].hour, end[0].minute) >= (13, 25):
         return None  # No auctions or odd-lot after-hours in a recoverable interval.
+    # Shioaji's documented RangeTime example encodes Taiwan wall time as epoch
+    # nanoseconds. Some evidence providers use UTC epoch; accept either only
+    # when the same exact live anchors and market volume reconcile.
+    return (_anchored_ticks(start, end, payload, taiwan_wall=True)
+            or _anchored_ticks(start, end, payload, taiwan_wall=False))
+
+
+def _anchored_ticks(start, end, payload, *, taiwan_wall):
     try:
         ts, prices, vols = (getattr(payload, k) for k in ('ts', 'close', 'volume'))
         if not (0 < len(ts) == len(prices) == len(vols) <= 20000):
             return None
         ticks = []
         for t, p, v in zip(ts, prices, vols):
-            when = pd.Timestamp(int(t), unit='ns', tz='Asia/Taipei')
+            when = (pd.Timestamp(int(t), unit='ns').tz_localize('Asia/Taipei') if taiwan_wall
+                    else pd.Timestamp(int(t), unit='ns', tz='Asia/Taipei'))
             if not start[0] <= when <= end[0]:
                 continue
             price, lots = float(p), float(v)

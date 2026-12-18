@@ -18,6 +18,14 @@ def fixture(middle=104, end=111):
     return holding, terminal, raw
 
 
+def test_broker_range_taiwan_wall_clock_matches_the_same_live_anchors():
+    holding, terminal, raw = fixture()
+    raw.ts = [t + 8 * 60 * 60 * 10**9 for t in raw.ts]
+    ticks = verified_ticks(first_anchor(holding), terminal, raw)
+    assert ticks is not None
+    assert [lots for _, _, lots in ticks] == [3, 2]
+
+
 @pytest.mark.parametrize('failure',['missing','duplicate','out_of_order','wrong_anchor','bad_volume'])
 def test_unverifiable_ranges_keep_gap(failure):
     holding, terminal, raw = fixture()
