@@ -267,17 +267,24 @@ def _stream_payload(api, payload, security_type):
             trial = bool(getattr(payload, 'simtrade', False))
             clock = updated_at.time()
             slot = ('stock_trial_quotes' if trial and clock < dt_time(9)
+                    else 'stock_intraday_trials' if trial and clock < dt_time(13, 30)
                     else 'stock_auction_closes' if not trial and dt_time(13, 30) <= clock < dt_time(13, 34)
                     and (values.get('volume') or 0) > 0 else None)
             if slot and close is not None and close > 0 and getattr(payload, 'datetime', None) is not None:
                 cache = state.setdefault(slot, {})
                 if code not in cache or updated_at >= cache[code]['time']:
                     cache[code] = {'time': updated_at, 'price': close, 'change': change}
+            if not trial and close and close > 0 and getattr(payload, 'datetime', None) is not None:
+                indicative = state.get('stock_intraday_trials', {}).get(code)
+                if indicative and updated_at >= indicative['time']:
+                    state['stock_intraday_trials'].pop(code)
             if trial:
                 return  # Indicative prices never enter regular quotes or model evidence.
         if close is not None and close > 0 and getattr(payload, 'datetime', None) is not None:
             state['last_stream_activity'] = time.monotonic()
         previous = state['quotes'].get(code, {})
+        if security_type == 'STK' and previous.get('updated_at') and previous['updated_at'].date() != updated_at.date():
+            previous = {}
         previous.update(values)
         state['quotes'][code] = previous
         buffer = state.get('model_tick_buffers', {}).get(code)
@@ -5362,6 +5369,7 @@ def mark_shioaji_transport_down(state):
     if state.get('retired') or state.get('connection_down'):
         return
     state['model_stream_epoch'] = state.get('model_stream_epoch', 0) + 1
+    state.pop('stock_intraday_trials', None)
     state.setdefault('connection_down_since', time.monotonic())
     state['connection_down'] = True
     for quote in state.get('quotes', {}).values():
@@ -13081,7 +13089,7 @@ def has_trade_prediction_signal(value, source_row=None):
     if '已出場' in text or '取消進場' in text:
         return False
     text = re.sub(r'距進[^｜]*｜|待進場⚠?(?:[0-9]+次)?(?=｜|$)', '', text)
-    if any(word in text for word in ('等待', '觀望', '資料不足', '待調整', '不建立', '待確認', '待進', '失效', '不追價', '追蹤', '沿用', '開盤參考', '候選預判', '已收盤', '目標觸價')):
+    if any(word in text for word in ('等待', '觀望', '資料不足', '待調整', '不建立', '待確認', '待進', '失效', '不追價', '追蹤', '沿用', '開盤參考', '盤中參考', '日K參考', '候選預判', '已收盤', '目標觸價')):
         return False
     return all(value is not None for value in parse_trade_plan_numbers(text).values())
 
@@ -15235,7 +15243,7 @@ def save_data_cache(
 
         df_save.drop(
             columns=[
-                '_auto_note'
+                '_auto_note', '_quote_reference'
             ],
             errors='ignore',
             inplace=True,
@@ -23358,6 +23366,8 @@ def render_stock_preopen_reference(rows, room, now, expected_day, direction_choi
         plans = rows['進出場預判'].fillna('').astype(str)
         pending = plans.isin(['', '—', '觀望', '等待']) | plans.str.startswith(('觀望｜', '等待｜'))
         pending &= ~plans.str.contains('停 |進 |失效|不追價|取消|漲跌停價尚未確認')
+        if now.time() >= dt_time(9, 15):
+            pending &= rows['_daytrade_health'].isin(['補齊中', '缺資料'])
         if '盤中觸發' in rows:
             pending &= ~rows['盤中觸發'].astype(str).str.startswith('不交易')
         if '訊號狀態' in rows:
@@ -23415,11 +23425,14 @@ def render_stock_preopen_reference(rows, room, now, expected_day, direction_choi
             live_side = str(row.get('建議方向', ''))
             if ('空' if side == '多頭' else '多') in live_side:
                 continue
-            price = _safe_number(row.get('_daytrade_close'))
+            gap = row.get('_daytrade_health') in ('補齊中', '缺資料')
+            price = _safe_number(row.get('收盤價' if gap else '_daytrade_close'))
             stop, target_price = diagnostic['停損價'], diagnostic['目標價']
             if price and not min(stop, target_price) < price < max(stop, target_price):
                 continue
             label = '開盤參考' if diagnostic['預判分級'] == '開盤參考' else '開盤參考·候選'
+            if gap:
+                label = '日K參考' if diagnostic['預判分級'] == '開盤參考' else '日K參考·候選'
             rows.at[index, '_預判階段'] = 'reference'
             rows.at[index, '進出場預判'] = f"{side[0]}·{label}｜{summary}"
             original = str(row['進出場預判'])
@@ -23453,7 +23466,9 @@ def apply_opening_reference(rows, stock, mode, direction_choice='系統自動', 
     now = datetime.now(pytz.timezone('Asia/Taipei'))
     if stock:
         if model_market_open({'市場': '股票'}, now):
-            if mode == '當沖' and room is not None and dt_time(9) <= now.time() < dt_time(9, 15):
+            gaps = '_daytrade_health' in rows and rows['_daytrade_health'].isin(['補齊中', '缺資料']).any()
+            if (mode == '當沖' and room is not None and dt_time(9) <= now.time() < dt_time(13, 25)
+                    and (now.time() < dt_time(9, 15) or gaps)):
                 expected_day = latest_completed_stock_trading_date(now).strftime('%Y/%m/%d')
                 render_stock_preopen_reference(rows, room, now, expected_day, direction_choice, {}, opening=True)
             return
@@ -23560,10 +23575,14 @@ def display_trade_plan_levels(rows, column, hints=False):
             return
         for i, row in rows.iterrows():
             plan = str(row.get(column, ''))
+            if column == '進出場預判' and row.get('_預判階段') == 'reference':
+                rows.at[i, '_提示狀態'] = rows.at[i, '_提示摘要'] = ''
+                continue
             if (column == '進出場預判' and str(row.get('_daytrade_health')) in ('補齊中', '缺資料')
                     and row.get('_預判階段') not in ('holding', 'reference')
-                    and not any(word in plan for word in ('已進場', '已出場', '取消進場', '已收盤'))):
-                rows.at[i, column] = row['_daytrade_health']
+                    and not any(word in plan for word in ('已進場', '已出場', '取消進場', '已收盤', '失效', '不追價'))):
+                note = row.get('_quote_note')
+                rows.at[i, column] = note if isinstance(note, str) else row['_daytrade_health']
                 rows.at[i, '_預判階段'] = 'inactive'
                 rows.at[i, '_提示狀態'] = rows.at[i, '_提示摘要'] = ''
                 continue
@@ -25143,6 +25162,7 @@ def refresh_daytrade_metrics_for_codes(stock_data, sj_logged_in=False, sj_api=No
                 '_daytrade_adaptive': False, '_daytrade_volume_ratio': None,
                 '_daytrade_recent_volume_ratio': None, '_daytrade_data_time': None}
     snapshot_map = fetch_stock_snapshot_map(sj_api, codes, snapshot_fallback=not stream_only)
+    observed = snapshot_map
     if stream_only:
         snapshot_map = {code: quote for code, quote in snapshot_map.items()
                         if fresh_strategy_stream_quote(quote, now_tw)}
@@ -25152,13 +25172,20 @@ def refresh_daytrade_metrics_for_codes(stock_data, sj_logged_in=False, sj_api=No
             contract = get_shioaji_stock_contract(sj_api, code)
             intraday_df = get_strategy_intraday_history(sj_api, contract, wait=not stream_only)
             snapshot = snapshot_map.get(code)
+
+            def unavailable(reason):
+                from stock_history import reference_prices
+                result = incomplete(reason)
+                result['_quote_reference'] = reference_prices(intraday_df, observed.get(code), now_tw)
+                return result
+
             if snapshot is None and (stream_only or active):
-                return code, incomplete('缺資料') if active else None
+                return code, unavailable('缺資料') if active else None
             health = intraday_df.attrs.get('stock_health', '')
             if active and not intraday_df.empty and 'stock_health' not in intraday_df.attrs:
                 health = '缺資料'
             if active and health:
-                return code, incomplete(health)
+                return code, unavailable(health)
             metrics = calculate_daytrade_metrics(
                 intraday_df, live_snapshot=snapshot, now_tw=now_tw,
                 interval_label=interval_label,
@@ -25187,9 +25214,9 @@ def refresh_daytrade_metrics_for_codes(stock_data, sj_logged_in=False, sj_api=No
             if active and metrics and 'stock_health' in intraday_df.attrs:
                 from stock_history import ready
                 if not ready(metrics):
-                    return code, incomplete('缺資料')
+                    return code, unavailable('缺資料')
             if active and not metrics:
-                return code, incomplete('補齊中' if intraday_df.empty else '缺資料')
+                return code, unavailable('補齊中' if intraday_df.empty else '缺資料')
             if metrics:
                 metrics['_daytrade_health'] = ''
             return code, metrics
@@ -25205,6 +25232,12 @@ def refresh_daytrade_metrics_for_codes(stock_data, sj_logged_in=False, sj_api=No
         if not metrics:
             continue
         row_mask = refreshed['代號'].astype(str) == code
+        reference = metrics.pop('_quote_reference', None)
+        if reference is not None or '_quote_reference' in refreshed:
+            if '_quote_reference' not in refreshed:
+                refreshed['_quote_reference'] = None
+            for i in refreshed.index[row_mask]:
+                refreshed.at[i, '_quote_reference'] = reference
         for column, value in metrics.items():
             refreshed.loc[row_mask, column] = value
         if not metrics.get('_daytrade_health'):
@@ -26636,6 +26669,36 @@ def stock_close_display_rows(rows, quotes):
     return display
 
 
+def stock_gap_reference(row, direction, now):
+    # Called on the view only, after tracker submission. No new permissions or alerts.
+    values = row.get('_quote_reference')
+    if not isinstance(values, tuple) or len(values) != 5:
+        return
+    stamp, price, high, low, mean = values
+    if stamp.date() != now.date() or stamp > now.replace(tzinfo=None):
+        return
+    up = _safe_number(row.get('_交易日漲停價')) or _safe_number(row.get('當日漲停價'))
+    down = _safe_number(row.get('_交易日跌停價')) or _safe_number(row.get('當日跌停價'))
+    if not up or not down or not 0 < down <= low <= price <= high <= up or not low <= mean <= high:
+        return
+    if direction not in ('多', '多頭', '空', '空頭'):
+        direction = '多' if price > mean else '空' if price < mean else row.get('_系統方向')
+    if direction not in ('多', '多頭', '空', '空頭'):
+        return
+    sign = 1 if direction.startswith('多') else -1
+    entry = move_tick(high if sign > 0 else low, sign)
+    stop = round_to_tick(mean)
+    if sign * (price - stop) < 0 or sign * (entry - stop) <= 0:
+        return
+    target = round_to_tick(max(down, min(up, entry + 1.5 * (entry - stop))))
+    if not down <= entry <= up or sign * (target - entry) <= 0:
+        return
+    activation = round_to_tick(2 * entry - stop)
+    protect = '≈' + fmt_price(activation) if min(entry, target) < activation < max(entry, target) else '—'
+    return (f'{direction[0]}·盤中參考｜進 {fmt_price(entry)}｜目 {fmt_price(target)}'
+            f'｜停 {fmt_price(stop)}｜保 {protect}')
+
+
 def render_stock_auction_prices(rows, room, mode=None, direction_choice='系統自動'):
     now = datetime.now(pytz.timezone('Asia/Taipei'))
     if rows.empty:
@@ -26655,6 +26718,26 @@ def render_stock_auction_prices(rows, room, mode=None, direction_choice='系統�
     api = st.session_state.get('sj_api')
     trial = dt_time(8, 45) <= clock < dt_time(9) and bool(st.session_state.get(f'{room}_auto_timer_seconds'))
     streamed = {}
+    intraday = dt_time(9) <= clock < dt_time(13, 30)
+    indicative = {}
+    quiet = {}
+    if api is not None and intraday and st.session_state.get(f'{room}_auto_timer_seconds'):
+        stream = _stream_state(api)
+        local = now.replace(tzinfo=None)
+        with stream['lock']:
+            for code in codes:
+                key = stream.get('aliases', {}).get(code, code)
+                last = stream['quotes'].get(key, {})
+                stamp = last.get('updated_at')
+                if (stamp and stamp.date() == local.date() and dt_time(9) <= stamp.time()
+                        and last.get('source') in ('stream', 'stream_stale') and (last.get('close') or 0) > 0
+                        and (local - stamp).total_seconds() > 30):
+                    quiet[code] = dict(time=stamp, price=last['close'], change=last.get('change_price'))
+                item = stream.get('stock_intraday_trials', {}).get(key)
+                if (item and not stream.get('connection_down') and not stream.get('retired')
+                        and (not stamp or item['time'] > stamp)
+                        and 0 <= (local - item['time']).total_seconds() <= 30):
+                    indicative[code] = item
     if api is not None and (trial or clock >= dt_time(13, 30)):
         stream = _stream_state(api)
         local = now.replace(tzinfo=None)
@@ -26690,11 +26773,58 @@ def render_stock_auction_prices(rows, room, mode=None, direction_choice='系統�
         st.caption(message)
         quotes = {**streamed, **official}
     else:
-        quotes = {}
+        quotes = quiet
     display = stock_close_display_rows(rows, quotes) if quotes else rows.copy()
+    notes = {}
+    if intraday and (indicative or quiet or '盤中觸發' in display or '_daytrade_health' in display):
+        for index, row in display.iterrows():
+            code = str(row['代號'])
+            item = indicative.get(code)
+            if item:
+                notes[index] = f"試撮 {fmt_price(item['price'])} {item['time']:%H:%M:%S}"
+                if code in quiet:
+                    notes[index] += f"｜末筆 {quiet[code]['time']:%H:%M:%S}"
+            elif code in quiet:
+                notes[index] = f"末筆 {quiet[code]['time']:%H:%M:%S}"
+                if stream.get('connection_down'):
+                    notes[index] += '｜斷線'
+            health = str(row.get('_daytrade_health'))
+            if (mode == '當沖' and '進出場預判' in display and health not in ('缺資料', '補齊中')
+                    and str(row.get('盤中觸發', '')).startswith('資料不足')):
+                health = '缺資料'
+                display.at[index, '_daytrade_health'] = health
+            if mode != '當沖' or health not in ('缺資料', '補齊中') or '進出場預判' not in display:
+                continue
+            plan = str(row.get('進出場預判'))
+            if (row.get('_預判階段') == 'holding' or any(word in plan for word in
+                    ('已進場', '已出場', '取消進場', '已收盤', '失效', '不追價'))):
+                continue
+            blocked = (str(row.get('盤中觸發')).startswith('不交易') or str(row.get('風險')).startswith('🚫')
+                       or str(row.get('訊號狀態')).startswith('⛔'))
+            if blocked or clock >= dt_time(13, 25):
+                display.at[index, '_quote_note'] = '暫停交易' if blocked else '收盤集合競價'
+                display.at[index, '進出場預判'] = display.at[index, '_quote_note']
+                continue
+            basis = row.get('_quote_reference')
+            if (isinstance(basis, tuple) and basis[0].date() == now.date()
+                    and basis[0] <= now.replace(tzinfo=None)):
+                notes.setdefault(index, f"參考 {fmt_price(basis[1])} {basis[0]:%H:%M:%S}")
+            reference = stock_gap_reference(row, direction_choice, now)
+            if reference:
+                display.at[index, '進出場預判'] = reference
+                display.at[index, '_預判階段'] = 'reference'
+            else:
+                display.at[index, '進出場預判'] = '等待'
+                display.at[index, '_quote_note'] = '等待有效價位'
+            notes[index] = notes.get(index, '待確認') + '｜' + health
+            if '量能' in display:
+                display.at[index, '量能'] = '待確認'
     if mode:
         apply_opening_reference(display, True, mode, direction_choice, room=room,
                                 trials={code: item['price'] for code, item in streamed.items()} if trial else None)
+    for index, note in notes.items():
+        col = '資料狀態' if '資料狀態' in display else '狀態'
+        display.at[index, col] = note
     return display
 
 
@@ -27606,7 +27736,7 @@ if tab1.open and stock_strategy_tab.open:
                                                 st.session_state.get('sj_api', None),
                                                 visible_codes=st.session_state.get('stock_main_visible_codes', df_display['代號'].astype(str).tolist()),
                                             )
-                                        if updated_count or quote_count:
+                                        if updated_count or quote_count or '_quote_reference' in refreshed_data:
                                             st.session_state.stock_data = refreshed_data
                                             if quote_count:
                                                 st.session_state.last_rt_update_time = datetime.now(
@@ -27635,7 +27765,7 @@ if tab1.open and stock_strategy_tab.open:
                                                     if column.startswith(('_daytrade_', '_quote_', '_交易日')) or column in (
                                                         '收盤價', '漲跌幅', '成交價價差', '當日漲停價', '當日跌停價',
                                                     ):
-                                                        df_display.at[index, column] = value
+                                                        set_futures_row_values(df_display, index, {column: value})
                                                 ma5 = _safe_number(live_row.get('_ma5'))
                                                 price = _safe_number(live_row.get('收盤價'))
                                                 if ma5 is not None and price is not None:
@@ -27889,7 +28019,7 @@ if tab1.open and stock_strategy_tab.open:
                         "風險": st.column_config.TextColumn("處置／注意", width=stock_content_width('風險', 88, full_content=True), disabled=True, help="注意累計 N 次＝近期連續／累計達官方注意標準的次數；「下個開盤日處置」為尚未生效的預告，仍依原進場條件判斷；已生效則顯示「處置中」。"),
                         "訊號狀態": st.column_config.TextColumn(width=stock_content_width('訊號狀態', 56, full_content=True), disabled=True, help=stock_status_help(table_display)),
                         "市場一致": st.column_config.TextColumn(width=stock_content_width('市場一致', 56, 120), disabled=True, help="目前方向是否與近月臺指期環境一致；不改變原排序。"),
-                        "資料狀態": st.column_config.TextColumn(width=stock_content_width('資料狀態', 56, 150), disabled=True, help="顯示即時、手動／暫存、官方日行情或資料過期。"),
+                        "資料狀態": st.column_config.TextColumn(width=_content_column_width(table_display.get('資料狀態'), 56, full_content=True), disabled=True, help="顯示即時、手動／暫存、官方日行情或資料過期。"),
                         "買賣價差": st.column_config.TextColumn(
                             width=stock_content_width('買賣價差', 56, 96), disabled=True,
                             help="即時最佳賣價與最佳買價的距離，換算為跳動單位；跳數越少通常代表報價較連續、進出成本較低。無即時買賣價時顯示「—」。"
@@ -28555,7 +28685,7 @@ if tab1.open and stock_strategy_tab.open:
                                 "信心判讀": st.column_config.TextColumn(width=indep_content_width('信心判讀', 48, 96), disabled=True),
                                 "支撐壓力": st.column_config.TextColumn(width=indep_content_width('支撐壓力', 76), disabled=True),
                                 "市場一致": st.column_config.TextColumn(width=indep_content_width('市場一致', 56, 120), disabled=True),
-                                "資料狀態": st.column_config.TextColumn(width=indep_content_width('資料狀態', 56, 150), disabled=True),
+                                "資料狀態": st.column_config.TextColumn(width=indep_content_width('資料狀態', 56, full_content=True), disabled=True),
                             })
                             if indep_is_daytrade:
                                 indep_column_config.update({
