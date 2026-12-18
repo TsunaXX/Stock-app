@@ -10,14 +10,15 @@
 | 開發分支 | main |
 | 最近功能程式基準 | 648eee4（處置提示與行情分開顯示，基於 main 6d08578） |
 | 正式 Release | 本次未建立 Release |
-| 正式部署版本 | [PR #170](https://github.com/TsunaXX/Stock-app/pull/170) 2026-12-18 06:25:58 合併至 main 03d5414。06:26:02 Streamlit 更新，休市重啟後確認 IG3 說明，程序 SHA 未核對。 |
-| 電腦本機版本／未提交修改 | codex/disposition-quote 基於 PR #176，未納入附件與本機快取。 |
+| 正式部署版本 | [PR #177](https://github.com/TsunaXX/Stock-app/pull/177) 2026-12-18 10:48:19 合併至 main 7dbd0b0。Streamlit 10:48:22 更新，10:49:47 重啟，10:57:17 確認新版參考行情，程序 SHA 未核對。 |
+| 電腦本機版本／未提交修改 | main 7dbd0b0，未納入附件與本機快取。 |
 
 ## 當前結果
 
-- [PR #176](https://github.com/TsunaXX/Stock-app/pull/176) 已合併，雙版本 CI 通過。股票主表和獨立分析有處置預告或處置風控時仍保留報價，能估算時列盤中參考，保留原有風控與成交驗證。12 項行情測試通過，待合併與正式站驗收。
+- [PR #176](https://github.com/TsunaXX/Stock-app/pull/176) 已合併，雙版本 CI 通過。股票主表和獨立分析有處置預告或處置風控時仍保留報價，能估算時列盤中參考，保留原有風控與成交驗證。12 項行情測試通過。[PR #177 CI](https://github.com/TsunaXX/Stock-app/actions/runs/50211140363) Python 3.12／3.14 各通過 946 項。
+- 10:57:17 正式站主表已還原 6 檔，08:55–13:45 每 2 秒自動更新，7 項訂閱皆收到行情。核對新版試撮說明、盤中參考與報價待確認。重啟期間模擬持倉有行情缺口，維持待確認，不推測成交。雲端 10:54:39 回讀後待同步為 0，10:57:14 回讀後仍有 2 筆待同步。實際緩撮、處置預告與處置中分別同場驗收及獨立分析實盤仍待核對。
 
-- [PR #175](https://github.com/TsunaXX/Stock-app/pull/175) 10:25:08 合併，Streamlit 10:25:12 接收，10:26 看見舊版說明，有持倉與待同步未重啟。將顯示計算獨立至 stock_intraday_reference.py，避免快取舊模組時無法取得新函式。18 項相關測試、編譯與 Ruff 通過。待 CI 與實際行情驗收。
+- [PR #175](https://github.com/TsunaXX/Stock-app/pull/175) 10:25:08 合併，Streamlit 10:25:12 接收，10:26 看見舊版說明，有持倉與待同步未重啟。將顯示計算獨立至 stock_intraday_reference.py，避免快取舊模組時無法取得新函式。18 項相關測試、編譯與 Ruff 通過。後續重啟與驗收見上。
 
 ### 2026-12-18 股票緩撮行情與缺棒參考
 
