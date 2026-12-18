@@ -349,3 +349,55 @@ def test_prewarm_without_quote_audits_historical_open_and_reuses_bounded_jobs():
     pool.jobs[0][0].set_result(clean)
     assert prewarm() == '開盤分 K 已核對'
     assert len(pool.jobs) == 1 and set(entry['data'].index.date) == set(previous)
+
+
+def test_archival_ticks_fill_only_a_missing_minute_when_original_anchors_agree():
+    day = pd.Timestamp('2026-12-16').date()
+    start = pd.Timestamp('2026-12-16 09:00:00')
+    index = pd.date_range(start, periods=4, freq='min')
+    good = pd.DataFrame(dict(Open=[80., 81., 82., 83.], High=[81., 82., 83., 84.],
+                             Low=[80., 81., 82., 83.], Close=[81., 82., 83., 84.], Volume=[10, 16, 12, 14]),
+                        index=index)
+    partial = good.drop(index[1])
+    times = [t + pd.Timedelta(seconds=offset) for t in index[:3] for offset in (1, 2)]
+    raw = SimpleNamespace(ts=[(t-pd.Timedelta(hours=8)).value for t in times],
+                          close=[80, 81, 81, 82, 82, 83], volume=[4, 6, 7, 9, 5, 7])
+    fixed = history.repair_from_opening_ticks(partial, day, raw)
+    pd.testing.assert_frame_equal(fixed, good, check_freq=False, check_dtype=False)
+    bad = SimpleNamespace(**vars(raw))
+    bad.volume = [4, 6, 7, 9, 5, 8]
+    assert history.repair_from_opening_ticks(partial, day, bad).equals(partial)
+    assert history.repair_from_opening_ticks(partial, day, None).equals(partial)
+    assert history.repair_from_opening_ticks(partial.drop(index[2]), day, raw).equals(partial.drop(index[2]))
+    assert len(history.repair_from_opening_ticks(partial, day, raw)) == 4  # No synthetic bars beyond trades.
+
+
+def test_main_forecast_is_today_only_short_and_keeps_reasons_in_details():
+    names = load_app_symbols('stock_forecast_display')
+    requests = []
+    def reference(row, expected, direction, trial, config, api, *, confirmed_open=None):
+        requests.append((row['代號'], expected, confirmed_open))
+        if row['代號'] == 'no-data':
+            return '—', '沒有可核實的前日資料', {'方向':'觀望'}
+        return '進 531｜利 539｜損 523｜保啟 —', '觀察用，非進場訊號', {'方向':'多頭'}
+    names.update(latest_completed_stock_trading_date=lambda _:pd.Timestamp('2026-12-17'),
+                 is_market_closed_func=lambda _:False, _safe_number=lambda x:x,
+                 stock_preopen_reference=reference)
+    when = datetime(2026, 12, 18, 9, 44)
+    rows = pd.DataFrame([
+        {'代號':'6614', '進出場預判':'觸價｜進 87｜目 90｜停 85｜保 ≈89｜說明',
+         '_預判階段':'plan', '_系統方向':'多頭', '_daytrade_data_time':'2026/12/18 09:44',
+         '_預判僅追蹤':False, '_data_stale':False},
+        {'代號':'7765', '進出場預判':'歷史量比待補（觀察）｜12/16 開盤分 K 缺漏',
+         '_預判階段':'reference','_daytrade_data_time':'2026/12/18 09:44',
+         '_daytrade_open_confirmed':True, '_daytrade_open':524},
+        {'代號':'old', '進出場預判':'進 12｜目 15｜停 11', '_預判階段':'plan',
+         '_daytrade_data_time':'2026/12/17 13:00', '_daytrade_open_confirmed':True, '_daytrade_open':12},
+        {'代號':'no-data', '進出場預判':'缺資料｜未取得分 K', '_預判階段':'inactive'}
+    ])
+    names['stock_forecast_display'](rows, {}, None, '系統自動', when)
+    assert rows['進出場預判'].tolist() == ['多｜進 87｜利 90｜損 85｜保啟 ≈89',
+                                      '多估｜進 531｜利 539｜損 523', '多估｜進 531｜利 539｜損 523', '—']
+    assert '12/16 開盤分 K 缺漏' in rows.at[1,'_預判明細']
+    assert rows.at[1,'_預判僅追蹤'] and rows.at[2,'_預判階段'] == 'reference'
+    assert requests == [('7765','2026/12/17',524),('old','2026/12/17',None),('no-data','2026/12/17',None)]

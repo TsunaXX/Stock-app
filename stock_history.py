@@ -33,6 +33,54 @@ def stock_bars(frame):
     return bars.between_time("09:00", "13:30", inclusive="left")
 
 
+def repair_from_opening_ticks(frame, day, raw):
+    """Use regular broker trades only if overlap agrees with two original minute bars."""
+    if frame.empty or raw is None:
+        return frame
+    start = pd.Timestamp(day) + pd.Timedelta(hours=9)
+    stop = start + pd.Timedelta(minutes=20)
+    columns = {key: getattr(raw, key, ()) for key in ('ts', 'close', 'volume')}
+    if any(column is None for column in columns.values()):
+        return frame
+    if len({len(column) for column in columns.values()}) != 1:
+        return frame
+    ticks = pd.DataFrame(columns)
+    if ticks.empty:
+        return frame
+    stamp = pd.to_datetime(ticks['ts'], errors='coerce')
+    if stamp.dt.tz is not None:
+        stamp = stamp.dt.tz_convert('Asia/Taipei').dt.tz_localize(None)
+    if stamp.isna().any():
+        return frame
+    # Broker clients can return either local wall time or a UTC epoch.
+    if not ((stamp >= start) & (stamp < stop)).any():
+        stamp = stamp + pd.Timedelta(hours=8)
+    if not ((stamp >= start) & (stamp <= stop)).all():
+        return frame
+    ticks['ts'] = stamp
+    ticks = ticks.loc[ticks.ts < stop]
+    ticks[['close', 'volume']] = ticks[['close', 'volume']].apply(pd.to_numeric, errors='coerce')
+    if (ticks[['close', 'volume']].isna().any().any()
+            or ticks[['close', 'volume']].isin([float('inf'), -float('inf')]).any().any()
+            or (ticks[['close', 'volume']] <= 0).any().any()
+            or (ticks['volume'] % 1 != 0).any() or ticks.duplicated().any()):
+        return frame
+    ticks = ticks.sort_values('ts', kind='stable')
+    minute = ticks.set_index('ts').groupby(pd.Grouper(freq='min'))
+    prices = minute.close.ohlc().rename(columns=str.capitalize)
+    rebuilt = prices.assign(Volume=minute.volume.sum()).dropna()
+    anchors = frame.index.intersection(rebuilt.index)
+    if len(anchors) < 2 or not (frame.loc[anchors, FIELDS] == rebuilt.loc[anchors, FIELDS]).all().all():
+        return frame
+    missing = rebuilt.index.difference(frame.index)
+    missing = missing[missing < anchors.max()]
+    if not len(missing):
+        return frame
+    patch = rebuilt.loc[missing, FIELDS].copy()
+    patch.index = patch.index.astype(frame.index.dtype)
+    return pd.concat([frame, patch]).sort_index(kind='stable')
+
+
 def audit(frame, minute, previous, total):
     """Check completed minutes only. Never invent a bar for a quiet minute."""
     start = minute.normalize() + pd.Timedelta(hours=9)
