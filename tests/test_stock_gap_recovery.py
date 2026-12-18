@@ -109,3 +109,69 @@ def test_recovered_target_does_not_enable_an_extra_live_entry(tmp_path):
     tracker.process([current],{'股票|2330':sample(current,97,4)})
     tracker.process([],{'股票|2330':sample(current,110,5)})
     assert len(tracker.records()) == 1
+
+
+def futures_fixture(start='2026-10-08T23:59:50+08:00', middle='2026-10-09T00:00:00+08:00',
+                    end='2026-10-09T00:00:10+08:00', contract='TMFJ6', source='股期戰略室'):
+    trading_day = '2026-10-09'
+    s = signal(市場='期貨', 商品鍵='TMF:202610', 代碼='TMFJ6', 方向='偏多',
+               進場價=100., 停損價=95., 目標價=110., 跳動點=1, 乘數=10, 期交稅率=.00002,
+               計畫來源=source, 來源時間=start, 交易日=trading_day)
+    def sample(t,p,i,quantity,total):
+        return {'來源時間':t,'價格':p,'有效':True,'交易日':trading_day,
+                '序號':i,'串流識別':'api:0:1','歷史逐筆契約':contract,
+                '期貨成交量': [quantity,total]}
+    first = sample(start,100,1,1,100)
+    terminal = sample(end,111,3,2,105)
+    holding = advance(new_trade(s),first)
+    raw = SimpleNamespace(ts=[pd.Timestamp(t).value for t in (start,middle,end)],
+                          close=[100,104,111],volume=[1,3,2])
+    return holding, terminal, raw
+
+
+@pytest.mark.parametrize('source',['股期戰略室','指數操作計畫'])
+def test_futures_same_contract_and_exchange_night_volume_across_midnight(source):
+    holding,terminal,raw = futures_fixture(source=source)
+    first = first_anchor(holding)
+    result = replay(holding,first,terminal,raw)
+    actual = advance(holding,terminal)
+    assert result and result['出場原因']=='停利' and confirmed_same_close(actual,result)
+    assert replay(holding,first,{**terminal,'歷史逐筆契約':'TMFK6'},raw) is None
+    assert replay(holding,first,{**terminal,'交易日':'2026-10-08'},raw) is None
+    assert replay(holding,first,{**terminal,'期貨成交量':[2,106]},raw) is None
+
+
+def test_futures_rejects_rolling_alias_and_out_of_session():
+    holding,terminal,raw=futures_fixture(contract='TMFR1')
+    assert first_anchor(holding) is None
+    holding,terminal,raw=futures_fixture(start='2026-10-09T04:59:50+08:00',
+                                         middle='2026-10-09T04:59:56+08:00',
+                                         end='2026-10-09T05:00:01+08:00')
+    assert replay(holding,first_anchor(holding),terminal,raw) is None
+
+
+def test_futures_worker_single_physical_contract_uses_original_model(tmp_path):
+    holding,terminal,raw = futures_fixture()
+    tracker=ModelTracker(tmp_path/'futures.db',start=False)
+    with tracker.write_db() as db:
+        actual=tracker._advance_with_gap_capture(db,holding,terminal)
+        tracker.store(db,actual)
+    calls=[]
+    def fetch(code, start, end):
+        calls.append(code)
+        return raw
+    with patch('model_tracking.datetime') as dt:
+        dt.now.return_value=pd.Timestamp('2026-10-09T00:01:00+08:00')
+        tracker._repair_one_stock_gap(fetch,'期貨')
+    repaired=tracker.records()[0]
+    assert calls==['TMFJ6'] and repaired['資料缺口'] is False
+    assert repaired['模擬出場價']==actual['模擬出場價']
+
+
+def test_futures_shortwave_ema_adaptive_interval_does_not_guess():
+    holding,terminal,raw=futures_fixture(source='指數操作計畫')
+    first=first_anchor(holding)
+    holding.update(短波鎖定=True, 策略版本='IG3-短波鎖定5',
+                   進場時間='2026-10-08T23:56:00+08:00')
+    assert verified_ticks(first,terminal,raw) is not None
+    assert replay(holding,first,terminal,raw) is None

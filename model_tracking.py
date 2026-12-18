@@ -905,6 +905,16 @@ def advance(record, quote):
               '恢復追蹤；缺口仍保留並排除有效績效' if row.get('資料缺口') else '串流成交證據已就緒',
               quote_context={'目前來源時間': text, '目前成交價': price} if row.get('資料缺口') else None)
     row['最近有效成交時間'], row['最近有效成交價'] = text, price
+    if row.get('市場') == '期貨' and not row.get('選擇權腿'):
+        if quote.get('歷史逐筆契約') and not row.get('資料缺口'):
+            from stock_gap_recovery import futures_anchor
+            anchor = futures_anchor(quote)
+            if anchor and anchor['交易日'] == row.get('交易日'):
+                row['歷史逐筆錨點'] = {**anchor, '來源時間': text}
+            else:
+                row.pop('歷史逐筆錨點', None)
+        else:
+            row.pop('歷史逐筆錨點', None)
     if row['策略'] == '當沖' and row['交易日'] != quote.get('交易日'):
         row['資料缺口'] = bool(row.get('模擬進場價') is not None or row.get('資料缺口'))
         event(row, '訊號失效', text, '當沖交易日已結束；缺少收盤成交證據時不估算損益')
@@ -1448,7 +1458,7 @@ class ModelTracker:
         self._overload_scope = {}
         self.last_activity = time.monotonic()
         self.last_gap_check = 0
-        self.last_gap_repair = 0
+        self.last_gap_repair = {}
         self.leases = {}
         self.primary_streams = {}
         self.source_quotes = {}
@@ -2175,7 +2185,7 @@ class ModelTracker:
                         seq = tick.get('序號')
                         if (tick.get('串流識別') == updated.get('串流識別') and seq is not None
                                 and updated.get('最後序號') is not None and seq > updated['最後序號']):
-                            updated = advance(updated, {**quote, **tick})
+                            updated = self._advance_with_gap_capture(db, updated, {**quote, **tick})
                             self.health['時間倒序筆數'] = self.health.get('時間倒序筆數',0)+1
                         else:
                             self.health['重播略過筆數'] = self.health.get('重播略過筆數',0)+1
@@ -2191,12 +2201,12 @@ class ModelTracker:
                         if stock_day.adaptive_exit(updated):
                             sample['市場環境'] = permission.get('市場環境')
                     previous = updated
-                    updated = advance(updated, sample)
+                    updated = self._advance_with_gap_capture(db, updated, sample)
                     if observe:
                         observe_miss(watch, previous, updated, sample)
                 if not evidence or not quote.get('有效') or quote.get('短波撤銷原因'):
                     previous = updated
-                    updated = advance(updated, quote)
+                    updated = self._advance_with_gap_capture(db, updated, quote)
                     if observe:
                         observe_miss(watch, previous, updated, quote)
                 if observe and watch != before and updated.get('模擬進場價') is None:
@@ -2308,13 +2318,8 @@ class ModelTracker:
                         cleared = None
                     cursor_time, cursor_seq, cursor_stream = ts, seq, stream
                     if row['狀態'] != '已平倉':
-                        prior_row = row
-                        row = advance(row, sample)
-                        if row.get('資料缺口') and not prior_row.get('資料缺口'):
-                            self._stock_gap_checkpoint(db, prior_row)
+                        row = self._advance_with_gap_capture(db, row, sample)
                         if row['狀態'] == '已平倉':
-                            if row.get('資料缺口') and row.get('市場') == '股票':
-                                self._stock_gap_terminal(db, row, sample)
                             self.store(db, row)
                             closed_time, cleared = stamp(row['結案時間']), None
                         continue
@@ -2416,7 +2421,7 @@ class ModelTracker:
                             self._failure_guard(db, candidate)
                         if guard and row.get('再入守價'):
                             candidate['逆勢確認'] = dict(row['再入守價'])
-                        candidate = advance(candidate, sample)
+                        candidate = self._advance_with_gap_capture(db, candidate, sample)
                         if guard and candidate.get('逆勢確認'):
                             row['再入守價'] = candidate['逆勢確認']
                         if candidate.get('模擬進場價') is not None and not candidate.get('資料缺口'):
@@ -2527,14 +2532,14 @@ class ModelTracker:
                                   '進場品質方向': row['方向'], '進場品質時間': permission_time.isoformat(),
                                   '進場型態識別': permission.get('進場型態識別'),
                                   '進場型態版本': permission.get('進場型態版本'), '指標快照': permission.get('指標快照')}
-                        current = advance(new_trade(seed), sample)
+                        current = self._advance_with_gap_capture(db, new_trade(seed), sample)
                         active = db.execute("SELECT 1 FROM trades WHERE slot=? AND state IN ('等待進場','模擬持倉','監控中斷','資料不足') LIMIT 1",(trade_slot(current),)).fetchone()
                         if current.get('模擬進場價') is not None and not current.get('資料缺口') and not active:
                             current['同步確認'] = not bool(self.url)
                             for later in evidence[index + 1:]:
                                 if current['狀態'] not in ACTIVE:
                                     break
-                                current = advance(current, {**quote, **later})
+                                current = self._advance_with_gap_capture(db, current, {**quote, **later})
                             self.store(db, current)
                             row['新訊號觸發狀態'] = '再次成立'
                             self.revision += 1
@@ -2685,9 +2690,19 @@ class ModelTracker:
             if isinstance(key, tuple) and now - lease[0] > lease[1] and self.leases.get(key) == lease:
                 self.leases.pop(key, None)
 
+    def _advance_with_gap_capture(self, db, row, quote):
+        result = advance(row, quote)
+        if result.get('資料缺口'):
+            if not row.get('資料缺口'):
+                self._stock_gap_checkpoint(db, row)
+            if row.get('狀態') != '已平倉' and result.get('狀態') == '已平倉':
+                self._stock_gap_terminal(db, result, quote)
+        return result
+
     @staticmethod
     def _stock_gap_checkpoint(db, row):
-        if (row.get('市場') != '股票' or row.get('策略') != '當沖' or row.get('狀態') != '模擬持倉'
+        if (row.get('市場') not in ('股票','期貨') or row.get('策略') != '當沖'
+                or row.get('狀態') != '模擬持倉' or row.get('選擇權腿') or row.get('暫定收盤')
                 or row.get('資料缺口') or not row.get('模擬進場價') or not row.get('串流識別')):
             return
         from stock_gap_recovery import first_anchor
@@ -2699,47 +2714,64 @@ class ModelTracker:
 
     @staticmethod
     def _stock_gap_terminal(db, row, quote):
-        from stock_gap_recovery import anchor
-        if anchor(quote) and stamp(quote.get('來源時間')) == stamp(row.get('結案時間')):
+        from stock_gap_recovery import anchor, futures_anchor
+        if row.get('市場') == '期貨' and not row.get('選擇權腿'):
+            last = futures_anchor(quote)
+        elif row.get('市場') == '股票' and anchor(quote):
             last = {k: quote[k] for k in ('來源時間','價格','有效','股票成交量')}
+        else:
+            last = None
+        if last and stamp(last['來源時間']) == stamp(row.get('結案時間')):
             last['來源時間'] = stamp(last['來源時間']).isoformat()
             db.execute('UPDATE stock_gap_recovery SET last=? WHERE id=? AND last IS NULL',
                        (json.dumps(last), row['交易ID']))
 
     def schedule_stock_gap_repair(self, fetch):
-        now = time.monotonic()
-        if now - self.last_gap_repair < 60 or self.closed:
-            return
-        self.last_gap_repair = now
-        from stock_gap_recovery import schedule
-        schedule(self._repair_one_stock_gap, fetch)
+        self._schedule_gap_repair(fetch, '股票')
 
-    def _repair_one_stock_gap(self, fetch):
-        from stock_gap_recovery import anchor, confirmed_same_close, replay, MAX_SECONDS
-        day = datetime.now(TZ).date().isoformat()
+    def schedule_futures_gap_repair(self, fetch):
+        self._schedule_gap_repair(fetch, '期貨')
+
+    def _schedule_gap_repair(self, fetch, market):
+        now = time.monotonic()
+        if now - self.last_gap_repair.get(market, 0) < 60 or self.closed:
+            return
+        from stock_gap_recovery import schedule
+        if schedule(self._repair_one_stock_gap, fetch, market):
+            self.last_gap_repair[market] = now
+
+    def _repair_one_stock_gap(self, fetch, market='股票'):
+        from stock_gap_recovery import confirmed_same_close, replay, interval
+        now = datetime.now(TZ)
+        day = now.date().isoformat()
+        floor = day if market == '股票' else (now - timedelta(days=1)).date().isoformat()
+        ceiling = day if market == '股票' else (now + timedelta(days=7)).date().isoformat()
         with closing(self.db()) as db:
-            if db.execute('SELECT COALESCE(SUM(attempts),0) FROM stock_gap_recovery WHERE day=?',
-                          (day,)).fetchone()[0] >= 10:
+            if db.execute('SELECT COALESCE(SUM(attempts),0) FROM stock_gap_recovery WHERE tried>=?',
+                          (now.replace(hour=0,minute=0,second=0,microsecond=0).timestamp(),)).fetchone()[0] >= 10:
                 return
             work = db.execute('''SELECT g.id,g.checkpoint,g.first,g.last,t.body
                 FROM stock_gap_recovery g JOIN trades t ON g.id=t.id
-                WHERE g.day=? AND t.state='已平倉' AND g.last IS NOT NULL AND g.attempts<2
-                    AND g.tried<? AND g.status IS NULL ORDER BY g.tried LIMIT 1''', (day,time.time()-90)).fetchone()
+                WHERE g.day BETWEEN ? AND ? AND t.state='已平倉' AND g.last IS NOT NULL AND g.attempts<2
+                    AND g.tried<? AND g.status IS NULL AND json_extract(g.checkpoint,'$.市場')=?
+                    ORDER BY g.tried LIMIT 1''', (floor,ceiling,time.time()-90,market)).fetchone()
         if not work:
             return
         trade_id, checkpoint, first, last, original = work
         saved, first, last, actual = map(json.loads, (checkpoint,first,last,original))
-        began, ended = anchor(first,opening=True), anchor(last)
+        bounds = interval(first,last)
         with self.write_db() as db:
             db.execute('UPDATE stock_gap_recovery SET attempts=attempts+1,tried=? WHERE id=?', (time.time(),trade_id))
-        if not (began and ended and 0 < (ended[0]-began[0]).total_seconds() <= MAX_SECONDS):
-            payload = None
-        else:
-            try:
-                payload = fetch(actual['商品鍵'], began[0], ended[0])
-            except Exception:
-                return  # Bounded retry; existing record remains unchanged.
-        result = replay(saved, first, last, payload)
+        if not bounds:
+            return
+        began, ended = bounds
+        if not 0 <= (now - ended[0]).total_seconds() <= 24 * 3600:
+            return
+        try:
+            payload = fetch(first['歷史逐筆契約'] if market == '期貨' else actual['商品鍵'], began[0], ended[0])
+            result = replay(saved, first, last, payload)
+        except Exception:
+            return  # Bounded retry; existing record remains unchanged.
         verified = confirmed_same_close(actual,result)
         with self.write_db() as db:
             latest = db.execute('SELECT body FROM trades WHERE id=?', (trade_id,)).fetchone()
