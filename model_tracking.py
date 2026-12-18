@@ -2263,7 +2263,9 @@ class ModelTracker:
                              and 0 <= (current-before).total_seconds() <= max(30, float(quote.get('更新秒數', 5)) * 3))
             for raw, in plans:
                 row = json.loads(raw)
-                stop_with_gap = (row.get('資料缺口') and fresh and row['策略'] == '當沖'
+                # Historical repair changes evidence classification, not live re-entry eligibility.
+                interrupted = bool(row.get('資料缺口') or row.get('成交缺口回補'))
+                stop_with_gap = (interrupted and fresh and row['策略'] == '當沖'
                                  and row.get('出場原因') == '停損' and row.get('模擬進場價') is not None)
                 if index_policy.adaptive(row) and row.get('重擬有效期') and stamp(quote.get('來源時間')) is not None and stamp(quote['來源時間']) >= stamp(row['到期時間']):
                     continue
@@ -2273,7 +2275,7 @@ class ModelTracker:
                     continue
                 if '指數版本' in quote and (not quote['指數版本'] or (index_policy.policy(row) or {}).get('tag') != quote['指數版本']):
                     continue
-                if (row['狀態'] != '已平倉' or (row.get('資料缺口') and not stop_with_gap)
+                if (row['狀態'] != '已平倉' or (interrupted and not stop_with_gap)
                         or (row['策略'] == '當沖' and row['交易日'] != quote.get('交易日'))):
                     continue
                 if quote.get('休市') or not quote.get('有效'):
