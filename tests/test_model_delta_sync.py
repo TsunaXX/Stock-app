@@ -215,3 +215,16 @@ def test_sync_diagnostics_identical_posts_and_recovery(monkeypatch, tmp_path):
     assert t.health['同內容重送']==1 and t.health['同步耗時']>=0 and dirty(t)==0
     line = snapshot(None, None, t, lambda *a:False, datetime.now(timezone.utc))[-1]
     assert all(part in line for part in ('待同步 0','重送 1','差異 1','逾時 1'))
+
+@pytest.mark.parametrize('bad', [{'model_version':'1','model_trades':[]}, {'model_version':'3'}, {}])
+def test_regressed_or_truncated_month_never_acknowledges_pending(tmp_path, bad):
+    tracker = ModelTracker(tmp_path/'pending.db', 'fake', start=False)
+    tracker.hydrated = True
+    tracker.month_versions['202610'] = '2'
+    with tracker.write_db() as db:
+        tracker.store(db, new_trade(signal()))
+    catalog = dict(model_schema=1, model_sync=2, model_months=['202610'], model_versions={'202610':'3'})
+    tracker.remote_get = lambda scope, **kw: catalog if scope == 'strategy_signals' else bad
+    with pytest.raises(ValueError, match='保留待同步'):
+        tracker.sync()
+    assert tracker.month_versions['202610'] == '2' and dirty(tracker) == 1
