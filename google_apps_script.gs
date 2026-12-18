@@ -328,14 +328,19 @@ function prepareScopeGeneration_(sheet, rows, obsoleteRows, values, scope, data,
     }
     const before = Object.create(null);
     if (/^strategy_signals:\d{6}$/.test(scope) && !internalArchive) {
-      ((prior.data || {}).model_trades || []).forEach(function(r) {before[r['交易ID']] = JSON.stringify(r);});
+      ((prior.data || {}).model_trades || []).forEach(function(r) {before[r['交易ID']] = r;});
     }
     if (internalArchive) prior.data.model_trades = data.model_trades;
     data = mergeSignalPayload_(prior.data || {}, data);
     if (/^strategy_signals:\d{6}$/.test(scope)) {
       validateModelExecutions_(data.model_trades, incomingTrades);
       if (!internalArchive) changedIds = data.model_trades.filter(function(r) {
-        return before[r['交易ID']] !== JSON.stringify(r);
+        const old = before[r['交易ID']];
+        const keys = Object.keys(r);
+        // Unchanged rows retain nested references through the shallow merge;
+        // changed references may over-fetch a row, never suppress a real change.
+        return !old || keys.length !== Object.keys(old).length ||
+          keys.some(function(k) {return !Object.prototype.hasOwnProperty.call(old, k) || old[k] !== r[k];});
       }).map(function(r) {return r['交易ID'];});
     }
   }
