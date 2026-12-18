@@ -6,7 +6,7 @@ from threading import RLock
 import pandas as pd
 import pytest
 
-from stock_history import reference_prices
+from stock_intraday_reference import reference_prices
 from test_core_calculations import load_app_symbols
 
 
@@ -104,7 +104,10 @@ def test_no_stale_levels_or_overwritten_model(view):
     assert render({'風險':'🚫 處置中'})['進出場預判'] == '暫停交易'
 
 
-def test_refresh_preserves_last_print_for_reference_without_marking_it_fresh(view):
+def test_refresh_preserves_last_print_for_reference_without_marking_it_fresh(view, monkeypatch):
+    # Streamlit may retain a pre-upgrade stock_history module until a safe restart.
+    import sys
+    monkeypatch.setitem(sys.modules, 'stock_history', SimpleNamespace())
     now, _, _, render = view
     ns = load_app_symbols('refresh_daytrade_metrics_for_codes', 'fresh_strategy_stream_quote', '_stream_datetime')
     quotes = {'2330': SimpleNamespace(updated_at=now - pd.Timedelta(seconds=90), close=101, high=102,

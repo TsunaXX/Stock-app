@@ -25174,7 +25174,7 @@ def refresh_daytrade_metrics_for_codes(stock_data, sj_logged_in=False, sj_api=No
             snapshot = snapshot_map.get(code)
 
             def unavailable(reason):
-                from stock_history import reference_prices
+                from stock_intraday_reference import reference_prices
                 result = incomplete(reason)
                 result['_quote_reference'] = reference_prices(intraday_df, observed.get(code), now_tw)
                 return result
@@ -27484,7 +27484,7 @@ if tab1.open and stock_strategy_tab.open:
 
             @st.fragment(run_every=configure_intraday_auto_timer('stock'))
             def render_stock_main_table():
-                import stock_history
+                import stock_history, stock_intraday_reference
                 if st.session_state.pop('_stock_auto_settings_changed', False):
                     st.rerun()
                 check_intraday_auto_timer('stock')
@@ -27639,7 +27639,7 @@ if tab1.open and stock_strategy_tab.open:
                             f'日 K 策略指標：{risk_ready_count} / {len(df_display)} 檔可計算；資料不足時，先按「重抓日 K 並計算策略指標」。'
                             f'\n\n當沖盤中指標：{daytrade_ready_count} / {len(df_display)} 檔可計算；09:00–09:15 使用快照＋1 分 K，'
                             '09:15 後以完成分 K、VWAP 和量能確認突破、回測、區間或跳空；盤前試撮只供參考。'
-                            + '\n\n' + stock_history.HELP
+                            + '\n\n' + stock_history.HELP + stock_intraday_reference.HELP
                             + f'\n\n上市／上櫃注意與處置名單更新：{risk_updated}。'
                         )
                         if st.session_state.get('risk_filter_direction') in ('多頭', '空頭'):
@@ -28483,7 +28483,7 @@ if tab1.open and stock_strategy_tab.open:
                     if st.session_state.get('stock_independent_auto_updated_at'):
                         st.caption('自動更新時間：' + st.session_state['stock_independent_auto_updated_at'])
                     if indep_data:
-                        import stock_history
+                        import stock_history, stock_intraday_reference
                         df_indep = pd.DataFrame(indep_data).astype(object)
                         indep_is_daytrade = risk_preview_enabled and indep_strategy_mode == "當沖"
                         if risk_preview_enabled:
@@ -28693,7 +28693,7 @@ if tab1.open and stock_strategy_tab.open:
                                     "開盤區間": st.column_config.TextColumn(width=indep_content_width('開盤區間', 80, 150), disabled=True, help="早盤優先顯示即時高低點，替代計畫採前 3／5 根完整 1 分 K；09:15 後固定。候選點位僅供觀察。"),
                                     "量能": st.column_config.TextColumn(width=indep_content_width('量能', 52, 96), disabled=True, help="目前累積量相對最近交易日同時段平均量。"),
                                     "盤中觸發": st.column_config.TextColumn(width=indep_content_width('盤中觸發', 72), disabled=True, help="僅為盤中觀察提示，不是自動買賣指令。"),
-                                    "進出場預判": st.column_config.TextColumn(width=indep_content_width('進出場預判', 108, full_content=True), disabled=True, help="以開盤區間與 VWAP 推估點位。" + stock_history.HELP),
+                                    "進出場預判": st.column_config.TextColumn(width=indep_content_width('進出場預判', 108, full_content=True), disabled=True, help="以開盤區間與 VWAP 推估點位。" + stock_history.HELP + stock_intraday_reference.HELP),
                                 })
                             else:
                                 indep_column_config.update({
