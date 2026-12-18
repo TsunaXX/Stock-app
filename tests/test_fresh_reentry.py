@@ -197,7 +197,7 @@ def test_third_entry_and_apps_script_accepts_new_levels_on_same_execution_chain(
 def test_published_plan_worker_revalidates_cached_live_metrics(stock):
     from test_core_calculations import load_app_symbols
     ns=real_stock_adapter()
-    ns.update(load_app_symbols('record_model_table'))
+    ns.update(load_app_symbols('record_model_table', 'schedule_stock_gap_repair'))
     rows,config=stock_rows_with_evidence(ns,1)
     rows['契約鍵']='2330';rows['期貨代碼']='CCF';rows['契約月份']='202611'
     rows['進出場預判']=rows['進出場點位']='進 100｜停 95｜目 112'

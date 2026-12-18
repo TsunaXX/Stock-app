@@ -27,7 +27,7 @@ class Worker:
 
 
 def harness(tmp_path, state, ns=None):
-    helpers = load_app_symbols('retain_open_model_positions', 'held_model_quotes', 'sync_strategy_stream_scope')
+    helpers = load_app_symbols('retain_open_model_positions', 'schedule_stock_gap_repair', 'held_model_quotes', 'sync_strategy_stream_scope')
     worker = Worker()
     tracker = ModelTracker(tmp_path / 'hold.sqlite', start=False)
     api, unsubscribed = object(), []

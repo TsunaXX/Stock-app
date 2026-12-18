@@ -143,7 +143,7 @@ def test_prediction_without_ticks_is_listed_but_not_counted_as_a_win(tmp_path):
 
 def test_model_only_background_follows_published_plan_without_market_polling():
     ns = real_stock_adapter()
-    ns.update(load_app_symbols('record_model_table'))
+    ns.update(load_app_symbols('record_model_table', 'schedule_stock_gap_repair'))
     rows, config = stock_rows_with_evidence(ns, 1)
     rows['進出場預判'] = '進 100.5｜停 95｜目 110'
     captured, submissions = {}, []
