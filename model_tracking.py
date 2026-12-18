@@ -15,6 +15,7 @@ from decimal import Decimal, ROUND_HALF_UP, ROUND_CEILING, ROUND_FLOOR
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+import re
 import requests
 
 import short_wave_v4 as wave4
@@ -2874,13 +2875,35 @@ class ModelTracker:
                         db.execute('UPDATE trades SET dirty=0 WHERE id=?', (row['交易ID'],))
             self.revision += 1
 
+    def _fetch_month_change(self, scope, month, catalog):
+        version = str(catalog.get('model_versions', {}).get(month, ''))
+        changes = catalog.get('model_last_changes')
+        change = changes.get(month) if isinstance(changes, dict) else None
+        if self.hydrated and catalog.get('model_delta_reads') == 1 and isinstance(change, dict):
+            previous = str(self.month_versions.get(month) or '')
+            ids = change.get('ids')
+            if (previous.isdigit() and version.isdigit() and change.get('from') == previous
+                    and change.get('to') == version and isinstance(ids, list) and len(ids) <= 20
+                    and all(isinstance(key, str) and re.fullmatch('[a-f0-9]{64}', key) for key in ids)
+                    and len(set(ids)) == len(ids)):
+                if not ids:
+                    return {'model_version': version, 'model_trades': []}
+                data = self.remote_get(scope, trade_ids=ids)
+                rows = data.get('model_trades')
+                if (str(data.get('model_version')) == version and isinstance(rows, list)
+                        and len(rows) == len(ids) and all(isinstance(row, dict) for row in rows)
+                        and all(isinstance(row.get('交易ID'), str) for row in rows)
+                        and {row['交易ID'] for row in rows} == set(ids)):
+                    return data
+        return self.remote_get(scope)
+
     def sync_delta(self, catalog, pending):
         versions = catalog.get('model_versions', {})
         blocked = False
         for month in self.sync_months(catalog, pending):
             scope = 'strategy_signals:' + month
             if not self.hydrated or versions.get(month) != self.month_versions.get(month):
-                remote = self.remote_get(scope)
+                remote = self._fetch_month_change(scope, month, catalog)
                 if not isinstance(remote.get('model_trades', []), list):
                     raise ValueError('Google Sheet 交易紀錄格式無效')
                 version = str(remote.get('model_version', ''))

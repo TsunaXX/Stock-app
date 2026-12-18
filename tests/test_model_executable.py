@@ -284,3 +284,43 @@ def test_dirty_replan_parent_is_sent_before_child_even_when_cursor_has_advanced(
     assert len(writes)==1 and len({r['交易ID'] for r in writes[0]})==2
     assert {r['交易ID'] for r in writes[0]}=={parent['交易ID'],child['交易ID']}
     assert all(r['同步確認'] for r in t.records())
+
+
+def test_incremental_month_reads_are_version_and_identity_bound(tmp_path):
+    tracker = ModelTracker(tmp_path/'delta.sqlite', 'fake', start=False)
+    month = '202610'
+    scope = 'strategy_signals:' + month
+    key = 'a' * 64
+    tracker.hydrated = True
+    tracker.month_versions[month] = '101'
+    change = {'from':'101', 'to':'102', 'ids':[key]}
+    catalog = {'model_versions':{month:'102'}, 'model_delta_reads':1,
+               'model_last_changes':{month:change}}
+    remote = {'model_version':'102', 'model_trades':[{'交易ID':key}]}
+    full = {'model_version':'103', 'model_trades':[]}
+    calls = []
+    def fetch(requested, trade_ids=None):
+        calls.append((requested, trade_ids))
+        return remote if trade_ids is not None else full
+    tracker.remote_get = fetch
+    assert tracker._fetch_month_change(scope, month, catalog) == remote
+    assert calls == [(scope,[key])]
+    for corrupt in ({'model_version':'103'}, {'model_trades':[]},
+                    {'model_trades':[{'交易ID':'b' * 64}]}):
+        original = remote.copy()
+        remote.update(corrupt)
+        calls.clear()
+        assert tracker._fetch_month_change(scope, month, catalog) == full
+        assert calls == [(scope,[key]),(scope,None)]
+        remote.clear()
+        remote.update(original)
+    calls.clear()
+    change['ids'] = []
+    assert tracker._fetch_month_change(scope, month, catalog)['model_version'] == '102'
+    assert calls == []
+    for stale, active in (('100',1), ('101',0)):
+        tracker.month_versions[month] = stale
+        catalog['model_delta_reads'] = active
+        calls.clear()
+        assert tracker._fetch_month_change(scope, month, catalog) == full
+        assert calls == [(scope,None)]
