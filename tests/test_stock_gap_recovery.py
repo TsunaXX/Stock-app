@@ -184,3 +184,19 @@ def test_same_close_does_not_accept_different_protection_state():
     assert confirmed_same_close(actual,recovered)
     assert not confirmed_same_close(actual,{**recovered,'保利價':105})
     assert not confirmed_same_close(actual,{**recovered,'方向':'偏空'})
+
+def test_wrong_contract_and_changed_opening_volume_fail_closed():
+    holding, terminal, raw = futures_fixture()
+    first = first_anchor(holding)
+    assert replay({**holding, '觸發商品':'TMFK6'}, first, terminal, raw) is None
+    raw.volume[0] += 1
+    assert verified_ticks(first, terminal, raw) is None
+
+
+def test_repair_never_erases_other_evidence_conflicts():
+    holding, terminal, raw = fixture()
+    actual = advance(holding, terminal)
+    checked = replay(holding, first_anchor(holding), terminal, raw)
+    for change in (dict(異常原因='跨裝置成本設定不一致'), dict(商品鍵='2471'),
+                   dict(保利最大浮盈=500), dict(到期未確認=True)):
+        assert not confirmed_same_close({**actual, **change}, checked)

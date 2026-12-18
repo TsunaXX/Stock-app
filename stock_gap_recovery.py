@@ -108,7 +108,8 @@ def _anchored_ticks(start, end, payload, *, taiwan_wall):
             ticks.append((when, price, int(lots)))
     except (AttributeError, ValueError, OverflowError, TypeError):
         return None
-    if not ticks or ticks[0][:2] != start[:2] or ticks[-1] != end[:3]:
+    if (not ticks or ticks[0][:2] != start[:2] or ticks[-1] != end[:3]
+            or (start[2] is not None and ticks[0][2] != start[2])):
         return None
     if sum(tick[2] for tick in ticks[1:]) != end[3] - start[3]:
         return None  # Truncation / odd lots / different volume units fail closed.
@@ -131,9 +132,12 @@ def replay(checkpoint, first, last, payload):
         return None
     if futures:
         if (not first.get('歷史逐筆契約') or first.get('交易日') != checkpoint.get('交易日')
+                or first['歷史逐筆契約'] != (checkpoint.get('觸發商品') or checkpoint.get('代碼'))
                 or checkpoint.get('歷史逐筆錨點') != first):
             return None
-    elif first.get('歷史逐筆契約') or last.get('歷史逐筆契約'):
+    elif (first.get('歷史逐筆契約') or last.get('歷史逐筆契約')
+          or start[0].date().isoformat() != checkpoint.get('交易日')
+          or first_anchor(checkpoint) != first):
         return None
     entered = stamp(checkpoint.get('進場時間'))
     if (entered is None or entered > start[0]
@@ -169,7 +173,10 @@ def replay(checkpoint, first, last, payload):
 def confirmed_same_close(actual, recovered):
     return bool(recovered and recovered.get('狀態') == actual.get('狀態') == '已平倉'
                 and actual.get('資料缺口') and not recovered.get('資料缺口')
+                and not any(actual.get(k) for k in ('異常原因','到期未確認','暫定收盤','選擇權腿'))
                 and all(recovered.get(k) == actual.get(k) for k in (
+                    '市場', '商品鍵', '代碼', '觸發商品', '交易日', '策略', '計畫來源', '計畫類型',
+                    '保利最大浮盈', '保利淨額', '毛損益', '交易成本',
                     '交易ID', '模擬進場價', '進場時間', '模擬出場價', '結案時間', '出場原因',
                     '模擬損益', 'MFE(R)', 'MAE(R)', '方向', '進場價', '停損價', '目標價',
                     '策略版本', '成本設定', '保利規則', '初始風險', '保利價', '保利狀態')))

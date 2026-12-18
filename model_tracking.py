@@ -2998,7 +2998,8 @@ class ModelTracker:
         if self.hydrated and catalog.get('model_delta_reads') == 1 and isinstance(change, dict):
             previous = str(self.month_versions.get(month) or '')
             ids = change.get('ids')
-            if (previous.isdigit() and version.isdigit() and change.get('from') == previous
+            if (previous.isdigit() and version.isdigit() and int(version) > int(previous)
+                    and change.get('from') == previous
                     and change.get('to') == version and isinstance(ids, list) and len(ids) <= 20
                     and all(isinstance(key, str) and re.fullmatch('[a-f0-9]{64}', key) for key in ids)
                     and len(set(ids)) == len(ids)):
@@ -3020,13 +3021,20 @@ class ModelTracker:
             scope = 'strategy_signals:' + month
             if not self.hydrated or versions.get(month) != self.month_versions.get(month):
                 remote = self._fetch_month_change(scope, month, catalog)
+                expected = str(versions.get(month) or '')
+                known = str(self.month_versions.get(month) or '')
+                received = str(remote.get('model_version') or '')
+                if ((expected or known) and (not received.isdigit()
+                        or not isinstance(remote.get('model_trades'), list)
+                        or any(v and (not v.isdigit() or int(received) < int(v)) for v in (expected, known)))):
+                    raise ValueError('月份版本倒退或資料不完整；保留待同步')
                 if not isinstance(remote.get('model_trades', []), list):
                     raise ValueError('Google Sheet 交易紀錄格式無效')
                 version = str(remote.get('model_version', ''))
                 indexed = (month in catalog.get('model_months', []) and version.isdigit()
                            and version == str(versions.get(month, '')))
                 self.merge_synced_rows(remote.get('model_trades', []), indexed=indexed)
-                self.month_versions[month] = remote.get('model_version') or versions.get(month)
+                self.month_versions[month] = received
             with closing(self.db()) as db, db:
                 # Rotate across dirty rows so frequently changing positions cannot starve later trades.
                 rows = db.execute('SELECT rowid,body FROM trades WHERE month=? AND dirty=1 ORDER BY (rowid<=?),rowid LIMIT 20',
