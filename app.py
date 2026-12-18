@@ -23306,7 +23306,7 @@ def stock_opening_reference(row, expected_day, direction_choice, trial_price=Non
     return f'進 {fmt_price(entry)}｜停 {fmt_price(stop)}｜目 {fmt_price(target)}｜{protect}', '⚪ 開盤參考'
 
 
-def stock_preopen_reference(row, expected_day, direction_choice, trial_price, config, api, turnover=None):
+def stock_preopen_reference(row, expected_day, direction_choice, trial_price, config, api, turnover=None, *, confirmed_open=None):
     """Evaluate a display and diagnostic reference from the completed daily candle."""
     close = _safe_number(row.get('_strategy_close'))
     side = '觀望'
@@ -23342,7 +23342,9 @@ def stock_preopen_reference(row, expected_day, direction_choice, trial_price, co
                 setup = stock_pattern_plan(daily, side, trial, reference=True)
             if trial is None:
                 daily['_stock_daily_pattern'] = profile.get('pattern', daily.get('_stock_daily_pattern'))
-                setup = stock_pattern_plan(daily, side, reference=True, costs=config['costs'], preopen=STOCK_PREOPEN_RULES)
+                anchor = confirmed_open if confirmed_open is not None and lower <= confirmed_open <= upper else None
+                setup = (stock_pattern_plan(daily, side, anchor, reference=True, costs=config['costs']) if anchor else
+                         stock_pattern_plan(daily, side, reference=True, costs=config['costs'], preopen=STOCK_PREOPEN_RULES))
             if not setup or 'entry' not in setup:
                 reason = '跳空觀察，等待開盤確認' if setup else '價格區間或型態不足'
                 if setup:
@@ -23612,6 +23614,64 @@ def display_trade_plan_levels(rows, column, hints=False):
             rows.at[i, '_提示摘要'] = ' ' + label if state and label else ''
             if label:
                 rows.at[i, column] = label + '｜' + plan
+
+
+def stock_forecast_display(rows, config, api, direction_choice, now):
+    """Render only prices for the current trading day, separately from orders and diagnostics."""
+    expected = latest_completed_stock_trading_date(now.replace(hour=8, minute=0)).strftime('%Y/%m/%d')
+    day = now.date().isoformat()
+    trading_day = not is_market_closed_func(now.date())
+    for i, row in rows.iterrows():
+        shown = str(row.get('進出場預判', ''))
+        detail = '｜'.join(dict.fromkeys(str(v) for v in (shown, row.get('盤中觸發'), row.get('資料狀態'))
+                                      if isinstance(v, str) and v not in ('', '—')))
+        side = row.get('_系統方向')
+        phase = row.get('_預判階段')
+        fresh_day = str(row.get('_daytrade_data_time') or '')[:10].replace('/', '-') == day
+        active = phase == 'plan' and fresh_day and not row.get('_預判僅追蹤') and not row.get('_data_stale', False)
+        certified_reference = phase == 'reference' and shown.startswith(('多·開盤參考', '空·開盤參考', '多·候選預判', '空·候選預判'))
+        # The intraday protection query only returns model holdings for this trading day.
+        holding = phase == 'holding'
+        text = shown if active or certified_reference or holding else ''
+        if not text:
+            opening = (_safe_number(row.get('_daytrade_open')) if fresh_day and row.get('_daytrade_open_confirmed') == True else None)
+            text, explanation, reference = stock_preopen_reference(
+                row, expected, direction_choice, None, config, api, confirmed_open=opening)
+            side = reference['方向']
+            if explanation:
+                detail = '｜'.join(filter(None, (detail, explanation)))
+        direction = text[0] if text and text[0] in ('多', '空') else {'多頭': '多', '空頭': '空'}.get(side, '')
+        prices = {}
+        for out, terms in (('進', '進'), ('目', '目|利'), ('停', '停|損'), ('防', '防'), ('本', '本'), ('保', '保啟|保')):
+            found = re.search(rf'(?:^|｜)({terms})\s*(≈?\s*[0-9][0-9,]*(?:\.[0-9]+)?)(?=｜|$)', text)
+            if found:
+                tag, price = found.groups()
+                price = price.replace(' ', '')
+                prices[out] = f'≈{price}' if tag == '保啟' and not price.startswith('≈') else price
+        valid = False
+        if direction and {'進', '目', '停'} <= prices.keys():
+            entry, target, stop = (float(prices[k].lstrip('≈').replace(',', '')) for k in ('進', '目', '停'))
+            valid = 0 < stop < entry < target if direction == '多' else 0 < target < entry < stop
+        if trading_day and valid:
+            prefix = direction + ('持' if holding else '' if active else '估')
+            if holding and ('⚠' in shown or str(row.get('_daytrade_health')) in ('補齊中', '缺資料')):
+                prefix += '⚠'
+            rows.at[i, '進出場預判'] = '｜'.join([prefix, *(f'{label} {price}' for label, price in prices.items())])
+            if not active and not holding:
+                rows.at[i, '_預判階段'] = 'reference'
+                rows.at[i, '_預判僅追蹤'] = True
+        else:
+            rows.at[i, '進出場預判'] = '—'
+        rows.at[i, '_預判明細'] = detail
+
+
+def render_stock_forecast_details(rows):
+    details = [(str(row.get('代號', '')), str(row.get('_預判明細', ''))) for _, row in rows.iterrows()
+               if isinstance(row.get('_預判明細'), str) and row['_預判明細']]
+    if details:
+        with st.expander('進出場預判與行情明細'):
+            for code, detail in details:
+                st.text(f'{code}：{detail}')
 
 
 def stock_status_help(rows):
@@ -25048,6 +25108,40 @@ def get_strategy_intraday_history(api, contract, asset='stock', wait=False, copy
             return stock_bars(result)
         return result
 
+    def repair_history(start, end):
+        data = fetch_history(start, end)
+        if data.empty or not callable(getattr(api, 'ticks', None)):
+            return data
+        from stock_history import repair_from_opening_ticks
+        today = now_tw.date()
+        for day in pd.date_range(start, min(end, today - timedelta(days=1))).date:
+            first = pd.Timestamp(day) + pd.Timedelta(hours=9)
+            opening = pd.date_range(first, periods=15, freq='min')
+            if not len(opening.difference(data.index)) or len(data.loc[first:first + timedelta(minutes=19)]) < 2:
+                continue
+            with state['lock']:
+                if (state.get('connection_down') or state.get('auth_error') or state.get('retired')
+                        or state.get('model_stream_epoch', 0) != epoch):
+                    break
+                budget = state.setdefault('stock_archive_repairs', {})
+                for session in tuple(budget):
+                    if session != today:
+                        budget.pop(session)
+                attempted = budget.setdefault(today, set())
+                attempt = (str(contract.code), day)
+                if attempt in attempted or len(attempted) >= 8:
+                    continue
+                attempted.add(attempt)
+            try:
+                time.sleep(max(API_REQUEST_GAP_SECONDS, 0.5))
+                raw = api.ticks(contract=contract, date=day.isoformat(), query_type=sj.constant.TicksQueryType.RangeTime,
+                                time_start='09:00:00', time_end='09:20:00')
+                data = repair_from_opening_ticks(data, day, raw)
+            except Exception as exc:
+                report_shioaji_stream_failure(api, exc)
+                _remember_stream_error(state, f'歷史逐筆補分 K {contract.code}: {type(exc).__name__}')
+        return data
+
     with state['lock']:
         if state.get('connection_down') or state.get('auth_error') or state.get('retired'):
             return pd.DataFrame()
@@ -25121,7 +25215,7 @@ def get_strategy_intraday_history(api, contract, asset='stock', wait=False, copy
         with entry['mutex']:
             now_tw = datetime.now(pytz.timezone('Asia/Taipei'))
             data = update(entry, quote, now_tw, lambda day: is_market_closed_func(day),
-                          state['strategy_history_pool'], fetch_history, merge_stream_quote_into_intraday,
+                          state['strategy_history_pool'], repair_history, merge_stream_quote_into_intraday,
                           time.monotonic(), report_repair)
             with state['lock']:
                 if (histories.get(key) is not entry or entry['epoch'] != state.get('model_stream_epoch', 0)
@@ -27954,6 +28048,10 @@ if tab1.open and stock_strategy_tab.open:
                     notify_signal_state_changes('stocks', {
                         str(r['代號']): str(r.get('_提示狀態', r.get('訊號狀態', ''))) for _, r in table_display.iterrows()
                     }, stock_notify, {str(r['代號']): f"{r['名稱']}（{r['代號']}）{r.get('_提示摘要', '')}" for _, r in table_display.iterrows()})
+                if risk_preview_enabled and is_daytrade_mode:
+                    stock_forecast_display(table_display, model_tracking_config('stock', True, risk_direction)[0],
+                                           st.session_state.get('sj_api'), risk_direction, datetime.now(pytz.timezone('Asia/Taipei')))
+                    render_stock_forecast_details(table_display)
                 styled_df = table_display[input_cols].style.apply(
                     style_tab1_df, axis=1, source_frame=table_display.copy(),
                 )
@@ -28618,6 +28716,10 @@ if tab1.open and stock_strategy_tab.open:
 
                         df_indep = render_stock_auction_prices(df_indep, 'stock_independent', indep_strategy_mode, indep_direction)
                         display_trade_plan_levels(df_indep, '進出場預判', hints=indep_is_daytrade)
+                        if risk_preview_enabled and indep_is_daytrade:
+                            stock_forecast_display(df_indep, model_tracking_config('stock_independent', True, indep_direction)[0],
+                                                   st.session_state.get('sj_api'), indep_direction, datetime.now(pytz.timezone('Asia/Taipei')))
+                            render_stock_forecast_details(df_indep)
                         # 套用與主表格完全一致的顏色邏輯
                         styled_indep = df_indep[input_cols].style.apply(
                             lambda row: style_tab1_df(row, df_indep), axis=1,
