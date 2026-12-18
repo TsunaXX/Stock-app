@@ -23630,7 +23630,9 @@ def stock_forecast_display(rows, config, api, direction_choice, now):
         fresh_day = str(row.get('_daytrade_data_time') or '')[:10].replace('/', '-') == day
         active = phase == 'plan' and fresh_day and not row.get('_預判僅追蹤') and not row.get('_data_stale', False)
         certified_reference = phase == 'reference' and shown.startswith(('多·開盤參考', '空·開盤參考', '多·候選預判', '空·候選預判'))
-        text = shown if active or certified_reference else ''
+        # The intraday protection query only returns model holdings for this trading day.
+        holding = phase == 'holding'
+        text = shown if active or certified_reference or holding else ''
         if not text:
             opening = (_safe_number(row.get('_daytrade_open')) if fresh_day and row.get('_daytrade_open_confirmed') == True else None)
             text, explanation, reference = stock_preopen_reference(
@@ -23640,18 +23642,22 @@ def stock_forecast_display(rows, config, api, direction_choice, now):
                 detail = '｜'.join(filter(None, (detail, explanation)))
         direction = text[0] if text and text[0] in ('多', '空') else {'多頭': '多', '空頭': '空'}.get(side, '')
         prices = {}
-        for out, terms in (('進', '進'), ('利', '利|目'), ('損', '損|停'), ('保啟', '保啟|保')):
-            found = re.search(rf'(?:^|｜)(?:{terms})\s*(≈?\s*[0-9][0-9,]*(?:\.[0-9]+)?)(?=｜|$)', text)
+        for out, terms in (('進', '進'), ('目', '目|利'), ('停', '停|損'), ('防', '防'), ('本', '本'), ('保', '保啟|保')):
+            found = re.search(rf'(?:^|｜)({terms})\s*(≈?\s*[0-9][0-9,]*(?:\.[0-9]+)?)(?=｜|$)', text)
             if found:
-                prices[out] = found.group(1).replace(' ', '')
+                tag, price = found.groups()
+                price = price.replace(' ', '')
+                prices[out] = f'≈{price}' if tag == '保啟' and not price.startswith('≈') else price
         valid = False
-        if direction and {'進', '利', '損'} <= prices.keys():
-            entry, target, stop = (float(prices[k].lstrip('≈').replace(',', '')) for k in ('進', '利', '損'))
+        if direction and {'進', '目', '停'} <= prices.keys():
+            entry, target, stop = (float(prices[k].lstrip('≈').replace(',', '')) for k in ('進', '目', '停'))
             valid = 0 < stop < entry < target if direction == '多' else 0 < target < entry < stop
         if trading_day and valid:
-            rows.at[i, '進出場預判'] = '｜'.join([direction if active else direction + '估',
-                                               *(f'{label} {price}' for label, price in prices.items())])
-            if not active and phase != 'holding':
+            prefix = direction + ('持' if holding else '' if active else '估')
+            if holding and ('⚠' in shown or str(row.get('_daytrade_health')) in ('補齊中', '缺資料')):
+                prefix += '⚠'
+            rows.at[i, '進出場預判'] = '｜'.join([prefix, *(f'{label} {price}' for label, price in prices.items())])
+            if not active and not holding:
                 rows.at[i, '_預判階段'] = 'reference'
                 rows.at[i, '_預判僅追蹤'] = True
         else:

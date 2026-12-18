@@ -393,11 +393,20 @@ def test_main_forecast_is_today_only_short_and_keeps_reasons_in_details():
          '_daytrade_open_confirmed':True, '_daytrade_open':524},
         {'代號':'old', '進出場預判':'進 12｜目 15｜停 11', '_預判階段':'plan',
          '_daytrade_data_time':'2026/12/17 13:00', '_daytrade_open_confirmed':True, '_daytrade_open':12},
-        {'代號':'no-data', '進出場預判':'缺資料｜未取得分 K', '_預判階段':'inactive'}
+        {'代號':'no-data', '進出場預判':'缺資料｜未取得分 K', '_預判階段':'inactive'},
+        *({'代號':tag, '進出場預判':f'空·已進場⚠｜進 87｜停 90｜{tag} {price}｜目 80',
+           '_預判階段':'holding'} for tag, price in (('防', 88), ('本', 86.9), ('保', 85))),
+        {'代號':'open', '進出場預判':'空·開盤參考｜進 87｜停 90｜目 80｜保啟84',
+         '_預判階段':'reference'}
     ])
     names['stock_forecast_display'](rows, {}, None, '系統自動', when)
-    assert rows['進出場預判'].tolist() == ['多｜進 87｜利 90｜損 85｜保啟 ≈89',
-                                      '多估｜進 531｜利 539｜損 523', '多估｜進 531｜利 539｜損 523', '—']
+    assert rows['進出場預判'].tolist() == [
+        '多｜進 87｜目 90｜停 85｜保 ≈89',
+        '多估｜進 531｜目 539｜停 523', '多估｜進 531｜目 539｜停 523', '—',
+        '空持⚠｜進 87｜目 80｜停 90｜防 88', '空持⚠｜進 87｜目 80｜停 90｜本 86.9',
+        '空持⚠｜進 87｜目 80｜停 90｜保 85', '空估｜進 87｜目 80｜停 90｜保 ≈84',
+    ]
+    assert rows['_預判階段'].tolist()[4:7] == ['holding'] * 3
     assert '12/16 開盤分 K 缺漏' in rows.at[1,'_預判明細']
     assert rows.at[1,'_預判僅追蹤'] and rows.at[2,'_預判階段'] == 'reference'
     assert requests == [('7765','2026/12/17',524),('old','2026/12/17',None),('no-data','2026/12/17',None)]
