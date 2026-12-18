@@ -132,9 +132,10 @@ def test_short_status_never_masks_position_or_claims_a_signal():
     ns = load_app_symbols('display_trade_plan_levels', 'parse_trade_plan_numbers')
     rows = pd.DataFrame({'進出場預判':['缺量','觀望','多·已進場','空·已出場'],
                          '_daytrade_health':['補齊中','缺資料','補齊中','缺資料'],
+                         '_daytrade_diagnostic':['開盤分 K 缺漏','成交報價過期','分 K 缺漏','量能不足'],
                          '訊號狀態':['🟡 等待']*4})
     ns['display_trade_plan_levels'](rows,'進出場預判',True)
-    assert rows['進出場預判'].tolist() == ['補齊中','缺資料','多·已進場','空·已出場']
+    assert rows['進出場預判'].tolist() == ['補齊中｜開盤分 K 缺漏','缺資料｜成交報價過期','多·已進場','空·已出場']
     assert not rows['_提示狀態'].any()
     assert history.hint(['量','分數']) == '量弱、低分'
     assert history.hint(['價位']) == '待價'
@@ -185,8 +186,90 @@ def test_visible_rows_block_old_permission_and_recover():
         return ns['refresh_daytrade_metrics_for_codes'](rows,True,object(),['2330'])
     blocked, n, _ = refresh(rows)
     assert n == 0 and not blocked.at[0,'_daytrade_guard_ready']
+    assert blocked.at[0,'_daytrade_diagnostic'] == '分 K 補抓中'
     assert not blocked.at[0,'_daytrade_confirmation'] and blocked.at[1,'_daytrade_guard_ready']
     frame.attrs['stock_health'] = ''
     recovered, n, _ = refresh(blocked)
     assert n == 1 and recovered.at[0,'_daytrade_guard_ready']
     assert recovered.at[0,'_daytrade_health'] == '' and recovered.at[0,'_daytrade_volume_ratio'] == .7
+    assert recovered.at[0,'_daytrade_diagnostic'] == ''
+
+
+def test_intraday_trial_diagnostic_does_not_touch_trade_or_close_evidence():
+    ns = load_app_symbols('_stream_payload', '_stream_number', '_stream_datetime',
+                          '_stream_contract_codes', 'stock_stream_diagnostic', 'mark_shioaji_transport_down')
+    api, contract = object(), SimpleNamespace(code='6614')
+    state = {'lock': threading.RLock(), 'quotes': {}, 'aliases': {}, 'model_tick_buffers': {'6614': []}}
+    ns['_stream_state'] = lambda api: state
+
+    def push(ts, trial=False, odd=False, volume=1, price=100):
+        ns['_stream_payload'](api, SimpleNamespace(code='6614', datetime=datetime.fromisoformat(ts),
+                              close=price, volume=volume, simtrade=trial, intraday_odd=odd), 'STK')
+
+    def diagnose(ts):
+        quote = SimpleNamespace(**state['quotes']['6614']) if state['quotes'] else None
+        return ns['stock_stream_diagnostic'](api, contract, quote, datetime.fromisoformat(ts))
+
+    push('2026-12-18T08:59:58', trial=True)
+    assert state['stock_trial_quotes']['6614']['price'] == 100 and not state['quotes']
+    push('2026-12-18T09:05:00')
+    push('2026-12-18T09:05:32', trial=True, price=110)
+    assert diagnose('2026-12-18T09:05:33') == '盤中試撮（緩撮待確認）'
+    assert diagnose('2026-12-18T09:06:03') == '成交報價過期'
+    assert state['quotes']['6614']['close'] == 100
+    assert len(state['model_tick_buffers']['6614']) == 1 and 'stock_auction_closes' not in state
+    push('2026-12-18T09:05:24')
+    assert diagnose('2026-12-18T09:05:34') == '盤中試撮（緩撮待確認）'
+    push('2026-12-18T09:05:40', odd=True)
+    assert diagnose('2026-12-18T09:05:41') == '盤中試撮（緩撮待確認）'
+    push('2026-12-18T09:05:45')
+    assert not state['stock_intraday_trials']
+    push('2026-12-18T09:05:33', trial=True)
+    assert not state['stock_intraday_trials']
+    push('2026-12-18T09:06:00', trial=True)
+    ns['mark_shioaji_transport_down'](state)
+    assert not state.get('stock_intraday_trials')
+    assert diagnose('2026-12-18T09:06:02') == '行情連線異常'
+    state['connection_down'] = False
+    push('2026-12-18T13:25:00', trial=True)
+    push('2026-12-18T13:30:00', trial=True)
+    assert not state.get('stock_intraday_trials') and 'stock_auction_closes' not in state
+    push('2026-12-18T13:33:00', price=102)
+    assert state['stock_auction_closes']['6614']['price'] == 102
+
+
+def test_intraday_history_explains_missing_bar_and_accumulated_volume():
+    pool = Pool()
+    missing = sample().drop(pd.Timestamp('2026-12-17 09:05'))
+    entry = {'data': missing}
+    def check(total):
+        return history.update(entry, SimpleNamespace(updated_at=NOW, total_volume=total), NOW,
+                              lambda day: day.weekday() >= 5, pool, None, lambda frame,*_: frame,
+                              0, lambda _:None).attrs
+    attrs = check(902)
+    assert attrs['stock_health'] == '補齊中' and attrs['stock_diagnostic'] == '12/17 開盤分 K 缺漏'
+    attrs = check(None)
+    assert attrs['stock_diagnostic'] == '12/17 開盤分 K 缺漏、缺累積成交量'
+
+
+def test_stream_only_refresh_surfaces_trial_without_passing_it_as_snapshot():
+    ns = load_app_symbols('refresh_daytrade_metrics_for_codes', 'fresh_strategy_stream_quote',
+                          'stock_stream_diagnostic', '_stream_datetime', '_stream_contract_codes')
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.tz_localize(tz).to_pydatetime()
+
+    api, contract = object(), SimpleNamespace(code='7765')
+    quote = SimpleNamespace(code='7765', source='stream', updated_at=NOW-pd.Timedelta(seconds=31), close=100)
+    state = {'lock':threading.RLock(), 'stock_intraday_trials':{'7765':(NOW-pd.Timedelta(seconds=1), 0)}}
+    passed = []
+    ns.update(datetime=Clock, ANALYSIS_MAX_WORKERS=1, sync_strategy_stream_scope=lambda *a:None,
+              fetch_stock_snapshot_map=lambda *a,**k:{'7765':quote}, _stream_state=lambda _:state,
+              get_strategy_intraday_history=lambda *a,**k:sample(), get_shioaji_stock_contract=lambda *a:contract,
+              refresh_stock_quotes_for_codes=lambda rows,*a,**k:(rows, passed.append(k['snapshot_map']) or 0))
+    rows = pd.DataFrame([{'代號':'7765', '_daytrade_guard_ready':True}])
+    blocked, n, _ = ns['refresh_daytrade_metrics_for_codes'](rows, True, api, stream_only=True)
+    assert n == 0 and not blocked.at[0,'_daytrade_guard_ready']
+    assert blocked.at[0,'_daytrade_diagnostic'] == '盤中試撮（緩撮待確認）'
+    assert passed == [{}]

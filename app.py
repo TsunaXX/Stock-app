@@ -273,6 +273,17 @@ def _stream_payload(api, payload, security_type):
                 cache = state.setdefault(slot, {})
                 if code not in cache or updated_at >= cache[code]['time']:
                     cache[code] = {'time': updated_at, 'price': close, 'change': change}
+            if getattr(payload, 'datetime', None) is not None:
+                if trial and dt_time(9) <= clock < dt_time(13, 25) and close is not None and close > 0:
+                    last = state.get('quotes', {}).get(code, {}).get('updated_at')
+                    if last is None or updated_at > last:
+                        trials = state.setdefault('stock_intraday_trials', {})
+                        if code not in trials or updated_at > trials[code][0]:
+                            trials[code] = (updated_at, state.get('model_stream_epoch', 0))
+                elif not trial and close is not None and close > 0 and (values.get('volume') or 0) > 0:
+                    trials = state.get('stock_intraday_trials', {})
+                    if code in trials and updated_at >= trials[code][0]:
+                        trials.pop(code)
             if trial:
                 return  # Indicative prices never enter regular quotes or model evidence.
         if close is not None and close > 0 and getattr(payload, 'datetime', None) is not None:
@@ -5364,6 +5375,7 @@ def mark_shioaji_transport_down(state):
     state['model_stream_epoch'] = state.get('model_stream_epoch', 0) + 1
     state.setdefault('connection_down_since', time.monotonic())
     state['connection_down'] = True
+    state.pop('stock_intraday_trials', None)
     for quote in state.get('quotes', {}).values():
         if quote.get('source') == 'stream':
             quote['source'] = 'stream_stale'
@@ -23563,7 +23575,9 @@ def display_trade_plan_levels(rows, column, hints=False):
             if (column == '進出場預判' and str(row.get('_daytrade_health')) in ('補齊中', '缺資料')
                     and row.get('_預判階段') not in ('holding', 'reference')
                     and not any(word in plan for word in ('已進場', '已出場', '取消進場', '已收盤'))):
-                rows.at[i, column] = row['_daytrade_health']
+                detail = row.get('_daytrade_diagnostic')
+                rows.at[i, column] = (f"{row['_daytrade_health']}｜{detail}"
+                                      if isinstance(detail, str) and detail else row['_daytrade_health'])
                 rows.at[i, '_預判階段'] = 'inactive'
                 rows.at[i, '_提示狀態'] = rows.at[i, '_提示摘要'] = ''
                 continue
@@ -25054,6 +25068,8 @@ def get_strategy_intraday_history(api, contract, asset='stock', wait=False, copy
             report_shioaji_stream_failure(api, exc)
             _remember_stream_error(state, f'分 K {contract.code}: {exc}')
             entry['data'] = pd.DataFrame()
+            if asset == 'stock':
+                entry['data'].attrs['stock_diagnostic'] = '分 K 讀取失敗'
             entry['failed'] = True
             entry['retry_after'] = time.monotonic() + 60
     if entry['data'] is None:
@@ -25090,6 +25106,7 @@ def get_strategy_intraday_history(api, contract, asset='stock', wait=False, copy
         if entry['data'].empty:
             empty = pd.DataFrame()
             empty.attrs['stock_health'] = '缺資料'
+            empty.attrs['stock_diagnostic'] = entry['data'].attrs.get('stock_diagnostic', '未取得分 K')
             return empty
         return entry['data'].copy() if copy_result else entry['data']
     data = merge_stream_quote_into_intraday(entry['data'], quote, '1m')
@@ -25108,6 +25125,24 @@ def fresh_strategy_stream_quote(quote, now_tw=None):
         return False
     age = (now_tw.replace(tzinfo=None) - _stream_datetime(getattr(quote, 'updated_at', None))).total_seconds()
     return 0 <= age <= 30
+
+
+def stock_stream_diagnostic(api, contract, quote, now):
+    state = _stream_state(api)
+    local = now.replace(tzinfo=None)
+    with state['lock']:
+        if state.get('connection_down') or state.get('auth_error') or state.get('retired'):
+            return '行情連線異常'
+        if dt_time(9) <= local.time() < dt_time(13, 25):
+            trials = state.get('stock_intraday_trials', {})
+            for code in _stream_contract_codes(contract):
+                trial = trials.get(code)
+                if (trial and trial[1] == state.get('model_stream_epoch', 0)
+                        and 0 <= (local - trial[0]).total_seconds() <= 30):
+                    return '盤中試撮（緩撮待確認）'
+    if getattr(quote, 'source', '') in ('stream', 'stream_stale') and getattr(quote, 'updated_at', None):
+        return '成交報價過期' if (local - _stream_datetime(quote.updated_at)).total_seconds() > 30 else '成交時間待確認'
+    return '等待成交串流'
 
 
 def refresh_daytrade_metrics_for_codes(stock_data, sj_logged_in=False, sj_api=None,
@@ -25137,12 +25172,14 @@ def refresh_daytrade_metrics_for_codes(stock_data, sj_logged_in=False, sj_api=No
     interval_label = '快取 1 分 K'
     active = dt_time(9) <= now_tw.time() < dt_time(13, 30)
 
-    def incomplete(reason):
-        return {'_daytrade_health': reason, '_daytrade_guard_ready': False,
+    def incomplete(reason, detail=''):
+        return {'_daytrade_health': reason, '_daytrade_diagnostic': detail,
+                '_daytrade_guard_ready': False,
                 '_daytrade_guard_reason': reason, '_daytrade_confirmation': '',
                 '_daytrade_adaptive': False, '_daytrade_volume_ratio': None,
                 '_daytrade_recent_volume_ratio': None, '_daytrade_data_time': None}
-    snapshot_map = fetch_stock_snapshot_map(sj_api, codes, snapshot_fallback=not stream_only)
+    received_quotes = fetch_stock_snapshot_map(sj_api, codes, snapshot_fallback=not stream_only)
+    snapshot_map = received_quotes
     if stream_only:
         snapshot_map = {code: quote for code, quote in snapshot_map.items()
                         if fresh_strategy_stream_quote(quote, now_tw)}
@@ -25153,12 +25190,14 @@ def refresh_daytrade_metrics_for_codes(stock_data, sj_logged_in=False, sj_api=No
             intraday_df = get_strategy_intraday_history(sj_api, contract, wait=not stream_only)
             snapshot = snapshot_map.get(code)
             if snapshot is None and (stream_only or active):
-                return code, incomplete('缺資料') if active else None
+                detail = stock_stream_diagnostic(sj_api, contract, received_quotes.get(code), now_tw) if stream_only else '等待成交報價'
+                return code, incomplete('缺資料', detail) if active else None
             health = intraday_df.attrs.get('stock_health', '')
             if active and not intraday_df.empty and 'stock_health' not in intraday_df.attrs:
                 health = '缺資料'
             if active and health:
-                return code, incomplete(health)
+                detail = intraday_df.attrs.get('stock_diagnostic') or ('分 K 補抓中' if health == '補齊中' else '分 K／量能不完整')
+                return code, incomplete(health, detail)
             metrics = calculate_daytrade_metrics(
                 intraday_df, live_snapshot=snapshot, now_tw=now_tw,
                 interval_label=interval_label,
@@ -25187,14 +25226,14 @@ def refresh_daytrade_metrics_for_codes(stock_data, sj_logged_in=False, sj_api=No
             if active and metrics and 'stock_health' in intraday_df.attrs:
                 from stock_history import ready
                 if not ready(metrics):
-                    return code, incomplete('缺資料')
+                    return code, incomplete('缺資料', '量能比較不足')
             if active and not metrics:
-                return code, incomplete('補齊中' if intraday_df.empty else '缺資料')
+                return code, incomplete('補齊中' if intraday_df.empty else '缺資料', '分 K／量能不完整')
             if metrics:
-                metrics['_daytrade_health'] = ''
+                metrics.update(_daytrade_health='', _daytrade_diagnostic='')
             return code, metrics
         except Exception:
-            return code, incomplete('缺資料') if active else None
+            return code, incomplete('缺資料', '盤中資料讀取失敗') if active else None
 
     with ThreadPoolExecutor(max_workers=ANALYSIS_MAX_WORKERS) as executor:
         results = list(executor.map(fetch_metrics, codes))
