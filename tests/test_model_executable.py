@@ -324,3 +324,10 @@ def test_incremental_month_reads_are_version_and_identity_bound(tmp_path):
         calls.clear()
         assert tracker._fetch_month_change(scope, month, catalog) == full
         assert calls == [(scope,None)]
+    calls.clear()
+    tracker.month_versions[month] = '101'
+    tracker.hydrated = False
+    catalog['model_delta_reads'] = 1
+    change['ids'] = [key]
+    assert tracker._fetch_month_change(scope, month, catalog) == full
+    assert calls == [(scope,None)]
