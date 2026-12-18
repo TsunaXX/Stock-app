@@ -4128,3 +4128,25 @@ def test_preopen_risk_threshold_boundaries(profile, expected):
     from stock_preopen import preopen_risk_labels
 
     assert preopen_risk_labels(profile) == expected
+
+def test_ignored_stock_labels_use_saved_names_and_never_repeat_code():
+    ns = load_app_symbols('ignored_stock_labels')
+    labels = ns['ignored_stock_labels'](
+        ['6614','7765','2330','9999'],
+        {'6614':'6614','2330':'台積電','9999':'9999'},
+        [('6614','資拓宏宇','upload',0),('7765','7765','upload',1)],
+        pd.DataFrame([{'代號':'7765','名稱':'中華資安'}]),
+    )
+    assert labels == {'6614':'資拓宏宇 6614','7765':'中華資安 7765',
+                      '2330':'台積電 2330','9999':'9999'}
+    from streamlit.testing.v1 import AppTest
+    app = AppTest.from_string("""
+import streamlit as st
+labels = {'6614':'資拓宏宇 6614','2330':'台積電 2330'}
+st.write(st.multiselect('忽略名單',list(labels),default=list(labels),format_func=labels.__getitem__,key='ignored'))
+""").run()
+    assert app.multiselect[0].options == ['資拓宏宇 6614','台積電 2330']
+    assert app.multiselect[0].value == ['6614','2330']
+    app.multiselect[0].set_value(['2330']).run()
+    assert app.multiselect[0].value == ['2330']
+    assert not app.exception
