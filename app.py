@@ -22939,6 +22939,8 @@ def retain_open_model_positions(api, source, stock=False, futures=False):
                 submit_batch(tracker, [], quotes, cursors, {
                     q['持倉成交代碼']: q['持倉成交游標'] for q in quotes.values()
                 })
+            if stock:
+                schedule_stock_gap_repair(tracker, api)
             return seed, len(quotes)
 
         worker.configure(room, frozenset(positions), {}, 5, update, lambda: True,
@@ -23112,6 +23114,8 @@ def background_intraday_rows(room, rows, visible_codes=None, strategy_mode='當�
         try:
             signals, quotes = model_tracking_samples(refreshed, stock, strategy_mode, stock_direction, tracking_config, seconds, api, recalculate=True)
             tracker.submit(signals, quotes)
+            if stock and strategy_mode == '當沖':
+                schedule_stock_gap_repair(tracker, api)
         except Exception as exc:
             tracker.health['錯誤次數'] += 1
             tracker.error = '訊號記錄待補：' + type(exc).__name__
@@ -24193,6 +24197,23 @@ def model_tracking_samples(rows, stock, mode, direction_choice, config, seconds,
     return signals, quotes
 
 
+def schedule_stock_gap_repair(tracker, api):
+    if not hasattr(tracker, 'schedule_stock_gap_repair'):
+        return
+    def fetch(code, start, end):
+        state = _stream_state(api)
+        with state['lock']:
+            if state.get('retired') or state.get('connection_down') or state.get('auth_error'):
+                return None
+        contract = get_shioaji_stock_contract(api, code)
+        if contract is None:
+            return None
+        return api.ticks(contract, date=start.date().isoformat(), query_type=sj.constant.TicksQueryType.RangeTime,
+                         time_start=start.strftime('%H:%M:%S'),
+                         time_end=(end + timedelta(seconds=1)).strftime('%H:%M:%S'), timeout=5000)
+    tracker.schedule_stock_gap_repair(fetch)
+
+
 def record_model_table(room, rows, stock, mode, direction_choice='自動'):
     """Record published plans even with display auto-refresh off; reuse the server worker and stream."""
     api = st.session_state.get('sj_api')
@@ -24244,6 +24265,8 @@ def record_model_table(room, rows, stock, mode, direction_choice='自動'):
                 plans.at[index, '_data_stale'] = False
         signals, quotes = model_tracking_samples(plans, stock, mode, direction, config, seconds, api)
         tracker.submit(signals, quotes)
+        if stock and mode == '當沖':
+            schedule_stock_gap_repair(tracker, api)
         return plans, len(signals)
 
     # UI publishes exactly its displayed plan once; no broker/history query is needed.
