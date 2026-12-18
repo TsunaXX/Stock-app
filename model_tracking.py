@@ -463,6 +463,7 @@ def new_trade(signal):
     row = {**signal, '交易ID': trade_id(signal), '紀錄類型': '自動', '資料缺口': False,
            'MFE(R)': 0.0, 'MAE(R)': 0.0, '事件': []}
     row.pop('獨立加碼', None)
+    row.pop('加碼候選', None)
     row.update(plan_labels(row))
     if str(signal.get('策略版本', '')).startswith('V1.2') or signal.get('識別版本') == 2:
         previous = str(signal.get('前次執行ID', ''))
@@ -827,21 +828,32 @@ def _stock_add_observation(row, quote, ts, price, sign, slip, previous):
                       '序號': quote['序號'], '串流識別': quote['串流識別']}
 
 
-def stock_add_comparison(records):
+def stock_add_comparison(records, version='A1'):
     """Reprice only the independent leg at the original verified exit (already slipped)."""
     pairs = []
     for row in records:
         add = row.get('獨立加碼')
-        if not (isinstance(add, dict) and add.get('版本') == 'A1' and verified_close(row)
-                and stock_day.sd5(row) and not row.get('重複持倉隔離') and not row.get('暫定收盤')
-                and number(row.get('模擬出場價')) and number(add.get('價格'))):
+        if not (isinstance(add, dict) and add.get('版本') == version and verified_close(row)
+                and (version == 'A2' or stock_day.sd5(row)) and not row.get('重複持倉隔離') and not row.get('暫定收盤')
+                and number(row.get('模擬出場價')) is not None and number(add.get('價格')) is not None):
             continue
         start, when, end = map(stamp, (row.get('進場時間'), add.get('時間'), row.get('結案時間')))
         if not (start and when and end and start < when < end):
             continue
-        delta = trade_pnl({**row, '模擬進場價': add['價格']}, row['模擬出場價'])['模擬損益']
+        leg = {**row, '模擬進場價': add['價格']}
+        if row.get('選擇權腿'):
+            if not add.get('權利金') or not row.get('出場權利金'):
+                continue
+            leg['進場權利金'] = add['權利金']
+        delta = trade_pnl(leg, row['模擬出場價'], row.get('出場權利金'))['模擬損益']
         base = number(row['模擬損益'])
-        pairs.append({'商品': row['代碼'] + ' ' + row.get('名稱', ''), '方式': add['方式'],
+        if add.get('結案時間'):
+            early = stamp(add['結案時間'])
+            if not early or not when < early <= end or number(add.get('合計淨損益')) is None:
+                continue
+            delta = round(add['合計淨損益'] - base, 2)
+        pairs.append({'模擬出場': '防守' if add.get('結案時間') else '隨原倉', '計畫': row.get('計畫類型', row['策略']), '方向': row['方向'],
+                      '商品': str(row['代碼']) + ' ' + (row.get('名稱') or ''), '方式': add['方式'],
                       '加碼時間': when.strftime('%Y/%m/%d %H:%M:%S'), '加碼價': add['價格'],
                       '原淨損益': base, '淨增減': delta, '合計淨損益': round(base + delta, 2)})
     return pairs
@@ -1171,7 +1183,11 @@ def advance(record, quote):
     closing_now = bool(stopped or targeted or protected or close_session or early)
     if row.get('短波鎖定'):
         short_wave_observe(row, quote, ts, price, closed=closing_now)
+    if not closing_now and '損失界線' in (row.get('獨立加碼') or {}):
+        from add_simulation import guard_pair
+        guard_pair(row, price, exit_price, exit_fills, ts, sign)
     if closing_now:
+        row.pop('加碼候選', None)
         if close_session and not option_legs and not (stopped or targeted or protected):
             exit_price = price
             pnl = trade_pnl(row, exit_price)
@@ -1193,7 +1209,11 @@ def advance(record, quote):
         row.pop('暫定收盤', None)
         event(row, '已平倉', text)
     elif row.get('保利規則') == PROTECTION_POLICY:
-        if sequential and volume_delta == 0 and floor is not None and stock_day.sd5(row) and (tick_volume or 0) > 0:
+        if row.get('加碼規則') == 'A2':
+            from add_simulation import observe
+            continuous = sequential and (row['市場'] != '股票' or (volume_delta == 0 and tick_volume > 0))
+            observe(row, quote, ts, price, sign, slip, record.get('最新價'), continuous)
+        elif sequential and volume_delta == 0 and floor is not None and stock_day.sd5(row) and (tick_volume or 0) > 0:
             _stock_add_observation(row, quote, ts, price, sign, slip, record.get('最新價'))
         if (micro or row.get('計畫來源') == '股期戰略室') and row.get('資料缺口'):
             # Keep the official floor frozen. Only the display projection sees recovered ticks.
@@ -2309,7 +2329,7 @@ class ModelTracker:
         return applied_source
 
     def reenter(self, db, quotes):
-        seed_fields = ('交易日', '市場', '商品鍵', '代碼', '名稱', '交易時段', '策略', '策略版本', '方向',
+        seed_fields = ('加碼規則', '交易日', '市場', '商品鍵', '代碼', '名稱', '交易時段', '策略', '策略版本', '方向',
                        '進場價', '停損價', '目標價', '觸發條件', '訊號狀態', '指標快照', '條件快照',
                        '跳動點', '乘數', '期交稅率', '成本設定', '進場品質檢查', '保利規則', '市場環境',
                        '計畫來源', '計畫類型', '策略類型', '策略情境', '進場型態識別', '觸發商品', '商品類型', '選擇權腿', '到期時間', '限定風險寬度',

@@ -8843,6 +8843,12 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
             render_index_entry_alert(snapshot, protection)
         short_model = short_summary.get('current') if lifecycle else protection.get(model_keys[0]) if model_keys else None
         main_model = protection.get(model_keys[1]) if model_keys else None
+        from add_simulation import show as show_add
+        for item in ([short_model] if lifecycle and short_model else []) + list(protection.values()):
+            if item and (item.get('獨立加碼') or item.get('加碼候選')):
+                extra = show_add(st, item, datetime.now(pytz.timezone('Asia/Taipei')))
+                if extra:
+                    st.caption(f"{item['名稱']}｜模擬{extra}")
         if lifecycle and short_model and short_model.get('狀態') in ('已平倉', '訊號失效'):
             short_model = None  # History and toasts remain available in short_summary.
         short_protection = index_plan_protection_card(short_model)
@@ -23146,6 +23152,8 @@ def background_intraday_rows(room, rows, visible_codes=None, strategy_mode='當�
             )
         try:
             signals, quotes = model_tracking_samples(refreshed, stock, strategy_mode, stock_direction, tracking_config, seconds, api, recalculate=True)
+            for signal in signals:
+                signal['加碼規則'] = 'A2'
             tracker.submit(signals, quotes)
             if stock and strategy_mode == '當沖':
                 schedule_stock_gap_repair(tracker, api)
@@ -23719,9 +23727,14 @@ def apply_model_protection(rows, stock, mode, room=None):
                     from protection_display import protection_label
                     reference = record['恢復參考保價']
                     detail += f"｜恢復參考{protection_label(record, reference)} {fmt_price(reference)}（不作成交依據）"
-                if stock and mode == '當沖' and record.get('狀態') == '模擬持倉' and record.get('獨立加碼'):
-                    extra = record['獨立加碼']
-                    detail += html.escape(f"｜獨立模擬{extra['方式']} {fmt_price(extra['價格'])}")
+                if record.get('獨立加碼') or record.get('加碼候選'):
+                    from add_simulation import label as add_label, show as show_add
+                    extra = (show_add(st, record, datetime.now(pytz.timezone('Asia/Taipei')))
+                             if st.session_state.get('stock_strategy_notify' if stock else 'futures_strategy_notify', True)
+                             else add_label(record, datetime.now(pytz.timezone('Asia/Taipei'))))
+                    if extra:
+                        rows.at[index, plan_column] += '｜模擬' + extra
+                        detail += html.escape('｜模擬' + extra)
                 def color_pnl(match):
                     amount = _model_notice_amount_text(match[1])
                     pnl_color = '#ff5252' if amount.startswith('+') else '#00c853' if amount.startswith('-') else '#90a4ae'
@@ -24017,6 +24030,11 @@ def record_operation_models(source, specs, api, seconds, tracker=None, cursors=N
                 contracts.append(contract)
         sync_strategy_stream_scope(api, contracts, 'options_models')
     signals, quotes = operation_model_samples(specs, api, seconds, after=cursors)
+    for signal in signals:
+        signal['加碼規則'] = 'A2'
+    if not record_enabled:
+        for quote in quotes.values():
+            quote['加碼暫停'] = True
     if short_context is not None and 'index_policy' in short_context:
         settings = short_context['index_policy']
         for key, quote in quotes.items():
@@ -24069,7 +24087,10 @@ def render_operation_protection(source, specs):
     if any(specs) and not plans and st.session_state.get('sj_logged_in', False):
         st.caption('保 —｜均衡保利：達 1R 啟動、保留 1R 回撤，最低保護成本。')
     for key, row in plans.items():
-        st.caption(f"{row['名稱']}｜{row.get('計畫類型', '')}｜{model_protection_text(row)}")
+        from add_simulation import show as show_add
+        extra = show_add(st, row, datetime.now(pytz.timezone('Asia/Taipei')))
+        st.caption(f"{row['名稱']}｜{row.get('計畫類型', '')}｜{model_protection_text(row)}" +
+                   ('｜模擬' + extra if extra else ''))
 
 
 def model_tracking_samples(rows, stock, mode, direction_choice, config, seconds, api=None, recalculate=False):
@@ -24340,6 +24361,8 @@ def record_model_table(room, rows, stock, mode, direction_choice='自動'):
                 plans.at[index, '_quote_time' if stock else '報價時間'] = _stream_datetime(snapshot.updated_at).isoformat()
                 plans.at[index, '_data_stale'] = False
         signals, quotes = model_tracking_samples(plans, stock, mode, direction, config, seconds, api)
+        for signal in signals:
+            signal['加碼規則'] = 'A2'
         tracker.submit(signals, quotes)
         if stock and mode == '當沖':
             schedule_stock_gap_repair(tracker, api)
@@ -24349,6 +24372,8 @@ def record_model_table(room, rows, stock, mode, direction_choice='自動'):
 
     # UI publishes exactly its displayed plan once; no broker/history query is needed.
     signals, quotes = model_tracking_samples(seed, stock, mode, direction, config, seconds, api)
+    for signal in signals:
+        signal['加碼規則'] = 'A2'
     tracker.submit(signals, quotes)
     if worker is not None:
         if enabled:
@@ -24423,7 +24448,7 @@ def model_version_display_labels(records):
                 generation = 'V1.2' if raw.startswith('V1.2') else ('V1.1' if raw.startswith('V1.1') else 'V1.0')
                 base = f'{generation}-{market}-{date_code}' + ('-保利' if generation != 'V1.0' else '')
                 if market == 'stock' and '-sd5-' in raw:
-                    base += '-SD5-A1'
+                    base += '-SD5'
                 used = set(labels.values())
                 label, suffix = base, 1
                 while label in used:
@@ -24760,7 +24785,8 @@ def render_model_tracking_room():
 - **開始記錄**　登入永豐，開啟股期戰略室自動更新。指數與選擇權請在各自的操作計畫開啟「記錄新交易」。
 - **查交易**　預設查今天。夜盤開盤後可在「日期區間」選「明天（下個開盤日）」，再依來源、版本和商品篩選。展開歷史明細可查進出場時間與原因。
 - **看績效**　完整驗證只計入證據齊全、已確認的平倉交易。缺口參考另列有進出場與損益的缺口交易，合併參考包含兩組。
-- **股票當沖 SD5**　停損後同向最短等 60 秒，仍須重新驗證兩分突破、VWAP 和近五分量。反向另看新計畫。盤中參考不代表進場。獨立加碼模擬在原倉有防護後最多加一次，原交易及勝率不變。
+- **股票當沖 SD5**　停損後同向最短等 60 秒，仍須重新驗證兩分突破、VWAP 和近五分量。反向另看新計畫。盤中參考不代表進場。
+- **獨立模擬 A2**　可加碼／可攤平為候選，5 秒內下一筆連續成交再確認。已加碼／已攤平顯示同量一次後的均價。選擇權以淨權利金計，負值代表收取。原交易及正式勝率不變。
 - **看保價**　1R 是進場時的風險。微台 IG3 日夜盤非共振 0.45R 嘗試護本、短波共振 0.75R 起嘗試保利，舊倉沿用發布版本。股票當沖 SD3／SD4／SD5 達 0.5R 減風險，逆勢或 12:30 後 0.5R、一般 0.55R、順勢放量 0.65R 嘗試保本、1R 保護至少 0.3R、1.3R 起跟隨高點保留 0.7R 回撤。其他策略沿用均衡保利。股期與微台恢復後的參考保價只供查看。SD3／SD4／SD5 進場後 3 分鐘動能偏弱會提醒，5／10 分鐘未守穩時分段檢查出場。
 - **調成本**　「費用設定」套用於新訊號。模型依成交證據估算滑價、手續費與稅費，不會送出券商委託。
         """)
@@ -24895,17 +24921,18 @@ def render_model_tracking_room():
             from daily_review import render_review
             render_review(st, records)
         from model_tracking import reference_performance_rows, stock_add_comparison
-        comparison = stock_add_comparison(records)
-        with st.expander('股票當沖｜攤平與加碼模擬 A1'):
-            st.caption('同量一次、隨原倉出場，另扣成本。僅比較同步且無缺口的結案配對，不計正式勝率。跳價仍可能超過估損。')
-            if comparison:
-                paired = pd.DataFrame(comparison)
-                for kind, group in paired.groupby('方式'):
-                    st.caption(f"{kind} {len(group)} 筆｜原勝率 {(group['原淨損益'] > 0).mean():.1%} → "
-                               f"合計勝率 {(group['合計淨損益'] > 0).mean():.1%}｜淨增減 {group['淨增減'].sum():+,.2f} 元")
-                st.dataframe(_model_display_frame(paired), hide_index=True, width='stretch')
-            else:
-                st.caption('尚無符合條件的完整配對。')
+        for add_version, title in [('A2', '股期與指數｜攤平與加碼模擬 A2'), ('A1', '股票當沖｜攤平與加碼模擬 A1')]:
+            comparison = stock_add_comparison(records, add_version)
+            with st.expander(title):
+                st.caption('同量一次，扣除成本。A2 攤平可提前防守出場。僅比較同步且無缺口的結案配對，不計正式勝率。跳價仍可能超過估損。')
+                if comparison:
+                    paired = pd.DataFrame(comparison)
+                    for (add_plan, add_side, add_kind), group in paired.groupby(['計畫', '方向', '方式']):
+                        st.caption(f"{add_plan} {add_side} {add_kind} {len(group)} 筆｜原勝率 {(group['原淨損益'] > 0).mean():.1%} → "
+                                   f"合計勝率 {(group['合計淨損益'] > 0).mean():.1%}｜淨增減 {group['淨增減'].sum():+,.2f} 元")
+                    st.dataframe(_model_display_frame(paired), hide_index=True, width='stretch')
+                else:
+                    st.caption('尚無符合條件的完整配對。')
         st.markdown('##### 缺口與合併參考績效')
         st.caption('缺口參考保留已記錄的進出場、成本及損益，不推算中斷期間的成交；合併參考＝完整驗證＋缺口參考，不代表行情缺口已補齊。成交／成本衝突或資料不完整仍待確認。')
         reference_summary = pd.DataFrame(reference_performance_rows(metrics))
