@@ -113,15 +113,17 @@ def test_repair_failure_is_bounded_and_does_not_replace_live_minute():
         data = history.update(entry, quote, NOW, lambda d:d.weekday() >= 5, pool, None,
                               lambda df,*args:df, t, errors.append)
         entry['data'] = data
-        return data.attrs['stock_health']
-    assert update(0) == '補齊中'
+        assert data.attrs['stock_health'] == ''
+        return data.attrs['stock_history_diagnostic']
+    expected = '12/16 近五分 K 缺漏'
+    assert update(0) == expected
     assert pool.jobs[-1][2] == (DAYS[-1], DAYS[-1])
     pool.jobs[-1][0].set_exception(TimeoutError())
-    assert update(1) == update(59) == '缺資料'
+    assert update(1) == update(59) == expected
     assert len(errors) == 1
-    assert update(60) == '補齊中'
+    assert update(60) == expected
     pool.jobs[-1][0].set_result(pd.DataFrame())
-    assert update(120) == update(3600) == '缺資料' and len(pool.jobs) == 2
+    assert update(120) == update(3600) == expected and len(pool.jobs) == 2
     live = bars(TODAY, 91)
     live.iloc[-1, 3] = 101
     merged = history.merge_repair(live, bars(TODAY), NOW.floor('min'))
@@ -273,3 +275,77 @@ def test_stream_only_refresh_surfaces_trial_without_passing_it_as_snapshot():
     assert n == 0 and not blocked.at[0,'_daytrade_guard_ready']
     assert blocked.at[0,'_daytrade_diagnostic'] == '盤中試撮（緩撮待確認）'
     assert passed == [{}]
+
+
+@pytest.mark.parametrize('code,gaps', [
+    ('6614', ('2026-12-16 09:04', '2026-12-17 09:07')),
+    ('7765', ('2026-12-16 09:00',)),
+])
+def test_today_after_0915_survives_prior_opening_gap_but_cannot_open_trade(code, gaps):
+    stamp = pd.Timestamp('2026-12-18 09:28:12')
+    previous = history.prior_sessions(stamp.date(), lambda d:d.weekday() >= 5)
+    raw = pd.concat([*(bars(d) for d in previous), bars(stamp.date(), 28)]).drop(pd.to_datetime(list(gaps)))
+    pool = Pool()
+    quote = SimpleNamespace(source='stream', code=code, close=102, high=102, low=99, open=100,
+                            updated_at=stamp, avg_price=100.5, volume=2, total_volume=282)
+    ns = load_app_symbols('refresh_daytrade_metrics_for_codes', 'calculate_daytrade_metrics',
+                          '_stream_number', '_stream_datetime', '_safe_number', 'fresh_strategy_stream_quote',
+                          'merge_stream_quote_into_intraday', '_is_opening_micro_window',
+                          'display_trade_plan_levels', 'parse_trade_plan_numbers')
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return stamp.tz_localize(tz).to_pydatetime()
+
+    ns['datetime'] = Clock
+    def today_view(data):
+        return history.update({'data':data}, quote, stamp, lambda d:d.weekday() >= 5,
+                              pool, None, ns['merge_stream_quote_into_intraday'], 0, lambda _:None)
+    checked = today_view(raw)
+    assert checked.attrs['stock_health'] == ''
+    assert checked.attrs['stock_history_diagnostic'].count('開盤分 K 缺漏') == len(gaps)
+    assert checked.loc[str(stamp.date()), 'Volume'].sum() == 282
+
+    ns.update(ANALYSIS_MAX_WORKERS=1, get_tick_size=lambda _:0.1,
+              fetch_stock_snapshot_map=lambda *a,**k:{code:quote}, get_shioaji_stock_contract=lambda *a: None,
+              sync_strategy_stream_scope=lambda *a:None, get_strategy_intraday_history=lambda *a,**k:checked,
+              refresh_stock_quotes_for_codes=lambda rows,*a,**k:(rows,1),
+              snapshot_change_rate=lambda *a:None, vwap_guard=lambda *a:{'ready':True,'reason':''})
+    seed = pd.DataFrame([{'代號':code, '進出場預判':'觀望', '訊號狀態':'🟡 等待'}])
+    refresh = lambda rows:ns['refresh_daytrade_metrics_for_codes'](rows, True, object(), stream_only=True)
+    view, count, qcount = refresh(seed)
+    assert (count, qcount) == (1, 1)
+    assert view.at[0,'收盤價'] == 102 and view.at[0,'_daytrade_vwap'] == 100.5
+    assert view.at[0,'_daytrade_phase'] == '開盤區間完成'
+    assert not view.at[0,'_daytrade_guard_ready'] and pd.isna(view.at[0,'_daytrade_volume_ratio'])
+    assert pd.isna(view.at[0,'_daytrade_recent_volume_ratio'])
+    ns['display_trade_plan_levels'](view, '進出場預判', True)
+    assert 'VWAP 100.5' in view.at[0,'進出場預判']
+    assert view.at[0,'_提示狀態'] == '🟡 歷史量比觀察'
+    assert ns['parse_trade_plan_numbers'](view.at[0,'進出場預判'])['entry'] is None
+
+    # A complete historical patch restores ratios and the original guard.
+    checked = today_view(pd.concat([*(bars(d) for d in previous), bars(stamp.date(), 28)]))
+    view, _, _ = refresh(seed)
+    assert view.at[0,'_daytrade_guard_ready'] and view.at[0,'_daytrade_history_diagnostic'] == ''
+    checked = today_view(raw.drop(pd.Timestamp('2026-12-18 09:21')))
+    view, count, _ = refresh(seed)
+    assert count == 0 and view.at[0,'_daytrade_health'] == '補齊中' and not view.at[0,'_daytrade_guard_ready']
+    assert '12/18' in view.at[0,'_daytrade_diagnostic']
+
+
+def test_prewarm_without_quote_audits_historical_open_and_reuses_bounded_jobs():
+    stamp = pd.Timestamp('2026-12-18 08:45:00')
+    previous = history.prior_sessions(stamp.date(), lambda d:d.weekday() >= 5)
+    clean = pd.concat([bars(day) for day in previous])
+    entry = {'data': clean.drop(pd.Timestamp('2026-12-16 09:05'))}
+    pool = Pool()
+    def prewarm():
+        entry['data'] = history.update(entry, None, stamp, lambda d:d.weekday() >= 5,
+                         pool, None, lambda frame,*_:frame, 0, lambda _:None)
+        return entry['data'].attrs['stock_prewarm']
+    assert prewarm() == prewarm() == '12/16 開盤分 K 缺漏'
+    assert len(pool.jobs) == 1 and pool.jobs[0][2] == (previous[0], previous[0])
+    pool.jobs[0][0].set_result(clean)
+    assert prewarm() == '開盤分 K 已核對'
+    assert len(pool.jobs) == 1 and set(entry['data'].index.date) == set(previous)
