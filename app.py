@@ -16384,6 +16384,27 @@ def render_stock_external_resources():
         st.caption("Goodinfo 不再由雲端伺服器爬取；需要比對時由瀏覽器開啟，或下載後回到「本機」上傳。")
 
 
+def ignored_stock_labels(codes, local_names, candidates, stock_rows):
+    """Resolve ignored symbols from the saved selection before falling back to the name table."""
+    names = {}
+    def remember(code, name):
+        code = str(code).strip()
+        if pd.notna(name):
+            name = str(name).strip()
+            if name and name != code and not name.isdigit():
+                names[code] = name
+
+    for code, name in local_names.items():
+        remember(code, name)
+    if isinstance(stock_rows, pd.DataFrame) and {'代號', '名稱'} <= set(stock_rows.columns):
+        for code, name in stock_rows[['代號', '名稱']].itertuples(index=False, name=None):
+            remember(code, name)
+    for candidate in candidates:
+        if len(candidate) >= 2:
+            remember(candidate[0], candidate[1])
+    return {code: f'{names[code]} {code}' if code in names else code for code in codes}
+
+
 def render_stock_strategy_controls():
     """Render stock display settings and data management inside the shared panel."""
     settings_col, data_col = st.columns(2)
@@ -16422,16 +16443,15 @@ def render_stock_strategy_controls():
         if st.session_state.ignored_stocks:
             ignored_list = sorted(st.session_state.ignored_stocks)
             local_names, _ = load_local_stock_names()
-            option_map = {
-                f"{code} {local_names.get(code, code)}": code
-                for code in ignored_list
-            }
-            selected = st.multiselect(
-                "忽略名單（取消勾選以復原）", list(option_map),
-                default=list(option_map),
-                key=f"stock_ignored_manager_{abs(hash(tuple(ignored_list)))}"
+            labels = ignored_stock_labels(
+                ignored_list, local_names, st.session_state.all_candidates, st.session_state.stock_data,
             )
-            selected_codes = {option_map[label] for label in selected}
+            selected = st.multiselect(
+                "忽略名單（取消勾選以復原）", ignored_list,
+                default=ignored_list, format_func=labels.__getitem__,
+                key=f"stock_ignored_codes_{abs(hash(tuple(ignored_list)))}"
+            )
+            selected_codes = set(selected)
             if selected_codes != st.session_state.ignored_stocks:
                 restored = st.session_state.ignored_stocks - selected_codes
                 st.session_state.ignored_stocks = selected_codes

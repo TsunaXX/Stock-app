@@ -8,12 +8,14 @@
 | 主要倉庫 | TsunaXX/Stock-app |
 | 備份倉庫 | XTsunaX/Stock-app；本檔不代表備份已完成最新同步 |
 | 開發分支 | main |
-| 最近功能程式基準 | 760cabd（PR #179 已合併至 main c6cdcf5） |
+| 最近功能程式基準 | 444956b（股票忽略名單名稱修正） |
 | 正式 Release | 本次未建立 Release |
 | 正式部署版本 | [PR #177](https://github.com/TsunaXX/Stock-app/pull/177) 2026-12-18 10:48:19 合併至 main 7dbd0b0。Streamlit 10:48:22 更新，10:49:47 重啟，10:57:17 確認新版參考行情，程序 SHA 未核對。 |
 | 電腦本機版本／未提交修改 | main c6cdcf5，未納入附件與本機快取。 |
 
 ## 當前結果
+
+- 忽略名單改以股號為選項值，顯示股名及股號。既有選股名稱優先於本機名稱表，名稱未知只顯示股號，補入證交所核對的 6614 資拓宏宇。編譯與名稱、取消勾選 AppTest 通過，待完整 CI 與正式站驗收。
 
 - 2026-12-18 18:01:42（台灣時間）[PR #179](https://github.com/TsunaXX/Stock-app/pull/179) 合併至 main c6cdcf5。[GitHub CI](https://github.com/TsunaXX/Stock-app/actions/runs/50270739919) Python 3.12、3.14 各通過 970 項。正式站執行版本未核對，待驗收。
 
