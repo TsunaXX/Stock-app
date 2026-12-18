@@ -26793,32 +26793,46 @@ def render_stock_auction_prices(rows, room, mode=None, direction_choice='系統�
                     and str(row.get('盤中觸發', '')).startswith('資料不足')):
                 health = '缺資料'
                 display.at[index, '_daytrade_health'] = health
-            if mode != '當沖' or health not in ('缺資料', '補齊中') or '進出場預判' not in display:
+            gap = health in ('缺資料', '補齊中')
+            blocked = (str(row.get('盤中觸發')).startswith('不交易') or str(row.get('風險')).startswith('🚫')
+                       or str(row.get('訊號狀態')).startswith('⛔'))
+            if mode != '當沖' or not (gap or blocked) or '進出場預判' not in display:
                 continue
             plan = str(row.get('進出場預判'))
             if (row.get('_預判階段') == 'holding' or any(word in plan for word in
                     ('已進場', '已出場', '取消進場', '已收盤', '失效', '不追價'))):
                 continue
-            blocked = (str(row.get('盤中觸發')).startswith('不交易') or str(row.get('風險')).startswith('🚫')
-                       or str(row.get('訊號狀態')).startswith('⛔'))
-            if blocked or clock >= dt_time(13, 25):
-                display.at[index, '_quote_note'] = '暫停交易' if blocked else '收盤集合競價'
-                display.at[index, '進出場預判'] = display.at[index, '_quote_note']
+            if clock >= dt_time(13, 25):
+                if gap:
+                    display.at[index, '_quote_note'] = '收盤集合競價'
+                    display.at[index, '進出場預判'] = '收盤集合競價'
                 continue
-            basis = row.get('_quote_reference')
+            if not gap and '進 ' in plan:
+                continue
+            # Risk flags gate execution only. Keep observed levels visible on blocked rows.
+            basis = row.get('_quote_reference') if gap else None
+            if blocked and not gap:
+                stamp = pd.to_datetime(row.get('_daytrade_data_time'), errors='coerce')
+                prices = [_safe_number(row.get('_daytrade_' + key)) for key in ('close','or_high','or_low','vwap')]
+                if pd.notna(stamp) and all(prices):
+                    close, high, low, mean = prices
+                    basis = (stamp.tz_localize(None), close, max(high, close), min(low, close), mean)
             if (isinstance(basis, tuple) and basis[0].date() == now.date()
                     and basis[0] <= now.replace(tzinfo=None)):
                 notes.setdefault(index, f"參考 {fmt_price(basis[1])} {basis[0]:%H:%M:%S}")
-            reference = stock_gap_reference(row, direction_choice, now)
+            reference = stock_gap_reference({**row, '_quote_reference': basis}, direction_choice, now)
             if reference:
                 display.at[index, '進出場預判'] = reference
                 display.at[index, '_預判階段'] = 'reference'
             else:
-                display.at[index, '進出場預判'] = '等待'
-                display.at[index, '_quote_note'] = '等待有效價位'
-            notes[index] = notes.get(index, '待確認') + '｜' + health
-            if '量能' in display:
-                display.at[index, '量能'] = '待確認'
+                price = _safe_number(row.get('收盤價'))
+                note = f'報價 {fmt_price(price)}｜待確認' if price and price > 0 else '等待有效價位'
+                display.at[index, '進出場預判'] = note if blocked else '等待'
+                display.at[index, '_quote_note'] = note
+            if gap:
+                notes[index] = notes.get(index, '待確認') + '｜' + health
+                if '量能' in display:
+                    display.at[index, '量能'] = '待確認'
     if mode:
         apply_opening_reference(display, True, mode, direction_choice, room=room,
                                 trials={code: item['price'] for code, item in streamed.items()} if trial else None)
