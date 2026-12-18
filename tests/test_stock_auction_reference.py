@@ -101,7 +101,23 @@ def test_no_stale_levels_or_overwritten_model(view):
     assert '試撮' not in row['資料狀態'] and '盤中參考' not in row['進出場預判']
     for state in ('多·已進場', '空·已出場', '取消進場'):
         assert render({'進出場預判':state})['進出場預判'] == state
-    assert render({'風險':'🚫 處置中'})['進出場預判'] == '暫停交易'
+    assert render({'風險':'🚫 處置中'})['進出場預判'] == '報價 100｜待確認'
+
+
+@pytest.mark.parametrize('risk', ['🔶 下個開盤日處置', '🚫 處置中'])
+@pytest.mark.parametrize('gap', [True, False])
+def test_disposition_keeps_prices_but_does_not_grant_permission(view, risk, gap):
+    now, _, _, render = view
+    fields = dict(風險=risk, 訊號狀態='⛔ 暫停', 盤中觸發='不交易：處置／注意風險',
+                  _daytrade_data_time='2026/12/18 09:05:00', _daytrade_close=101,
+                  _daytrade_vwap=100, _daytrade_or_high=102, _daytrade_or_low=98,
+                  _daytrade_health='缺資料' if gap else '', _附加可記錄=False,
+                  _quote_reference=(now.tz_localize(None),101,102,98,100) if gap else None)
+    for room in ('stock','stock_independent'):
+        row = render(fields, room)
+        assert '盤中參考｜進 102.5' in row['進出場預判']
+        assert row['風險'] == risk and row['訊號狀態'] == '⛔ 暫停'
+        assert not row['_提示狀態'] and not row['_附加可記錄']
 
 
 def test_refresh_preserves_last_print_for_reference_without_marking_it_fresh(view, monkeypatch):
