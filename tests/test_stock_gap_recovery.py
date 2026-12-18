@@ -175,3 +175,12 @@ def test_futures_shortwave_ema_adaptive_interval_does_not_guess():
                    進場時間='2026-10-08T23:56:00+08:00')
     assert verified_ticks(first,terminal,raw) is not None
     assert replay(holding,first,terminal,raw) is None
+
+
+def test_same_close_does_not_accept_different_protection_state():
+    holding,terminal,raw=futures_fixture()
+    actual=advance(holding,terminal)
+    recovered=replay(holding,first_anchor(holding),terminal,raw)
+    assert confirmed_same_close(actual,recovered)
+    assert not confirmed_same_close(actual,{**recovered,'保利價':105})
+    assert not confirmed_same_close(actual,{**recovered,'方向':'偏空'})

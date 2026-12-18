@@ -138,7 +138,8 @@ def replay(checkpoint, first, last, payload):
     entered = stamp(checkpoint.get('進場時間'))
     if (entered is None or entered > start[0]
             or (adaptive_exit(checkpoint) and (finish[0] - entered).total_seconds() >= 600)
-            or (futures and short_wave(checkpoint) and (finish[0] - entered).total_seconds() >= 120)):
+            or (futures and checkpoint.get('短波鎖定')
+                and (not short_wave(checkpoint) or (finish[0] - entered).total_seconds() >= 120))):
         return None  # SD3/SD4 can depend on unarchived intraday indicator snapshots.
     ticks = verified_ticks(first, last, payload)
     if ticks is None:
@@ -170,7 +171,8 @@ def confirmed_same_close(actual, recovered):
                 and actual.get('資料缺口') and not recovered.get('資料缺口')
                 and all(recovered.get(k) == actual.get(k) for k in (
                     '交易ID', '模擬進場價', '進場時間', '模擬出場價', '結案時間', '出場原因',
-                    '模擬損益', 'MFE(R)', 'MAE(R)')))
+                    '模擬損益', 'MFE(R)', 'MAE(R)', '方向', '進場價', '停損價', '目標價',
+                    '策略版本', '成本設定', '保利規則', '初始風險', '保利價', '保利狀態')))
 
 
 def first_anchor(row):
