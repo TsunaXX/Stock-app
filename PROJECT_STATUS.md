@@ -8,12 +8,14 @@
 | 主要倉庫 | TsunaXX/Stock-app |
 | 備份倉庫 | XTsunaX/Stock-app；本檔不代表備份已完成最新同步 |
 | 開發分支 | main |
-| 最近功能程式基準 | 1c532eb（股票盤中參考與舊行情模組相容，基於 main a86be48） |
+| 最近功能程式基準 | 648eee4（處置提示與行情分開顯示，基於 main 6d08578） |
 | 正式 Release | 本次未建立 Release |
 | 正式部署版本 | [PR #170](https://github.com/TsunaXX/Stock-app/pull/170) 2026-12-18 06:25:58 合併至 main 03d5414。06:26:02 Streamlit 更新，休市重啟後確認 IG3 說明，程序 SHA 未核對。 |
-| 電腦本機版本／未提交修改 | codex/auction-hot-load 基於 PR #175，未納入附件與本機快取。 |
+| 電腦本機版本／未提交修改 | codex/disposition-quote 基於 PR #176，未納入附件與本機快取。 |
 
 ## 當前結果
+
+- [PR #176](https://github.com/TsunaXX/Stock-app/pull/176) 已合併，雙版本 CI 通過。股票主表和獨立分析有處置預告或處置風控時仍保留報價，能估算時列盤中參考，保留原有風控與成交驗證。12 項行情測試通過，待合併與正式站驗收。
 
 - [PR #175](https://github.com/TsunaXX/Stock-app/pull/175) 10:25:08 合併，Streamlit 10:25:12 接收，10:26 看見舊版說明，有持倉與待同步未重啟。將顯示計算獨立至 stock_intraday_reference.py，避免快取舊模組時無法取得新函式。18 項相關測試、編譯與 Ruff 通過。待 CI 與實際行情驗收。
 
