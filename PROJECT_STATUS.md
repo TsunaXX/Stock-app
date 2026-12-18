@@ -8,14 +8,14 @@
 | 主要倉庫 | TsunaXX/Stock-app |
 | 備份倉庫 | XTsunaX/Stock-app；本檔不代表備份已完成最新同步 |
 | 開發分支 | main |
-| 最近功能程式基準 | 1341965（PR #181 合併至 main 9146dde） |
+| 最近功能程式基準 | 6ec11c4（PR #182 合併至 main 19e9c5e） |
 | 正式 Release | 本次未建立 Release |
 | 正式部署版本 | [PR #177](https://github.com/TsunaXX/Stock-app/pull/177) 2026-12-18 10:48:19 合併至 main 7dbd0b0。Streamlit 10:48:22 更新，10:49:47 重啟，10:57:17 確認新版參考行情，程序 SHA 未核對。 |
-| 電腦本機版本／未提交修改 | main 9146dde，未納入附件與本機快取。 |
+| 電腦本機版本／未提交修改 | main 19e9c5e，未納入附件與本機快取。 |
 
 ## 當前結果
 
-- 跨計畫獨立模擬 A2，兩筆確認、同量一次、加碼／攤平均價與提示，保留 A1。22 項專項測試及報表 AppTest 通過，完整回歸、正式站執行版本與盤中驗收待核對。
+- 跨計畫獨立模擬 A2，兩筆確認、同量一次、加碼／攤平均價與提示，保留 A1。[PR #182](https://github.com/TsunaXX/Stock-app/pull/182) 2026-12-18 21:59:01 合併。本機完整回歸及 [CI](https://github.com/TsunaXX/Stock-app/actions/runs/50309161374) Python 3.12／3.14 各 1013 項通過，含報表 AppTest。未主動重啟，正式站執行版本、盤中提醒及手機版待驗收。
 
 - 股票當沖 SD5／A1 將原計畫同向冷卻調至 60 秒，補強盤中參考，另列含成本的加碼及攤平配對。舊交易、正式績效及其他市場不變。[PR #181](https://github.com/TsunaXX/Stock-app/pull/181) 2026-12-18 20:50:43 合併。[CI](https://github.com/TsunaXX/Stock-app/actions/runs/50297584654) Python 3.12／3.14 各 991 項通過。本機完整跑測時收集 989 項全過，追加兩項後重跑 SD5 與模型報表 AppTest 共 21 項全過。另以合成交易核對版本選單與加碼配對。未重啟，正式站執行版本、手機及實際盤中成效待驗收。回退基準 0b3b08f。
 
