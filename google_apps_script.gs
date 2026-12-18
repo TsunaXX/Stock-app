@@ -144,7 +144,7 @@ function doGet(e) {
           changed = true;
         });
         if (changed) saveScopeData_('strategy_signals', {model_active_months: active}, new Date().toISOString());
-        item.data = Object.assign({}, data, {model_reentry: 1, model_replan: 1, model_stop_gap_reentry: 1, model_history: 1, model_events: 1, model_active_months: active});
+        item.data = Object.assign({}, data, {model_reentry: 1, model_replan: 1, model_stop_gap_reentry: 1, model_history: 1, model_events: 1, model_delta_reads: 1, model_active_months: active});
       }
       const ids = e && e.parameter && e.parameter.trade_ids;
       if (ids !== undefined) {
@@ -312,9 +312,11 @@ function prepareScopeGeneration_(sheet, rows, obsoleteRows, values, scope, data,
     })) throw new Error('模型交易資料格式或月份無效');
   }
   const existing = rows[scope] || null;
+  let previousVersion = '', changedIds = null;
   if (scope === 'strategy_signals' || /^strategy_signals:\d{6}$/.test(scope)) {
     const prior = readScopeData_(sheet, scope, existing);
-    if (commit) commit.previous_version = prior.version || '';
+    previousVersion = prior.version || '';
+    if (commit) commit.previous_version = previousVersion;
     const incomingTrades = data.model_trades || [];
     if (/^strategy_signals:\d{6}$/.test(scope) && !internalArchive) {
       const indexed = Object.create(null);
@@ -324,11 +326,28 @@ function prepareScopeGeneration_(sheet, rows, obsoleteRows, values, scope, data,
         if (stableModelJson_(previous && previous['事件封存'] || null) !== stableModelJson_(r['事件封存'] || null)) throw new Error('事件封存版本已變更，請重新同步；保留待同步資料');
       });
     }
+    const before = Object.create(null);
+    if (/^strategy_signals:\d{6}$/.test(scope) && !internalArchive) {
+      ((prior.data || {}).model_trades || []).forEach(function(r) {before[r['交易ID']] = r;});
+    }
     if (internalArchive) prior.data.model_trades = data.model_trades;
     data = mergeSignalPayload_(prior.data || {}, data);
-    if (/^strategy_signals:\d{6}$/.test(scope)) validateModelExecutions_(data.model_trades, incomingTrades);
+    if (/^strategy_signals:\d{6}$/.test(scope)) {
+      validateModelExecutions_(data.model_trades, incomingTrades);
+      if (!internalArchive) changedIds = data.model_trades.filter(function(r) {
+        const old = before[r['交易ID']];
+        const keys = Object.keys(r);
+        // Unchanged rows retain nested references through the shallow merge;
+        // changed references may over-fetch a row, never suppress a real change.
+        return !old || keys.length !== Object.keys(old).length ||
+          keys.some(function(k) {return !Object.prototype.hasOwnProperty.call(old, k) || old[k] !== r[k];});
+      }).map(function(r) {return r['交易ID'];});
+    }
   }
-  if (scope === 'strategy_signals') delete data.model_sync; // Capabilities belong to the deployed code, not persisted data.
+  if (scope === 'strategy_signals') {
+    delete data.model_sync;
+    delete data.model_delta_reads; // Capabilities belong to deployed code.
+  }
   const chunks = splitJsonChunks_(JSON.stringify(data));
   const existingRow = existing && existing.rows.length ? existing.rows[0] : 0;
   const incomingUpdatedAt = String(updatedAt || new Date().toISOString());
@@ -363,11 +382,14 @@ function prepareScopeGeneration_(sheet, rows, obsoleteRows, values, scope, data,
     const month = scope.split(':')[1];
     const versions = {};
     versions[month] = String(generation);
+    const changes = {};
+    changes[month] = changedIds && changedIds.length <= 20
+      ? {from: previousVersion, to: String(generation), ids: changedIds} : null;
     const active = {};
     active[month] = data.model_trades.some(function(r) {return ['等待進場','模擬持倉','監控中斷','資料不足'].indexOf(r['狀態']) >= 0;});
     // Stage the catalog beside the month before writing either generation.
     prepareScopeGeneration_(sheet, rows, obsoleteRows, values, 'strategy_signals',
-      {model_schema: 1, model_months: [month], model_versions: versions, model_active_months: active}, incomingUpdatedAt);
+      {model_schema: 1, model_months: [month], model_versions: versions, model_last_changes: changes, model_active_months: active}, incomingUpdatedAt);
   }
 }
 
@@ -651,9 +673,15 @@ function mergeSignalPayload_(prior, incoming) {
   const result = Object.assign({}, prior, incoming, {model_schema: 1});
   result.model_months = Array.from(new Set([].concat(prior.model_months || [], incoming.model_months || []))).sort();
   result.model_versions = Object.assign({}, prior.model_versions || {});
+  result.model_last_changes = Object.assign({}, prior.model_last_changes || {});
   result.model_active_months = Object.assign({}, prior.model_active_months || {}, incoming.model_active_months || {});
   Object.keys(incoming.model_versions || {}).forEach(function(k) {
-    if (String(incoming.model_versions[k]) > String(result.model_versions[k] || '')) result.model_versions[k] = incoming.model_versions[k];
+    if (String(incoming.model_versions[k]) > String(result.model_versions[k] || '')) {
+      result.model_versions[k] = incoming.model_versions[k];
+      const change = (incoming.model_last_changes || {})[k];
+      if (change && change.to === String(incoming.model_versions[k])) result.model_last_changes[k] = change;
+      else delete result.model_last_changes[k];
+    }
   });
   if (prior.model_trades || incoming.model_trades) result.model_trades = mergeModelTrades_(prior.model_trades, incoming.model_trades);
   const deleted = Array.from(new Set([].concat(prior.strategy_signal_deleted_keys || [], incoming.strategy_signal_deleted_keys || [])));

@@ -302,6 +302,14 @@ def _stream_payload(api, payload, security_type):
                 tick['股票成交量'] = (values['volume'], values['total_volume'])
             if security_type == 'FOP' and code.startswith('TMF') and 'total_volume' in values:
                 tick['微台成交量'] = (values.get('volume'), values['total_volume'])
+            if security_type == 'FOP' and not getattr(payload, 'simtrade', False):
+                contract = state.get('subscriptions', {}).get(code, {}).get('contract')
+                kind = getattr(contract, 'security_type', None)
+                if (getattr(kind, 'value', kind) == 'FUT' and getattr(contract, 'code', None) == code
+                        and not code.endswith(('R1', 'R2')) and '/' not in code
+                        and (values.get('volume') or 0) > 0 and (values.get('total_volume') or 0) > 0):
+                    tick['期貨成交量'] = (values['volume'], values['total_volume'])
+                    tick['歷史逐筆契約'] = code
             buffer.append(tick)
             auction = state.get('stock_auction_closes', {}).get(code) if security_type == 'STK' else None
             if auction and auction['time'] == updated_at and auction['price'] == close:
@@ -8453,6 +8461,9 @@ def index_operation_snapshot(seed_data, seconds, *, is_visible=True):
         return result
     def update(previous):
         nonlocal seed_data
+        # This server job only admits background repair, never fetches in the render path.
+        if worker is not None and tracker is not None and hasattr(tracker, 'schedule_futures_gap_repair'):
+            schedule_stock_gap_repair(tracker, api, futures=True)
         page_visible = visible.is_set()
         # A transient contract lookup miss must not release the live TMF buffer.
         contracts = [get_near_futures_contract(api, 'TMF'), get_taiex_contract(api)] if page_visible else []
@@ -22939,6 +22950,10 @@ def retain_open_model_positions(api, source, stock=False, futures=False):
                 submit_batch(tracker, [], quotes, cursors, {
                     q['持倉成交代碼']: q['持倉成交游標'] for q in quotes.values()
                 })
+            if stock:
+                schedule_stock_gap_repair(tracker, api)
+            elif (futures or source == '指數操作計畫') and hasattr(tracker, 'schedule_futures_gap_repair'):
+                schedule_stock_gap_repair(tracker, api, futures=True)
             return seed, len(quotes)
 
         worker.configure(room, frozenset(positions), {}, 5, update, lambda: True,
@@ -23112,6 +23127,10 @@ def background_intraday_rows(room, rows, visible_codes=None, strategy_mode='當�
         try:
             signals, quotes = model_tracking_samples(refreshed, stock, strategy_mode, stock_direction, tracking_config, seconds, api, recalculate=True)
             tracker.submit(signals, quotes)
+            if stock and strategy_mode == '當沖':
+                schedule_stock_gap_repair(tracker, api)
+            elif not stock and hasattr(tracker, 'schedule_futures_gap_repair'):
+                schedule_stock_gap_repair(tracker, api, futures=True)
         except Exception as exc:
             tracker.health['錯誤次數'] += 1
             tracker.error = '訊號記錄待補：' + type(exc).__name__
@@ -24193,6 +24212,61 @@ def model_tracking_samples(rows, stock, mode, direction_choice, config, seconds,
     return signals, quotes
 
 
+def fetch_futures_repair_ticks(api, code, start, end):
+    """Use the exact futures contract and the assigned trading date, never a roll alias."""
+    start_day = get_futures_trading_date(start).date()
+    if start_day != get_futures_trading_date(end).date() or code.endswith(('R1', 'R2')) or '/' in code:
+        return None
+    state = _stream_state(api)
+    with state['lock']:
+        if state.get('retired') or state.get('connection_down') or state.get('auth_error'):
+            return None
+        contract = state.get('subscriptions', {}).get(code, {}).get('contract')
+    if contract is None:
+        lookup = getattr(getattr(api, 'contracts', None), 'get', None)
+        if callable(lookup):
+            contract = lookup(code)
+    kind = getattr(contract, 'security_type', None)
+    if getattr(kind, 'value', kind) != 'FUT' or getattr(contract, 'code', None) != code:
+        return None
+    # RangeTime takes whole seconds; include the fractional second of the last anchor.
+    end_ceiling = end + timedelta(seconds=1)
+    last = end_ceiling.strftime('%H:%M:%S') if end_ceiling.date() == end.date() else '23:59:59'
+    first = start.strftime('%H:%M:%S')
+    spans = [(first, last)] if start.date() == end.date() else [(first, '23:59:59'), ('00:00:00', last)]
+    chunks = [api.ticks(contract, date=start_day.isoformat(), query_type=sj.constant.TicksQueryType.RangeTime,
+                        time_start=lo, time_end=hi, timeout=5000) for lo, hi in spans]
+    if len(chunks) == 1 or any(c is None for c in chunks):
+        return chunks[0] if len(chunks) == 1 else None
+    if any(len(c.ts) != len(c.close) or len(c.ts) != len(c.volume) for c in chunks):
+        return None
+    return SimpleNamespace(ts=[t for c in chunks for t in c.ts],
+                           close=[p for c in chunks for p in c.close],
+                           volume=[v for c in chunks for v in c.volume])
+
+
+def schedule_stock_gap_repair(tracker, api, *, futures=False):
+    if futures:
+        fn = getattr(tracker, 'schedule_futures_gap_repair', None)
+        if fn is not None:
+            fn(lambda code, start, end: fetch_futures_repair_ticks(api, code, start, end))
+        return
+    if not hasattr(tracker, 'schedule_stock_gap_repair'):
+        return
+    def fetch(code, start, end):
+        state = _stream_state(api)
+        with state['lock']:
+            if state.get('retired') or state.get('connection_down') or state.get('auth_error'):
+                return None
+        contract = get_shioaji_stock_contract(api, code)
+        if contract is None:
+            return None
+        return api.ticks(contract, date=start.date().isoformat(), query_type=sj.constant.TicksQueryType.RangeTime,
+                         time_start=start.strftime('%H:%M:%S'),
+                         time_end=(end + timedelta(seconds=1)).strftime('%H:%M:%S'), timeout=5000)
+    tracker.schedule_stock_gap_repair(fetch)
+
+
 def record_model_table(room, rows, stock, mode, direction_choice='自動'):
     """Record published plans even with display auto-refresh off; reuse the server worker and stream."""
     api = st.session_state.get('sj_api')
@@ -24244,6 +24318,10 @@ def record_model_table(room, rows, stock, mode, direction_choice='自動'):
                 plans.at[index, '_data_stale'] = False
         signals, quotes = model_tracking_samples(plans, stock, mode, direction, config, seconds, api)
         tracker.submit(signals, quotes)
+        if stock and mode == '當沖':
+            schedule_stock_gap_repair(tracker, api)
+        elif not stock and hasattr(tracker, 'schedule_futures_gap_repair'):
+            schedule_stock_gap_repair(tracker, api, futures=True)
         return plans, len(signals)
 
     # UI publishes exactly its displayed plan once; no broker/history query is needed.

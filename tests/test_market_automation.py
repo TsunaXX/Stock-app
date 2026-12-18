@@ -825,7 +825,7 @@ def test_same_day_revenue_company_code_identity_and_partial_resync():
 
 
 def test_stock_background_publishes_current_limits_without_rewriting_strategy():
-    ns = load_app_symbols('background_intraday_rows', 'set_futures_row_values')
+    ns = load_app_symbols('background_intraday_rows', 'set_futures_row_values', 'schedule_stock_gap_repair')
     rows = pd.DataFrame([{'代號': '2330', '收盤價': 100, '戰略備註': '固定備註',
                           '_交易日漲停價': 110, '_交易日跌停價': 90,
                           '當日漲停價': 110, '當日跌停價': 90}])

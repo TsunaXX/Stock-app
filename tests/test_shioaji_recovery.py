@@ -196,7 +196,7 @@ def test_pending_history_from_old_transport_epoch_is_not_published():
 
 @pytest.mark.parametrize('room', ['stock', 'stock_independent', 'futures', 'futures_independent'])
 def test_transient_disconnect_preserves_jobs_but_disabled_auto_still_removes_them(room):
-    ns = load_app_symbols('background_intraday_rows', 'record_model_table')
+    ns = load_app_symbols('background_intraday_rows', 'record_model_table', 'schedule_stock_gap_repair')
     removed = []
     worker = SimpleNamespace(remove=removed.append)
     state = Session(sj_api=object(), sj_logged_in=True, _intraday_background=worker)
