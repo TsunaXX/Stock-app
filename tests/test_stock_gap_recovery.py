@@ -86,3 +86,18 @@ def test_background_skips_normal_trades_and_legacy_gap_without_checkpoint(tmp_pa
     with patch('model_tracking.datetime') as dt:
         dt.now.return_value = pd.Timestamp('2026-10-08T12:00:00+08:00')
         tracker._repair_one_stock_gap(lambda *_: pytest.fail('ordinary close must not query'))
+
+def test_recovered_target_does_not_enable_an_extra_live_entry(tmp_path):
+    from test_fresh_reentry import seed, sample
+    s = seed('股票', '當沖')
+    tracker = ModelTracker(tmp_path/'local.db',start=False)
+    tracker.process([s], {'股票|2330':sample(s,100,0)})
+    tracker.process([], {'股票|2330':sample(s,111,2)})
+    actual = tracker.records()[0]
+    assert actual['資料缺口'] and actual['狀態'] == '已平倉'
+    with tracker.write_db() as db:
+        tracker.store(db,{**actual,'資料缺口':False,'成交缺口回補':{'來源':'Shioaji歷史逐筆'}})
+    current = seed('股票','當沖',進場價=97.,停損價=92.,目標價=109.)
+    tracker.process([current],{'股票|2330':sample(current,97,4)})
+    tracker.process([],{'股票|2330':sample(current,110,5)})
+    assert len(tracker.records()) == 1
