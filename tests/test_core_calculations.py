@@ -3450,7 +3450,7 @@ def test_stream_refresh_only_visible_stocks_preserves_daily_strategy_and_quote_a
     subscriptions = []
     ns['sync_strategy_stream_scope'] = lambda api, contracts, room: subscriptions.append([c.code for c in contracts])
     ns['_is_opening_micro_window'] = lambda now: False
-    ns['get_strategy_intraday_history'] = lambda api, contract, wait, **kwargs: pd.DataFrame()
+    ns['get_strategy_intraday_history'] = lambda api, contract, wait: pd.DataFrame()
     ns['calculate_daytrade_metrics'] = lambda *args, **kwargs: {'_daytrade_close': 101, '_daytrade_vwap': 100}
     ns['stock_snapshot_limit_context'] = lambda *a, **kw: None
     api = SimpleNamespace(Contracts=SimpleNamespace(Stocks={c: SimpleNamespace(code=c) for c in quotes}))
@@ -3480,10 +3480,7 @@ def test_stream_refresh_only_visible_stocks_preserves_daily_strategy_and_quote_a
         )
         assert subscriptions[-1] == ['2330']
         assert not calls and (metrics, count) == (0, 0)
-        if hour == 8:
-            assert result.loc[0, '_daytrade_prewarm'] == '開盤分 K 核對中'
-            assert result.loc[1:, '_daytrade_prewarm'].isna().all()
-        pd.testing.assert_frame_equal(result.loc[:, rows.columns], rows, check_dtype=False)
+        pd.testing.assert_frame_equal(result, rows)
 
 
 def test_stream_cumulative_volume_is_not_counted_twice():
