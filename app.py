@@ -23218,7 +23218,7 @@ def get_model_rules_version(stock):
         fingerprint = '04786be43f'  # Only stock execution gates changed.
     if not stock and fingerprint == '578502e861':
         fingerprint = '8cd2e45492'
-    return MODEL_VERSION + '-exec2-' + fingerprint + ('-sd4-rr12' if stock else '')
+    return MODEL_VERSION + '-exec2-' + fingerprint + ('-sd5-rr12' if stock else '')
 
 
 def model_market_open(row, now_value=None):
@@ -23719,6 +23719,9 @@ def apply_model_protection(rows, stock, mode, room=None):
                     from protection_display import protection_label
                     reference = record['恢復參考保價']
                     detail += f"｜恢復參考{protection_label(record, reference)} {fmt_price(reference)}（不作成交依據）"
+                if stock and mode == '當沖' and record.get('狀態') == '模擬持倉' and record.get('獨立加碼'):
+                    extra = record['獨立加碼']
+                    detail += html.escape(f"｜獨立模擬{extra['方式']} {fmt_price(extra['價格'])}")
                 def color_pnl(match):
                     amount = _model_notice_amount_text(match[1])
                     pnl_color = '#ff5252' if amount.startswith('+') else '#00c853' if amount.startswith('-') else '#90a4ae'
@@ -24419,6 +24422,8 @@ def model_version_display_labels(records):
                 date_code = first_seen if first_seen > '20261001' else '20261001'
                 generation = 'V1.2' if raw.startswith('V1.2') else ('V1.1' if raw.startswith('V1.1') else 'V1.0')
                 base = f'{generation}-{market}-{date_code}' + ('-保利' if generation != 'V1.0' else '')
+                if market == 'stock' and '-sd5-' in raw:
+                    base += '-SD5-A1'
                 used = set(labels.values())
                 label, suffix = base, 1
                 while label in used:
@@ -24525,14 +24530,14 @@ def _model_history_overview(frame):
 def _model_column_config(frame):
     descriptions = {
         '停損淨額差異': '實際模擬淨損益減原訂停損淨損益；負數代表比計畫多虧，兩者均含成本。',
-        '保利價': '微台 IG3 日夜盤非共振 0.45R 嘗試護本、短波共振 0.75R 起嘗試保利，舊倉沿用發布版本。股票當沖 SD3／SD4 在 0.5R 縮減風險，依進場情境於 0.5～0.65R 嘗試保本。其餘達 1R 後移動保護。',
+        '保利價': '微台 IG3 日夜盤非共振 0.45R 嘗試護本、短波共振 0.75R 起嘗試保利，舊倉沿用發布版本。股票當沖 SD3／SD4／SD5 在 0.5R 縮減風險，依進場情境於 0.5～0.65R 嘗試保本。其餘達 1R 後移動保護。',
         '保利淨額': '選擇權以實際各腿權利金計算的淨損益保護下限（元），不是指數點位。',
         '保利狀態': '未啟動、縮減風險、保利中、保利出場或資料待確認。',
         '初始風險': '進場時固定的 1R；股期／指數為點位距離，選擇權為實際建倉最大風險金額。',
         '初始風險單位': '股期／指數使用點位；選擇權使用實際建倉最大風險金額（元）。',
         '保利最大浮盈(R)': '保利規則使用的最大浮盈倍數；選擇權以各腿扣除費用後的淨浮盈計算。',
         'MFE(R)': '原有標的點位最大浮盈倍數；選擇權的現金保利倍數另見保利最大浮盈(R)。',
-        '保利規則': '股票當沖 SD2／SD3／SD4 和短波鎖定4、5 採分段保護，其餘均衡移動達 1R 啟動。',
+        '保利規則': '股票當沖 SD2／SD3／SD4／SD5 和短波鎖定4、5 採分段保護，其餘均衡移動達 1R 啟動。',
         '原始RR': '原計畫目標距離／停損距離；股票當沖兩根同向分 K 確認後最低 1.2，其餘股期當沖 1.3。',
         '淨RR': '發布時依相同成本與雙邊滑價計算的淨報酬／淨風險，至少 1；實際成交再驗證。',
         '計畫可執行性': '按原進場價成交是否通過成本檢查；不代表已成交。',
@@ -24755,7 +24760,8 @@ def render_model_tracking_room():
 - **開始記錄**　登入永豐，開啟股期戰略室自動更新。指數與選擇權請在各自的操作計畫開啟「記錄新交易」。
 - **查交易**　預設查今天。夜盤開盤後可在「日期區間」選「明天（下個開盤日）」，再依來源、版本和商品篩選。展開歷史明細可查進出場時間與原因。
 - **看績效**　完整驗證只計入證據齊全、已確認的平倉交易。缺口參考另列有進出場與損益的缺口交易，合併參考包含兩組。
-- **看保價**　1R 是進場時的風險。微台 IG3 日夜盤非共振 0.45R 嘗試護本、短波共振 0.75R 起嘗試保利，舊倉沿用發布版本。股票當沖 SD3／SD4 達 0.5R 減風險，逆勢或 12:30 後 0.5R、一般 0.55R、順勢放量 0.65R 嘗試保本、1R 保護至少 0.3R、1.3R 起跟隨高點保留 0.7R 回撤。其他策略沿用均衡保利。股期與微台恢復後的參考保價只供查看。SD3／SD4 進場後 3 分鐘動能偏弱會提醒，5／10 分鐘未守穩時分段檢查出場。
+- **股票當沖 SD5**　停損後同向最短等 60 秒，仍須重新驗證兩分突破、VWAP 和近五分量。反向另看新計畫。盤中參考不代表進場。獨立加碼模擬在原倉有防護後最多加一次，原交易及勝率不變。
+- **看保價**　1R 是進場時的風險。微台 IG3 日夜盤非共振 0.45R 嘗試護本、短波共振 0.75R 起嘗試保利，舊倉沿用發布版本。股票當沖 SD3／SD4／SD5 達 0.5R 減風險，逆勢或 12:30 後 0.5R、一般 0.55R、順勢放量 0.65R 嘗試保本、1R 保護至少 0.3R、1.3R 起跟隨高點保留 0.7R 回撤。其他策略沿用均衡保利。股期與微台恢復後的參考保價只供查看。SD3／SD4／SD5 進場後 3 分鐘動能偏弱會提醒，5／10 分鐘未守穩時分段檢查出場。
 - **調成本**　「費用設定」套用於新訊號。模型依成交證據估算滑價、手續費與稅費，不會送出券商委託。
         """)
     tracker = get_model_tracker(get_app_secret('gsheet_api_url') or '')
@@ -24888,7 +24894,18 @@ def render_model_tracking_room():
         if enabled('recap'):
             from daily_review import render_review
             render_review(st, records)
-        from model_tracking import reference_performance_rows
+        from model_tracking import reference_performance_rows, stock_add_comparison
+        comparison = stock_add_comparison(records)
+        with st.expander('股票當沖｜攤平與加碼模擬 A1'):
+            st.caption('同量一次、隨原倉出場，另扣成本。僅比較同步且無缺口的結案配對，不計正式勝率。跳價仍可能超過估損。')
+            if comparison:
+                paired = pd.DataFrame(comparison)
+                for kind, group in paired.groupby('方式'):
+                    st.caption(f"{kind} {len(group)} 筆｜原勝率 {(group['原淨損益'] > 0).mean():.1%} → "
+                               f"合計勝率 {(group['合計淨損益'] > 0).mean():.1%}｜淨增減 {group['淨增減'].sum():+,.2f} 元")
+                st.dataframe(_model_display_frame(paired), hide_index=True, width='stretch')
+            else:
+                st.caption('尚無符合條件的完整配對。')
         st.markdown('##### 缺口與合併參考績效')
         st.caption('缺口參考保留已記錄的進出場、成本及損益，不推算中斷期間的成交；合併參考＝完整驗證＋缺口參考，不代表行情缺口已補齊。成交／成本衝突或資料不完整仍待確認。')
         reference_summary = pd.DataFrame(reference_performance_rows(metrics))
@@ -25319,7 +25336,12 @@ def refresh_daytrade_metrics_for_codes(stock_data, sj_logged_in=False, sj_api=No
                 metrics['_daytrade_health'] = ''
             return code, metrics
         except Exception:
-            return code, incomplete('缺資料') if active else None
+            if not active:
+                return code, None
+            from stock_intraday_reference import reference_prices
+            result = incomplete('缺資料')
+            result['_quote_reference'] = reference_prices(pd.DataFrame(), observed.get(code), now_tw)
+            return code, result
 
     with ThreadPoolExecutor(max_workers=ANALYSIS_MAX_WORKERS) as executor:
         results = list(executor.map(fetch_metrics, codes))
@@ -26894,34 +26916,50 @@ def render_stock_auction_prices(rows, room, mode=None, direction_choice='系統�
             gap = health in ('缺資料', '補齊中')
             blocked = (str(row.get('盤中觸發')).startswith('不交易') or str(row.get('風險')).startswith('🚫')
                        or str(row.get('訊號狀態')).startswith('⛔'))
-            if mode != '當沖' or not (gap or blocked) or '進出場預判' not in display:
+            upcoming = '下個開盤日處置' in str(row.get('風險'))
+            if mode != '當沖' or '進出場預判' not in display:
                 continue
             plan = str(row.get('進出場預判'))
-            if (row.get('_預判階段') == 'holding' or any(word in plan for word in
-                    ('已進場', '已出場', '取消進場', '已收盤', '失效', '不追價'))):
+            ended = any(word in plan for word in ('已出場', '取消進場', '失效'))
+            if row.get('_預判階段') == 'holding' or any(word in plan for word in ('已進場', '已收盤', '不追價')):
+                continue
+            if not (gap or blocked or upcoming or ended or '進 ' not in plan):
                 continue
             if clock >= dt_time(13, 25):
-                if gap:
+                if gap and not ended:
                     display.at[index, '_quote_note'] = '收盤集合競價'
                     display.at[index, '進出場預判'] = '收盤集合競價'
                 continue
-            if not gap and '進 ' in plan:
+            if not ended and (not gap or row.get('_預判階段') == 'plan') and '進 ' in plan:
                 continue
             # Risk flags gate execution only. Keep observed levels visible on blocked rows.
             basis = row.get('_quote_reference') if gap else None
-            if blocked and not gap:
+            if not gap:
                 stamp = pd.to_datetime(row.get('_daytrade_data_time'), errors='coerce')
                 prices = [_safe_number(row.get('_daytrade_' + key)) for key in ('close','or_high','or_low','vwap')]
                 if pd.notna(stamp) and all(prices):
                     close, high, low, mean = prices
                     basis = (stamp.tz_localize(None), close, max(high, close), min(low, close), mean)
-            if (isinstance(basis, tuple) and basis[0].date() == now.date()
+            if (isinstance(basis, tuple) and len(basis) == 5 and basis[0].date() == now.date()
                     and basis[0] <= now.replace(tzinfo=None)):
                 notes.setdefault(index, f"參考 {fmt_price(basis[1])} {basis[0]:%H:%M:%S}")
             reference = stock_gap_reference({**row, '_quote_reference': basis}, direction_choice, now)
+            # Late/partial bars or a wide session range can leave no legal breakout.
+            # Use the latest observed price and a daily volatility scale for display only.
+            if not reference and not str(row.get('風險')).startswith('🚫'):
+                from stock_intraday_reference import local_reference
+                fallback = local_reference(row, basis, now, direction_choice, move_tick, round_to_tick, fmt_price)
+                if fallback:
+                    reference, observed_at = fallback
+                    if index not in notes or notes[index].startswith('參考 '):
+                        notes[index] = f"參考 {observed_at:%H:%M:%S}"
             if reference:
+                if ended:
+                    reference = plan.partition('｜')[0] + '｜' + reference
                 display.at[index, '進出場預判'] = reference
                 display.at[index, '_預判階段'] = 'reference'
+            elif ended or not (gap or blocked):
+                continue
             else:
                 price = _safe_number(row.get('收盤價'))
                 note = f'報價 {fmt_price(price)}｜待確認' if price and price > 0 else '等待有效價位'

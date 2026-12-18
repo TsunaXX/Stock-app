@@ -462,6 +462,7 @@ def new_trade(signal):
         raise ValueError('選擇權腿、乘數或到期時間無效')
     row = {**signal, '交易ID': trade_id(signal), '紀錄類型': '自動', '資料缺口': False,
            'MFE(R)': 0.0, 'MAE(R)': 0.0, '事件': []}
+    row.pop('獨立加碼', None)
     row.update(plan_labels(row))
     if str(signal.get('策略版本', '')).startswith('V1.2') or signal.get('識別版本') == 2:
         previous = str(signal.get('前次執行ID', ''))
@@ -784,6 +785,66 @@ def observe_miss(watch, prior, row, sample):
         watch.update({'結果':'先碰停損' if watch.get('觸價時間') else '未觸價先碰停損', '結果時間':ts})
     elif side*(price-target) >= 0 and watch.get('觸價時間') and ts != watch['觸價時間']:
         watch.update({'結果':'先碰目標', '結果時間':ts})
+
+
+def _stock_add_observation(row, quote, ts, price, sign, slip, previous):
+    """A1: one independent same-size leg on a fresh, ordered stock trade."""
+    if (row.get('獨立加碼') or row.get('資料缺口') or row.get('暫定收盤')
+            or row.get('計畫來源') != '股期戰略室' or row.get('狀態') != '模擬持倉'
+            or quote.get('暫停記錄新交易') or quote.get('休市') or not quote.get('進場品質許可')
+            or quote.get('進場品質方向') != row['方向'] or quote.get('進場許可') is False
+            or quote.get('策略版本') != row['策略版本'] or quote.get('暖機等待')
+            or quote.get('試撮') or quote.get('simtrade')
+            or ts.hour < 9 or (ts.hour, ts.minute) >= (13, 15)):
+        return
+    check, start = stamp(quote.get('進場品質時間')), stamp(row.get('進場時間'))
+    if not check or not start or not start < check <= ts or (ts - check).total_seconds() > 5:
+        return
+    indicators = quote.get('指標快照') or {}
+    vwap = number(indicators.get('VWAP'))
+    previous = number(previous)
+    if (not previous or sign * (price - previous) <= 0 or not vwap or sign * (price - vwap) <= 0
+            or (number(indicators.get('近5分量比')) or 0) < 1):
+        return
+    fill = price + sign * slip
+    edge = sign * (fill - row['模擬進場價'])
+    if edge == 0 or not indicators.get('回測守穩' if edge < 0 else '兩分突破'):
+        return
+    floor = row['保利價']
+    if (sign * (floor - row['停損價']) <= 0 or sign * (price - floor) <= 0
+            or sign * (row['目標價'] - fill) <= 0):
+        return
+    leg = {**row, '進場價': price, '停損價': floor}
+    economics = entry_economics(leg, price)
+    if economics['未建立原因']:
+        return
+    combined = trade_pnl(row, floor - sign * slip)['模擬損益'] + economics['停損淨損益']
+    baseline = trade_pnl(row, row['停損價'] - sign * slip)['模擬損益']
+    if round(combined, 2) < baseline:
+        return
+    row['獨立加碼'] = {'版本': 'A1', '方式': '攤平' if edge < 0 else '加碼', '時間': ts.isoformat(),
+                      '價格': fill, '防護': floor, '合計估損益': round(combined, 2),
+                      '序號': quote['序號'], '串流識別': quote['串流識別']}
+
+
+def stock_add_comparison(records):
+    """Reprice only the independent leg at the original verified exit (already slipped)."""
+    pairs = []
+    for row in records:
+        add = row.get('獨立加碼')
+        if not (isinstance(add, dict) and add.get('版本') == 'A1' and verified_close(row)
+                and stock_day.sd5(row) and not row.get('重複持倉隔離') and not row.get('暫定收盤')
+                and number(row.get('模擬出場價')) and number(add.get('價格'))):
+            continue
+        start, when, end = map(stamp, (row.get('進場時間'), add.get('時間'), row.get('結案時間')))
+        if not (start and when and end and start < when < end):
+            continue
+        delta = trade_pnl({**row, '模擬進場價': add['價格']}, row['模擬出場價'])['模擬損益']
+        base = number(row['模擬損益'])
+        pairs.append({'商品': row['代碼'] + ' ' + row.get('名稱', ''), '方式': add['方式'],
+                      '加碼時間': when.strftime('%Y/%m/%d %H:%M:%S'), '加碼價': add['價格'],
+                      '原淨損益': base, '淨增減': delta, '合計淨損益': round(base + delta, 2)})
+    return pairs
 
 
 def advance(record, quote):
@@ -1132,6 +1193,8 @@ def advance(record, quote):
         row.pop('暫定收盤', None)
         event(row, '已平倉', text)
     elif row.get('保利規則') == PROTECTION_POLICY:
+        if sequential and volume_delta == 0 and floor is not None and stock_day.sd5(row) and (tick_volume or 0) > 0:
+            _stock_add_observation(row, quote, ts, price, sign, slip, record.get('最新價'))
         if (micro or row.get('計畫來源') == '股期戰略室') and row.get('資料缺口'):
             # Keep the official floor frozen. Only the display projection sees recovered ticks.
             reference = row.get('恢復參考保價', row.get('保利價'))

@@ -7,7 +7,7 @@ def enabled(row):
     return (
         row.get("市場") == "股票"
         and row.get("策略") == "當沖"
-        and any(tag in str(row.get("策略版本", "")) for tag in ("-sd2-", "-sd3-", "-sd4-"))
+        and any(tag in str(row.get("策略版本", "")) for tag in ("-sd2-", "-sd3-", "-sd4-", "-sd5-"))
     )
 
 
@@ -19,7 +19,11 @@ PLAN_LIFETIME_SECONDS = 12 * 60
 
 
 def sd4(row):
-    return enabled(row) and "-sd4-" in str(row.get("策略版本", ""))
+    return enabled(row) and ("-sd4-" in row["策略版本"] or sd5(row))
+
+
+def sd5(row):
+    return enabled(row) and "-sd5-" in row["策略版本"]
 
 
 def awaiting_auction(row, last, now):
@@ -155,10 +159,12 @@ def retry_reason(previous, candidate, evidence, elapsed):
     wider = abs(candidate["進場價"] - candidate["停損價"]) > 1.5 * old
     repeated = previous.get("連續停損", 0) >= 1
     if sd4(previous):
-        # Only new bars after a stop, with a fresh local break and recovered volume.
+        # SD5 allows previously completed bars for context. The new quote/permission
+        # must still postdate the exit and break the two-bar range.
+        cooldown = 60 if sd5(previous) else 180
         sign = 1 if previous["方向"] == "多頭" else -1
         vwap = evidence.get("VWAP")
-        if (elapsed < 180 or not vwap or sign * (candidate["進場價"] - vwap) <= 0
+        if (elapsed < cooldown or not vwap or sign * (candidate["進場價"] - vwap) <= 0
                 or not evidence.get("兩分突破") or (evidence.get("近5分量比") or 0) < 1
                 or ((repeated or wider) and not (evidence.get("回測守穩") or evidence.get("急勢")))):
             return "停損後等量價重啟"
