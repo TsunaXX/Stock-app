@@ -142,7 +142,11 @@ class IntradayBackground:
                     job['rows'] = rows
                     delay = max(1, job['seconds']) if outside else job['seconds']
                     if job['low_priority']:
-                        delay = max(delay, job['result']['duration'] * 4)
+                        backoff = job['result']['duration'] * 4
+                        # A slow calculation must not itself schedule a 30s evidence timeout.
+                        if job['room'] == 'index_plan':
+                            backoff = min(backoff, 10)
+                        delay = max(delay, backoff)
                     job['next'] = time.monotonic() + delay
             self.wake.wait(0.25)
             self.wake.clear()

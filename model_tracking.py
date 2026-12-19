@@ -913,12 +913,16 @@ def advance(record, quote):
     stream = quote.get('串流識別')
     old_stream = row.get('串流識別')
     if old_stream is not None and stream is not None and old_stream != stream and (old_stream.split(':')[0] == stream.split(':')[0] or not quote.get('銜接確認')):
-        row['資料缺口'] = True
         previous_parts, current_parts = old_stream.split(':'), stream.split(':')
         buffer_reset = (len(previous_parts) >= 3 and len(current_parts) >= 3
                         and previous_parts[:2] == current_parts[:2] and previous_parts[2] != current_parts[2])
-        reason = '成交緩衝區重建；中斷區間未確認' if buffer_reset else '串流重新連線；中斷區間未確認'
-        event(row, '監控中斷', text, reason, {'前次串流識別':old_stream,'目前串流識別':stream}, quote_context=_gap_quote_context(row, quote, text, price))
+        from stock_gap_recovery import continuous_buffer_change
+        if buffer_reset and continuous_buffer_change(row, quote):
+            row['緩衝銜接時間'] = text
+        else:
+            row['資料缺口'] = True
+            reason = '成交緩衝區重建；中斷區間未確認' if buffer_reset else '串流重新連線；中斷區間未確認'
+            event(row, '監控中斷', text, reason, {'前次串流識別':old_stream,'目前串流識別':stream}, quote_context=_gap_quote_context(row, quote, text, price))
     if stream is not None:
         row['串流識別'] = stream
     seq = quote.get('序號')
@@ -2778,7 +2782,12 @@ class ModelTracker:
                 source = row.get('來源時間')
                 is_index = row.get('計畫來源') == '指數操作計畫'
                 reason = '監控逾時，未收到有效行情更新' if is_index else '股期監控逾時，未收到更新'
-                event(row, '監控中斷', datetime.now(TZ).isoformat(), reason + '；未確認區間不回填')
+                evidence = None
+                if is_index:
+                    evidence = {'前次序號': row.get('最後序號'), '前次累計成交量': row.get('前次累計成交量'),
+                                '前次串流識別': row.get('串流識別'), '最近提交秒差': min(
+                                    (round(now - lease[0], 2) for lease in leases if lease), default=None)}
+                event(row, '監控中斷', datetime.now(TZ).isoformat(), reason + '；未確認區間不回填', evidence)
                 if source:
                     row['來源時間'] = source
                 self.store(db,row)
@@ -2821,6 +2830,14 @@ class ModelTracker:
             last = None
         if last and stamp(last['來源時間']) == stamp(row.get('結案時間')):
             last['來源時間'] = stamp(last['來源時間']).isoformat()
+            if row.get('計畫來源') == '指數操作計畫' and quote.get('成交證據'):
+                from stock_gap_recovery import buffered_prints
+                pair = db.execute('SELECT checkpoint,first FROM stock_gap_recovery WHERE id=? AND last IS NULL',
+                                  (row['交易ID'],)).fetchone()
+                if pair:
+                    points = buffered_prints(json.loads(pair[0]), json.loads(pair[1]), last, quote['成交證據'])
+                    if points:
+                        last['延遲逐筆'] = points
             db.execute('UPDATE stock_gap_recovery SET last=? WHERE id=? AND last IS NULL',
                        (json.dumps(last), row['交易ID']))
 
@@ -2859,15 +2876,31 @@ class ModelTracker:
         saved, first, last, actual = map(json.loads, (checkpoint,first,last,original))
         bounds = interval(first,last)
         with self.write_db() as db:
-            db.execute('UPDATE stock_gap_recovery SET attempts=attempts+1,tried=? WHERE id=?', (time.time(),trade_id))
-        if not bounds:
-            return
-        began, ended = bounds
-        if not 0 <= (now - ended[0]).total_seconds() <= 24 * 3600:
-            return
+            if not bounds or (now - bounds[1][0]).total_seconds() > 24 * 3600:
+                # A permanently invalid interval should not consume the limited request budget.
+                db.execute("UPDATE stock_gap_recovery SET status='invalid-interval' WHERE id=?", (trade_id,))
+                return
+            began, ended = bounds
+            if now < ended[0]:
+                db.execute('UPDATE stock_gap_recovery SET tried=? WHERE id=?', (time.time(),trade_id))
+                return
+            if not db.execute('''UPDATE stock_gap_recovery SET attempts=attempts+1,tried=?
+                    WHERE id=? AND status IS NULL AND tried<? AND attempts<2''',
+                    (time.time(),trade_id,time.time()-90)).rowcount:
+                return
+        source = 'Shioaji歷史逐筆'
         try:
-            payload = fetch(first['歷史逐筆契約'] if market == '期貨' else actual['商品鍵'], began[0], ended[0])
-            result = replay(saved, first, last, payload)
+            result = None
+            points = last.pop('延遲逐筆', None)
+            if points and market == '期貨':
+                from types import SimpleNamespace
+                ts, prices, lots = zip(*points)
+                result = replay(saved, first, last, SimpleNamespace(ts=ts, close=prices, volume=lots))
+                source = 'Shioaji串流逐筆'
+            if result is None:
+                source = 'Shioaji歷史逐筆'
+                payload = fetch(first['歷史逐筆契約'] if market == '期貨' else actual['商品鍵'], began[0], ended[0])
+                result = replay(saved, first, last, payload)
         except Exception:
             return  # Bounded retry; existing record remains unchanged.
         verified = confirmed_same_close(actual,result)
@@ -2877,7 +2910,7 @@ class ModelTracker:
                 return
             if verified:
                 actual['資料缺口'] = False
-                actual['成交缺口回補'] = {'來源':'Shioaji歷史逐筆', '起':began[0].isoformat(), '迄':ended[0].isoformat()}
+                actual['成交缺口回補'] = {'來源':source, '起':began[0].isoformat(), '迄':ended[0].isoformat()}
                 self.store(db,actual)
                 self.revision += 1
             # Unverified returns can become complete later in the session; retry at most once.

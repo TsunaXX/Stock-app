@@ -188,3 +188,51 @@ def first_anchor(row):
     first = {'來源時間': row.get('最近有效成交時間'), '價格': row.get('最近有效成交價'),
              '有效': True, '股票成交量': [None, row.get('前次累計成交量')]}
     return first if anchor(first, opening=True) else None
+
+
+def continuous_buffer_change(row, quote):
+    """Only a new local buffer, never a broker reconnect. Require exact adjacent volume."""
+    if (row.get('計畫來源') != '指數操作計畫' or row.get('資料缺口')
+            or not str(row.get('代碼', '')).startswith('TMF')
+            or quote.get('序號') != 1 or quote.get('交易日') != row.get('交易日')
+            or quote.get('歷史逐筆契約') != row.get('代碼')):
+        return False
+    first = first_anchor(row)
+    last = futures_anchor(quote)
+    bounds = interval(first, last) if first and last else None
+    if not bounds:
+        return False
+    start, end = bounds
+    return (first['來源時間'] == row.get('來源時間') and row.get('前次累計成交量') == start[3]
+            and 0 < (end[0] - start[0]).total_seconds() <= 30
+            and end[3] - start[3] == end[2])
+
+
+def buffered_prints(saved, first, last, evidence):
+    """Keep a bounded copy for background replay only when a delayed batch closes a holding."""
+    from model_tracking import stamp
+    seq, stream = saved.get('最後序號'), saved.get('串流識別')
+    bounds = interval(first, last)
+    if not bounds or not stream or not isinstance(seq, int):
+        return None
+    start, end = bounds
+    points = [[start[0].value, start[1], start[2]]]
+    total = start[3]
+    for tick in evidence:
+        when = stamp(tick.get('來源時間'))
+        if when is None:
+            return None
+        if when <= start[0]:
+            continue
+        if (len(points) > 512 or tick.get('串流識別') != stream or tick.get('序號') != seq + len(points)
+                or tick.get('歷史逐筆契約') != first['歷史逐筆契約']
+                or tick.get('交易日', first['交易日']) != first['交易日']):
+            return None
+        point = anchor(tick)
+        if not point or point[3] != total + point[2] or when.value <= points[-1][0]:
+            return None
+        total = point[3]
+        points.append([when.value, point[1], point[2]])
+        if when >= end[0]:
+            return points if point == end else None
+    return None

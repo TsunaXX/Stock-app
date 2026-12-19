@@ -8463,9 +8463,6 @@ def index_operation_snapshot(seed_data, seconds, *, is_visible=True):
         return result
     def update(previous):
         nonlocal seed_data
-        # This server job only admits background repair, never fetches in the render path.
-        if worker is not None and tracker is not None and hasattr(tracker, 'schedule_futures_gap_repair'):
-            schedule_stock_gap_repair(tracker, api, futures=True)
         page_visible = visible.is_set()
         # A transient contract lookup miss must not release the live TMF buffer.
         contracts = [get_near_futures_contract(api, 'TMF'), get_taiex_contract(api)] if page_visible else []
@@ -8524,6 +8521,9 @@ def index_operation_snapshot(seed_data, seconds, *, is_visible=True):
     def ready():
         with stream['lock']:
             connected = not (stream.get('connection_down') or stream.get('auth_error'))
+        # Let the existing server worker finish queued verifications even after the night close.
+        if connected and worker is not None and hasattr(tracker, 'schedule_futures_gap_repair'):
+            schedule_stock_gap_repair(tracker, api, futures=True)
         now_tw = datetime.now(pytz.timezone('Asia/Taipei'))
         market = {'市場': '期貨', '交易時段': '日盤+夜盤'}
         return connected and (not state.get('initialized') or
