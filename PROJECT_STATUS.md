@@ -8,14 +8,14 @@
 | 主要倉庫 | TsunaXX/Stock-app |
 | 備份倉庫 | XTsunaX/Stock-app；本檔不代表備份已完成最新同步 |
 | 開發分支 | main |
-| 最近功能程式基準 | 6ec11c4（PR #182 合併至 main 19e9c5e） |
+| 最近功能程式基準 | f3ded77（PR #183 合併至 main 766bc50） |
 | 正式 Release | 本次未建立 Release |
 | 正式部署版本 | [PR #177](https://github.com/TsunaXX/Stock-app/pull/177) 2026-12-18 10:48:19 合併至 main 7dbd0b0。Streamlit 10:48:22 更新，10:49:47 重啟，10:57:17 確認新版參考行情，程序 SHA 未核對。 |
-| 電腦本機版本／未提交修改 | main 19e9c5e，未納入附件與本機快取。 |
+| 電腦本機版本／未提交修改 | main 766bc50，未納入附件與本機快取。 |
 
 ## 當前結果
 
-- 2026-12-19 微台短波 IG4，從 main c10519f 開發。近價重試須守價，兩筆連續浮盈達 0.4R 嘗試護本。新增 9 項通過，完整回歸及 CI 待確認。未重啟，執行版本及實盤成效未核對。
+- 2026-12-19 微台短波 IG4，從 main c10519f 開發。近價重試須守價，兩筆連續浮盈達 0.4R 嘗試護本。[PR #183](https://github.com/TsunaXX/Stock-app/pull/183) 11:46:49 合併。本機完整回歸與 [CI](https://github.com/TsunaXX/Stock-app/actions/runs/50437549099) Python 3.12／3.14 各 1022 項通過，含新增 9 項。未重啟，執行版本及實盤成效未核對。
 
 - 跨計畫獨立模擬 A2，兩筆確認、同量一次、加碼／攤平均價與提示，保留 A1。[PR #182](https://github.com/TsunaXX/Stock-app/pull/182) 2026-12-18 21:59:01 合併。本機完整回歸及 [CI](https://github.com/TsunaXX/Stock-app/actions/runs/50309161374) Python 3.12／3.14 各 1013 項通過，含報表 AppTest。未主動重啟，正式站執行版本、盤中提醒及手機版待驗收。
 
