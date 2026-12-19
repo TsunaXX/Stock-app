@@ -649,7 +649,8 @@ def update_profit_protection(row, price, text, pnl=None):
         weak_index = index_policy.adaptive(row) and not trend
         if weak_index:
             start = min(start, index_policy.policy(row)['weak_floor_r'])
-        if peak < start * risk:
+        early_cover = peak < start * risk
+        if early_cover and not index_policy.cover_ready(row, sign, price, text):
             return
         slip = row['跳動點'] * row['成本設定']['slippage_ticks']
         # Solve the exact existing fee/tax definition, including adverse exit slippage.
@@ -674,6 +675,8 @@ def update_profit_protection(row, price, text, pnl=None):
             distance = max(hi, peak - trend['trend_trail_r'] * risk)
         if weak_index:
             distance = max(distance, hi + row['跳動點'])
+        if early_cover:
+            distance = hi + row['跳動點']
         if stock_day.enabled(row):
             distance = stock_day.floor_distance(peak, risk, hi, threshold)
         candidate = entry + sign * distance
@@ -1218,6 +1221,7 @@ def advance(record, quote):
         if (micro or row.get('計畫來源') == '股期戰略室') and row.get('資料缺口'):
             # Keep the official floor frozen. Only the display projection sees recovered ticks.
             reference = row.get('恢復參考保價', row.get('保利價'))
+            row.pop('護本確認', None)
             shadow = {**row, '資料缺口': False, '事件': [], '保利價': reference,
                       '保利最大浮盈': row.get('恢復參考浮盈', 0)}
             update_profit_protection(shadow, price, text, pnl)
@@ -2028,6 +2032,17 @@ class ModelTracker:
                 json_extract(body,'$.進場價'),json_extract(body,'$.資料缺口') FROM trades
             WHERE slot=? AND state='已平倉' AND json_extract(body,'$.交易日')=?
             ORDER BY 1 DESC LIMIT 2''', (trade_slot(row), row['交易日'])).fetchall()
+        cfg = index_policy.short_rules(row)
+        if cfg and recent:
+            ts, reason, level, gap = recent[0]
+            closed, planned = stamp(ts), stamp(row['來源時間'])
+            radius = cfg['retry_radius_r'] * abs(row['進場價'] - row['停損價'])
+            if (not gap and reason in ('停損', '突破失敗') and closed and planned
+                    and 0 < (planned - closed).total_seconds() <= cfg['retry_seconds']
+                    and number(level) is not None and abs(level - row['進場價']) <= radius):
+                # Reuse the normal breakout/retest guard; do not extend the two-loss window.
+                row['連敗截止'] = (closed + pd.Timedelta(seconds=cfg['retry_seconds'])).isoformat()
+                row['連敗重驗'] = (1 if row['方向'] == '偏多' else -1) * (level - row['進場價'])
         if len(recent) != 2 or any(gap or reason not in ('停損','突破失敗') or stamp(ts) is None
                                    for ts, reason, _, gap in recent):
             return

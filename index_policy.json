@@ -1,5 +1,8 @@
 {
-  "revision": 3,
+  "revision": 4,
+  "early_cover_r": 0.4,
+  "retry_seconds": 180,
+  "retry_radius_r": 0.5,
   "extension_atr": 1.25,
   "failure_window": 600,
   "fast_loss_r": 0.35,
