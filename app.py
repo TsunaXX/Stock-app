@@ -5357,6 +5357,8 @@ def index_plan_protection_card(row):
             elif rules.get('revision', 0) >= 2 and not row.get('進場共振'):
                 threshold = f"{rules['weak_floor_r']:g}R"
             status = f"未達 {threshold}（{row.get('保利最大浮盈(R)', 0) or 0:.2f}R）"
+            if rules.get('early_cover_r') and str(row.get('策略版本', '')).endswith('-短波鎖定5'):
+                status = f"兩筆 {rules['early_cover_r']:g}R 護本｜原門檻 {threshold}"
     return {'label': '移動保利', 'value': value, 'detail': status,
             'color': '#ffc107' if row and (row.get('資料缺口') or '待確認' in status) else '#40c4ff'}
 
@@ -8943,7 +8945,7 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
                     "以最近 6 根 5 分 K、EMA5 與前根收盤計算；短波停損為日 ATR 的 "
                     f"{_format_compact_number(short_risk_ratio, 2)} 倍。"
                     f"日夜盤同標準，停損冷卻 30 秒，突破需兩筆成交確認。共振 {(snapshot.get('index_policy') or {}).get('night_start_r', .5):g}R 起嘗試保利。"
-                    f"逆勢或延伸等回測，連敗重驗。非共振 {(snapshot.get('index_policy') or {}).get('weak_floor_r', .5):g}R 起嘗試護本。新計畫 {(snapshot.get('index_policy') or {}).get('tag', '—')}。"
+                    f"逆勢或延伸等回測，近價重試驗守價。非共振 {(snapshot.get('index_policy') or {}).get('weak_floor_r', .5):g}R 起嘗試護本。新計畫 {(snapshot.get('index_policy') or {}).get('tag', '—')}。"
                 )
             elif short_wave_direction:
                 st.info("5 分 K 資料尚未就緒，暫不提供短波點位；目前僅有觀察方向，不代表進場條件已通過。")
@@ -24555,7 +24557,7 @@ def _model_history_overview(frame):
 def _model_column_config(frame):
     descriptions = {
         '停損淨額差異': '實際模擬淨損益減原訂停損淨損益；負數代表比計畫多虧，兩者均含成本。',
-        '保利價': '微台 IG3 日夜盤非共振 0.45R 嘗試護本、短波共振 0.75R 起嘗試保利，舊倉沿用發布版本。股票當沖 SD3／SD4／SD5 在 0.5R 縮減風險，依進場情境於 0.5～0.65R 嘗試保本。其餘達 1R 後移動保護。',
+        '保利價': '微台 IG4 短波兩筆達 0.4R 嘗試護本，日夜盤非共振 0.45R 嘗試護本、短波共振 0.75R 起嘗試保利，舊倉沿用發布版本。股票當沖 SD3／SD4／SD5 在 0.5R 縮減風險，依進場情境於 0.5～0.65R 嘗試保本。其餘達 1R 後移動保護。',
         '保利淨額': '選擇權以實際各腿權利金計算的淨損益保護下限（元），不是指數點位。',
         '保利狀態': '未啟動、縮減風險、保利中、保利出場或資料待確認。',
         '初始風險': '進場時固定的 1R；股期／指數為點位距離，選擇權為實際建倉最大風險金額。',
@@ -24787,7 +24789,7 @@ def render_model_tracking_room():
 - **看績效**　完整驗證只計入證據齊全、已確認的平倉交易。缺口參考另列有進出場與損益的缺口交易，合併參考包含兩組。
 - **股票當沖 SD5**　停損後同向最短等 60 秒，仍須重新驗證兩分突破、VWAP 和近五分量。反向另看新計畫。盤中參考不代表進場。
 - **獨立模擬 A2**　可加碼／可攤平為候選，5 秒內下一筆連續成交再確認。已加碼／已攤平顯示同量一次後的均價。選擇權以淨權利金計，負值代表收取。原交易及正式勝率不變。
-- **看保價**　1R 是進場時的風險。微台 IG3 日夜盤非共振 0.45R 嘗試護本、短波共振 0.75R 起嘗試保利，舊倉沿用發布版本。股票當沖 SD3／SD4／SD5 達 0.5R 減風險，逆勢或 12:30 後 0.5R、一般 0.55R、順勢放量 0.65R 嘗試保本、1R 保護至少 0.3R、1.3R 起跟隨高點保留 0.7R 回撤。其他策略沿用均衡保利。股期與微台恢復後的參考保價只供查看。SD3／SD4／SD5 進場後 3 分鐘動能偏弱會提醒，5／10 分鐘未守穩時分段檢查出場。
+- **看保價**　1R 是進場時的風險。微台 IG4 短波兩筆達 0.4R 嘗試護本，日夜盤非共振 0.45R 嘗試護本、短波共振 0.75R 起嘗試保利，舊倉沿用發布版本。股票當沖 SD3／SD4／SD5 達 0.5R 減風險，逆勢或 12:30 後 0.5R、一般 0.55R、順勢放量 0.65R 嘗試保本、1R 保護至少 0.3R、1.3R 起跟隨高點保留 0.7R 回撤。其他策略沿用均衡保利。股期與微台恢復後的參考保價只供查看。SD3／SD4／SD5 進場後 3 分鐘動能偏弱會提醒，5／10 分鐘未守穩時分段檢查出場。
 - **調成本**　「費用設定」套用於新訊號。模型依成交證據估算滑價、手續費與稅費，不會送出券商委託。
         """)
     tracker = get_model_tracker(get_app_secret('gsheet_api_url') or '')

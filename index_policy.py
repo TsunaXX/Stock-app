@@ -32,6 +32,11 @@ def _read(path, window):
             and 0 < settings['fast_peak_r'] <= settings['weak_peak_r']
             and .3 <= settings['weak_floor_r'] <= .5):
         raise ValueError('invalid IG2 policy')
+    if settings['revision'] >= 4 and not (
+            0 < settings['early_cover_r'] <= settings['weak_floor_r']
+            and 30 <= settings['retry_seconds'] <= settings['failure_window']
+            and 0 < settings['retry_radius_r'] <= 1):
+        raise ValueError('invalid IG4 policy')
     digest = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:8]
     return dict(settings, tag=f"IG{settings['revision']}-{digest}")
 
@@ -93,6 +98,8 @@ def confirm(row, quote, ts, delta, tick):
     extended = adaptive_guard and (ctx.get('延伸') or live.get('延伸'))
     stressed = (adaptive_guard and row.get('連敗重驗') is not None
                 and ts <= datetime.fromisoformat(row['連敗截止']))
+    if (row.get('逆勢確認') or {}).get('近價重試') and not stressed:
+        row.pop('逆勢確認', None)
     required = extended or stressed
     if adaptive_guard and not (required or reverse or row.get('逆勢確認')):
         # Preserve the first advancing breakout. A fading touch from above/below
@@ -123,6 +130,8 @@ def confirm(row, quote, ts, delta, tick):
     if proof.get('串流', stream) != stream or seq != proof.get('序號', seq-1) + 1:
         reset()
         proof = row['逆勢確認']
+    if cfg['revision'] >= 4 and stressed and not (extended or reverse):
+        proof['近價重試'] = True
     proof.update(串流=stream, 序號=seq)
     stage = proof['階段']
     if stressed and not (reverse or extended) and stage in ('等突破', '等回測') and delta >= tick and delta > row['連敗重驗']:
@@ -180,3 +189,26 @@ def duplicate(last, spec):
 
 def trend(row):
     return policy(row) if row.get('進場共振') else None
+
+
+def short_rules(row):
+    cfg = policy(row)
+    if (cfg and cfg.get('revision', 0) >= 4 and row.get('計畫類型') == KINDS[0]
+            and row.get('短波鎖定') and str(row.get('策略版本')).endswith('-短波鎖定5')):
+        return cfg
+
+
+def cover_ready(row, sign, price, text):
+    # Confirm against current ordered trades, never a historical high or a gap estimate.
+    cfg = short_rules(row)
+    if not cfg:
+        return False
+    prev = row.pop('護本確認', None)
+    seq, stream = row.get('最後序號'), row.get('串流識別')
+    if (seq is None or not stream or row.get('資料缺口') or
+            sign * (price - row['模擬進場價']) < cfg['early_cover_r'] * row['初始風險']):
+        return False
+    row['護本確認'] = [stream, seq, text]
+    return bool(prev and prev[:2] == [stream, seq - 1] and
+                0 < (datetime.fromisoformat(text) - datetime.fromisoformat(prev[2])).total_seconds()
+                <= cfg['hold_seconds'])
