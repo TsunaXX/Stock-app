@@ -1561,6 +1561,8 @@ class ModelTracker:
         self._sent_digests = {}
         self.hydrated = not bool(url)
         self.history_months = frozenset()
+        self.history_range = None
+        self.loaded_days = {}
         self.archive_requests = frozenset()
         self.write_lock = threading.RLock()
         self._db_attempts = threading.local()
@@ -1762,6 +1764,7 @@ class ModelTracker:
         return [{**json.loads(body), '交易ID': key} for key, body in rows]
 
     def request_history(self, start, end):
+        self.history_range = (pd.Timestamp(start).strftime('%Y%m%d'), pd.Timestamp(end).strftime('%Y%m%d'))
         self.history_months = frozenset(period.strftime('%Y%m') for period in pd.period_range(start, end, freq='M'))
         self.last_activity = time.monotonic()
 
@@ -1778,9 +1781,35 @@ class ModelTracker:
         self.history_months = self.history_months | missing
         return result
 
+    def sync_days(self, catalog, month):
+        # Futures night sessions carry the next exchange date, including long holidays.
+        days = catalog.get('model_days', {}).get(month)
+        if days is None:
+            return None
+        selected = self.history_range
+        yesterday = (datetime.now(TZ) - pd.Timedelta(days=1)).strftime('%Y%m%d')
+        if not isinstance(days, dict) or not days:
+            raise ValueError('交易日索引不完整')
+        result = set()
+        for day, active in days.items():
+            if not re.fullmatch(month + r'\d{2}', day) or not isinstance(active, bool):
+                raise ValueError('交易日索引無效')
+            if (active or day >= yesterday or (selected and selected[0] <= day <= selected[1])
+                    or (month in self.history_months and (not selected or not selected[0][:6] <= month <= selected[1][:6]))):
+                result.add(day)
+        return frozenset(result)
+
     def sync_months(self, catalog, pending):
         if catalog.get('model_history') != 1:
             return sorted(set(pending + catalog.get('model_months', [])))
+        if catalog.get('model_daily') == 1:
+            available = catalog.get('model_months', [])
+            needed = [m for m in available if self.sync_days(catalog, m) != frozenset()
+                      and (m in catalog.get('model_days', {}) or m in self.history_months
+                           or catalog.get('model_active_months', {}).get(m, True)
+                           or m >= (datetime.now(TZ) - pd.Timedelta(days=1)).strftime('%Y%m'))]
+            # Unconverted active months still require a legacy read.
+            return list(dict.fromkeys(sorted(pending, reverse=True) + sorted(needed, reverse=True)))
         cutoff = (datetime.now(TZ) - pd.Timedelta(days=90)).strftime('%Y%m')
         active = {month for month, value in catalog.get('model_active_months', {}).items() if value}
         return sorted(set(pending) | (set(self.history_months) & set(catalog.get('model_months', []))) | active |
@@ -2918,10 +2947,12 @@ class ModelTracker:
                 db.execute('UPDATE stock_gap_recovery SET status=? WHERE id=?',
                            ('verified' if verified else 'outcome-mismatch',trade_id))
 
-    def remote_get(self, scope, trade_ids=None):
+    def remote_get(self, scope, trade_ids=None, *, days=None):
         for attempt in range(3):
             try:
                 params = {'scope': scope, 'model_sync': '1', '_ts': time.time_ns()}
+                if days is not None:
+                    params['days'] = ','.join(sorted(days))
                 if trade_ids is not None:
                     params['trade_ids'] = ','.join(trade_ids)
                 response = requests.get(self.url, params=params,
@@ -3122,11 +3153,12 @@ class ModelTracker:
                         db.execute('UPDATE trades SET dirty=0 WHERE id=?', (row['交易ID'],))
             self.revision += 1
 
-    def _fetch_month_change(self, scope, month, catalog):
+    def _fetch_month_change(self, scope, month, catalog, days=None):
         version = str(catalog.get('model_versions', {}).get(month, ''))
         changes = catalog.get('model_last_changes')
         change = changes.get(month) if isinstance(changes, dict) else None
-        if self.hydrated and catalog.get('model_delta_reads') == 1 and isinstance(change, dict):
+        expanded = days is not None and not days.issubset(self.loaded_days.get(month, ()))
+        if not expanded and self.hydrated and catalog.get('model_delta_reads') == 1 and isinstance(change, dict):
             previous = str(self.month_versions.get(month) or '')
             ids = change.get('ids')
             if (previous.isdigit() and version.isdigit() and int(version) > int(previous)
@@ -3143,6 +3175,14 @@ class ModelTracker:
                         and all(isinstance(row.get('交易ID'), str) for row in rows)
                         and {row['交易ID'] for row in rows} == set(ids)):
                     return data
+        if days:
+            data = self.remote_get(scope, days=days)
+            records = data.get('model_trades')
+            if (data.get('model_selected_days') != sorted(days) or not isinstance(records, list)
+                    or any(not isinstance(r, dict) for r in records)
+                    or {str(r.get('交易日')).replace('-', '') for r in records} != set(days)):
+                raise ValueError('交易日回讀不完整；保留待同步')
+            return data
         return self.remote_get(scope)
 
     def sync_delta(self, catalog, pending):
@@ -3150,8 +3190,15 @@ class ModelTracker:
         blocked = False
         for month in self.sync_months(catalog, pending):
             scope = 'strategy_signals:' + month
-            if not self.hydrated or versions.get(month) != self.month_versions.get(month):
-                remote = self._fetch_month_change(scope, month, catalog)
+            days = self.sync_days(catalog, month) if catalog.get('model_daily') == 1 else None
+            if days is not None and month in pending:
+                with closing(self.db()) as db:
+                    dirty_days = {r[0].replace('-', '') for r in db.execute(
+                        "SELECT DISTINCT json_extract(body,'$.交易日') FROM trades WHERE dirty=1 AND month=?", (month,))}
+                days = days | (dirty_days & set(catalog['model_days'][month]))
+            expanded = days is not None and not days.issubset(self.loaded_days.get(month, ()))
+            if not self.hydrated or expanded or versions.get(month) != self.month_versions.get(month):
+                remote = self._fetch_month_change(scope, month, catalog, days)
                 expected = str(versions.get(month) or '')
                 known = str(self.month_versions.get(month) or '')
                 received = str(remote.get('model_version') or '')
@@ -3166,6 +3213,8 @@ class ModelTracker:
                            and version == str(versions.get(month, '')))
                 self.merge_synced_rows(remote.get('model_trades', []), indexed=indexed)
                 self.month_versions[month] = received
+                # A partial read must never certify unseen dates at a newer version.
+                self.loaded_days[month] = days or frozenset()
             with closing(self.db()) as db, db:
                 # Rotate across dirty rows so frequently changing positions cannot starve later trades.
                 rows = db.execute('SELECT rowid,body FROM trades WHERE month=? AND dirty=1 ORDER BY (rowid<=?),rowid LIMIT 20',
@@ -3209,7 +3258,10 @@ class ModelTracker:
                 self._sent_digests[key] = digest
                 if len(self._sent_digests) > 512:
                     self._sent_digests.pop(next(iter(self._sent_digests)))
-            actual = self.remote_save(scope, {'model_schema': 1, 'model_trades': list(sent.values())}, delta=True)
+            payload = {'model_schema': 1, 'model_trades': list(sent.values())}
+            if catalog.get('model_daily') == 1:
+                payload['daily_write'] = 1
+            actual = self.remote_save(scope, payload, delta=True)
             saved = actual.get('model_trades', [])
             if not isinstance(saved, list):
                 raise ValueError('Google Sheet 交易紀錄格式無效；保留待同步')

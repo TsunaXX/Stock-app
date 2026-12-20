@@ -97,7 +97,7 @@ function getScopeRowMap_(sheet) {
   const values = sheet.getRange(2, 1, rowCount, 2).getDisplayValues();
   const timestamps = sheet.getRange(2, 4, rowCount, 1).getDisplayValues();
   values.forEach(function(row, index) {
-    const scope = normalizeScope_(row[0]);
+    const scope = /^(model_index:\d{6}|model_patch:\d{8}|model_day:\d{8})$/.test(row[0]) ? row[0] : normalizeScope_(row[0]);
     if (!scope) return;
     if (!result[scope]) {
       result[scope] = {rows: [], parts: [], updated_at: ''};
@@ -131,7 +131,9 @@ function doGet(e) {
     const rows = getScopeRowMap_(sheet);
 
     if (requested) {
-      let item = readScopeData_(sheet, requested, rows[requested]);
+      let item = /^strategy_signals:\d{6}$/.test(requested) ? readModelRequest_(sheet,rows,requested,params) :
+        /^strategy_events:\d{8}$/.test(requested) ? frozenEvents_(sheet,rows,requested) :
+        readScopeData_(sheet, requested, rows[requested]);
       if (requested === 'strategy_signals') {
         const data = item.data || {};
         const months = data.model_months || [];
@@ -144,7 +146,7 @@ function doGet(e) {
           changed = true;
         });
         if (changed) saveScopeData_('strategy_signals', {model_active_months: active}, new Date().toISOString());
-        item.data = Object.assign({}, data, {model_reentry: 1, model_replan: 1, model_stop_gap_reentry: 1, model_history: 1, model_events: 1, model_delta_reads: 1, model_active_months: active});
+        item.data = Object.assign({}, data, {model_reentry: 1, model_replan: 1, model_stop_gap_reentry: 1, model_history: 1, model_daily: 1, model_events: 1, model_delta_reads: 1, model_active_months: active});
       }
       const ids = e && e.parameter && e.parameter.trade_ids;
       if (ids !== undefined) {
@@ -284,6 +286,10 @@ function saveScopeData_(scope, data, updatedAt, commit, internalArchive) {
   const obsoleteRows = [];
   const values = [];
   prepareScopeGeneration_(sheet, rows, obsoleteRows, values, scope, data, updatedAt, commit, internalArchive);
+  return writeModelBatch_(sheet,obsoleteRows,values);
+}
+
+function writeModelBatch_(sheet,obsoleteRows,values) {
   const row = Math.max(sheet.getLastRow() + 1, 2);
   const capacity = sheet.getMaxRows();
   const required = row + values.length - 1;
@@ -314,7 +320,21 @@ function prepareScopeGeneration_(sheet, rows, obsoleteRows, values, scope, data,
   const existing = rows[scope] || null;
   let previousVersion = '', changedIds = null;
   if (scope === 'strategy_signals' || /^strategy_signals:\d{6}$/.test(scope)) {
-    const prior = readScopeData_(sheet, scope, existing);
+    const monthKey = scope.split(':')[1];
+    const manifest = monthKey && readModelIndex_(sheet, rows, monthKey);
+    if (monthKey) {
+      const catalog = readScopeData_(sheet, 'strategy_signals', rows.strategy_signals).data;
+      if ((catalog.model_days || {})[monthKey] && !manifest) throw new Error('交易日索引缺失，暫停寫入');
+      if (manifest && manifest.version !== String(catalog.model_versions[monthKey]))
+        throw new Error('交易日索引版本不一致，暫停寫入');
+    }
+    if (manifest && internalArchive) throw new Error('已分日，不可再月封存');
+    const affected = Array.from(new Set((data.model_trades || []).map(modelDay_)));
+    if (manifest && incomingTradesInvalid_(data.model_trades, manifest.data.ids))
+      throw new Error('同一交易不可變更交易日');
+    const prior = manifest ? readModelDays_(sheet,rows,scope,manifest,affected.filter(function(d) {
+      return manifest.data.days[d];
+    })) : readScopeData_(sheet, scope, existing);
     previousVersion = prior.version || '';
     if (commit) commit.previous_version = previousVersion;
     const incomingTrades = data.model_trades || [];
@@ -342,10 +362,14 @@ function prepareScopeGeneration_(sheet, rows, obsoleteRows, values, scope, data,
         return !old || keys.length !== Object.keys(old).length ||
           keys.some(function(k) {return !Object.prototype.hasOwnProperty.call(old, k) || old[k] !== r[k];});
       }).map(function(r) {return r['交易ID'];});
+      if (manifest || (!existing && incomingTrades.length && data.daily_write === 1)) {
+        return stageModelDays_(sheet,rows,obsoleteRows,values,monthKey,manifest,data.model_trades,updatedAt,commit,changedIds);
+      }
     }
   }
   if (scope === 'strategy_signals') {
     delete data.model_sync;
+    delete data.model_daily;
     delete data.model_delta_reads; // Capabilities belong to deployed code.
   }
   const chunks = splitJsonChunks_(JSON.stringify(data));
@@ -396,6 +420,7 @@ function prepareScopeGeneration_(sheet, rows, obsoleteRows, values, scope, data,
 
 function archiveModelEvents_(scope) {
   const sheet = getStoreSheet_(), index = getScopeRowMap_(sheet);
+  if (index['model_index:' + scope.split(':')[1]]) throw new Error('已分日，不可再月封存');
   const stored = readScopeData_(sheet, scope, index[scope]);
   const rows = (stored.data || {}).model_trades;
   if (!Array.isArray(rows)) throw new Error('封存來源不存在');
@@ -567,7 +592,7 @@ function validateModelExecutions_(merged, incoming) {
       const cleared = row['重入解除證據'] || {};
       if (!parent && /^\d{6}$/.test(String(row['前次執行月份'] || ''))) {
         const sheet = getStoreSheet_(), scope = 'strategy_signals:' + row['前次執行月份'];
-        const stored = readScopeData_(sheet, scope, getScopeRowMap_(sheet)[scope]);
+        const stored = readModelRequest_(sheet, getScopeRowMap_(sheet), scope, {trade_ids:parentId});
         parent = ((stored.data || {}).model_trades || []).find(function(r) {return r['交易ID'] === parentId;});
       }
       const closeTime = parent && modelTime_(parent['結案時間']);
@@ -672,12 +697,14 @@ function mergeModelTrades_(remote, incoming) {
 function mergeSignalPayload_(prior, incoming) {
   const result = Object.assign({}, prior, incoming, {model_schema: 1});
   result.model_months = Array.from(new Set([].concat(prior.model_months || [], incoming.model_months || []))).sort();
+  result.model_days = Object.assign({}, prior.model_days || {});
   result.model_versions = Object.assign({}, prior.model_versions || {});
   result.model_last_changes = Object.assign({}, prior.model_last_changes || {});
   result.model_active_months = Object.assign({}, prior.model_active_months || {}, incoming.model_active_months || {});
   Object.keys(incoming.model_versions || {}).forEach(function(k) {
-    if (String(incoming.model_versions[k]) > String(result.model_versions[k] || '')) {
+    if (Number(incoming.model_versions[k]) > Number(result.model_versions[k] || 0)) {
       result.model_versions[k] = incoming.model_versions[k];
+      if ((incoming.model_days || {})[k]) result.model_days[k] = incoming.model_days[k];
       const change = (incoming.model_last_changes || {})[k];
       if (change && change.to === String(incoming.model_versions[k])) result.model_last_changes[k] = change;
       else delete result.model_last_changes[k];
@@ -701,7 +728,7 @@ function mergeSignalPayload_(prior, incoming) {
 
 function normalizeScope_(value) {
   const scope = String(value || '').trim();
-  return SCOPES.indexOf(scope) >= 0 || /^strategy_(signals|events):\d{6}$/.test(scope) ? scope : '';
+  return SCOPES.indexOf(scope) >= 0 || /^strategy_(signals|events):\d{6}$/.test(scope) || /^strategy_events:\d{8}$/.test(scope) ? scope : '';
 }
 
 
@@ -767,4 +794,182 @@ function migrateLegacyCacheData() {
   });
   SpreadsheetApp.flush();
   return jsonResponse_({success: true, migrated_scopes: Object.keys(migrated)});
+}
+
+// Internal partitions are never public POST scopes. The old month remains an
+// immutable source of event evidence. Index, changed dates and catalog commit together.
+function incomingTradesInvalid_(records, ids) {
+  return records.some(function(r) {return ids[r['交易ID']] && ids[r['交易ID']] !== modelDay_(r);});
+}
+
+function modelDay_(r) {
+  return String(r['交易日']).replace(/-/g, '');
+}
+
+function readModelIndex_(sheet, rows, month) {
+  const key = 'model_index:' + month;
+  if (!rows[key]) return null;
+  const index = readScopeData_(sheet, key, rows[key]);
+  if (!index.data || !index.data.ids || !index.data.days) throw new Error('交易日索引不完整');
+  return index;
+}
+
+function readModelDays_(sheet, rows, scope, index, days) {
+  const trades = [];
+  days.forEach(function(day) {
+    const key = 'model_day:' + day;
+    const meta = index.data.days[day];
+    const item = readScopeData_(sheet, key, rows[key]);
+    let records = item.data && item.data.model_trades;
+    if (meta.patch) {
+      const patch = readDayPatch_(sheet, rows, day, meta);
+      const byId = new Map(records.map(function(r) {return [r['交易ID'],r];}));
+      patch.forEach(function(r) {byId.set(r['交易ID'],r);});
+      records = Array.from(byId.values());
+    }
+    if (!Array.isArray(records) || index.data.days[day].version !== item.version ||
+        records.length !== index.data.days[day].count ||
+        records.some(function(r) {return modelDay_(r) !== day || index.data.ids[r['交易ID']] !== day;}))
+      throw new Error('交易日紀錄不完整，保留待同步');
+    records.forEach(function(r) {trades.push(r);});
+  });
+  return {success:true, scope:scope, updated_at:index.updated_at, version:index.version,
+    data:{model_schema:1, model_trades:trades, model_selected_days:days}};
+}
+
+function readModelRequest_(sheet, rows, scope, params) {
+  const month = scope.split(':')[1];
+  const index = readModelIndex_(sheet, rows, month);
+  if (!index) {
+    if (params.days) throw new Error('交易日索引缺失');
+    return readScopeData_(sheet, scope, rows[scope]);
+  }
+  let days = Object.keys(index.data.days);
+  if (params.trade_ids) {
+    days = Array.from(new Set(String(params.trade_ids).split(',').map(function(id) {
+      return index.data.ids[id];
+    }).filter(Boolean)));
+  } else if (params.days) {
+    days = String(params.days).split(',');
+    if (days.length > 31 || days.some(function(d) {
+      return !/^\d{8}$/.test(d) || !index.data.days[d];
+    })) throw new Error('交易日無效');
+  }
+  if (params.trade_ids && days.length === 1 && index.data.days[days[0]].patch) {
+    const patch = readDayPatch_(sheet,rows,days[0],index.data.days[days[0]]);
+    if (String(params.trade_ids).split(',').every(function(id) {return patch.some(function(r) {return r['交易ID'] === id;});}))
+      return {success:true, scope:scope, version:index.version, updated_at:index.updated_at,
+        data:{model_schema:1, model_trades:patch}};
+  }
+  return readModelDays_(sheet, rows, scope, index, days.sort());
+}
+
+function frozenEvents_(sheet, rows, scope) {
+  const day = scope.split(':')[1], key = 'strategy_signals:' + day.slice(0,6);
+  const source = readScopeData_(sheet, key, rows[key]);
+  const records = source.data.model_trades.filter(function(r) {
+    return modelDay_(r) === day && !r['事件封存'] && r['事件'].length >= 128;
+  }).map(function(r) {
+    const text = JSON.stringify(r['事件']);
+    return {交易ID:r['交易ID'], sha:modelDigest_(text), events_json:text};
+  });
+  return {success:true, scope:scope, data:{model_event_archive:1, records:records}};
+}
+
+function projectFrozenTrade_(r, today) {
+  const events = r['事件'];
+  if (r['事件封存'] || events.length < 128 || modelDay_(r) >= today ||
+      r['策略'] === '波段' || r['狀態'] === '模擬持倉' ||
+      (r['模擬進場價'] && r['狀態'] !== '已平倉')) return r;
+  const latest = Object.create(null);
+  const diagnostic = function(e) {
+    return ['監控中斷','資料不足','等待進場'].indexOf(e['狀態']) >= 0 &&
+      !String(e['原因'] || '').startsWith('保利');
+  };
+  events.forEach(function(e) {if (diagnostic(e)) latest[e['狀態']] = e;});
+  const kept = events.filter(function(e) {return !diagnostic(e) || latest[e['狀態']] === e;});
+  if (kept.length === events.length) return r;
+  const count = function(list) {return list.reduce(function(n,e) {return n + (e['次數'] || 1);},0);};
+  const ref = {scope:'strategy_events:' + modelDay_(r), sha:modelDigest_(JSON.stringify(events)),
+    事件數:count(events), 保留事件數:count(kept)};
+  return Object.assign({}, r, {事件:kept, 事件數:ref['事件數'], 事件格式:2, 事件封存:ref});
+}
+
+function readDayPatch_(sheet, rows, day, meta) {
+  const key = 'model_patch:' + day;
+  const item = readScopeData_(sheet, key, rows[key]);
+  if (item.version !== meta.patch || !Array.isArray(item.data.model_trades))
+    throw new Error('交易增量版本不一致');
+  return item.data.model_trades;
+}
+
+function stageModelDays_(sheet, rows, obsolete, values, month, index, records, updatedAt, commit, changes) {
+  const manifest = index ? index.data : {days:{}, ids:{}};
+  const groups = {};
+  records.forEach(function(r) {
+    const id = r['交易ID'], day = modelDay_(r);
+    if (!/^\d{8}$/.test(day) || day.slice(0,6) !== month || (manifest.ids[id] && manifest.ids[id] !== day))
+      throw new Error('交易日與索引不一致');
+    manifest.ids[id] = day;
+    (groups[day] || (groups[day] = [])).push(r);
+  });
+  Object.keys(groups).forEach(function(day) {
+    const part = {};
+    const old = manifest.days[day];
+    const patchKey = 'model_patch:' + day;
+    let patch = null, version;
+    if (old && changes && changes.length <= 20) {
+      const prior = old.patch ? readDayPatch_(sheet,rows,day,old) : [];
+      const ids = new Set(prior.map(function(r) {return r['交易ID'];}).concat(changes));
+      const delta = groups[day].filter(function(r) {return ids.has(r['交易ID']);});
+      if (delta.length <= 20 && delta.length < groups[day].length) {
+        prepareScopeGeneration_(sheet,rows,obsolete,values,patchKey,{model_trades:delta},updatedAt,part);
+        patch = part.version;
+        version = old.version;
+      }
+    }
+    if (!patch) {
+      prepareScopeGeneration_(sheet, rows, obsolete, values, 'model_day:' + day,
+        {model_trades:groups[day]}, updatedAt, part);
+      if (rows[patchKey]) rows[patchKey].rows.forEach(function(n) {obsolete.push(n);});
+      version = part.version;
+    }
+    manifest.days[day] = {version:version, patch:patch, count:groups[day].length, active:groups[day].some(function(r) {
+      return ['等待進場','模擬持倉'].indexOf(r['狀態']) >= 0 ||
+        (['監控中斷','資料不足'].indexOf(r['狀態']) >= 0 && r['策略'] === '波段');
+    })};
+  });
+  const result = commit || {};
+  prepareScopeGeneration_(sheet, rows, obsolete, values, 'model_index:' + month, manifest, updatedAt, result);
+  const days = {};
+  Object.keys(manifest.days).forEach(function(d) {days[d] = manifest.days[d].active;});
+  const change = changes && changes.length <= 20 ?
+    {from:result.previous_version || '', to:result.version, ids:changes} : null;
+  prepareScopeGeneration_(sheet, rows, obsolete, values, 'strategy_signals', {
+    model_months:[month], model_versions:{[month]:result.version}, model_last_changes:{[month]:change},
+    model_active_months:{[month]:Object.keys(days).some(function(d) {return days[d];})},
+    model_days:{[month]:days}
+  }, updatedAt);
+}
+
+// Editor-only maintenance. One month per invocation; never run from a UI refresh.
+function prepareModelDays() {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    const sheet = getStoreSheet_(), rows = getScopeRowMap_(sheet);
+    const catalog = readScopeData_(sheet,'strategy_signals',rows.strategy_signals).data;
+    const month = catalog.model_months.slice().sort().reverse().find(function(m) {return !rows['model_index:' + m];});
+    if (!month) {console.log('交易日索引已完成'); return;}
+    const key = 'strategy_signals:' + month, source = readScopeData_(sheet,key,rows[key]);
+    if ((catalog.model_days || {})[month] || source.version !== String(catalog.model_versions[month])) throw new Error('來源版本不符');
+    const today = Utilities.formatDate(new Date(),'Asia/Taipei','yyyyMMdd');
+    const records = source.data.model_trades.map(function(r) {return projectFrozenTrade_(r,today);});
+    if (!records.length || new Set(records.map(function(r) {return r['交易ID'];})).size !== records.length)
+      throw new Error('來源空白或重複');
+    const obsolete = [], values = [];
+    stageModelDays_(sheet,rows,obsolete,values,month,null,records,new Date().toISOString(),{},null);
+    writeModelBatch_(sheet,obsolete,values);
+    console.log(month + ' 完成 ' + records.length);
+  } finally {lock.releaseLock();}
 }
