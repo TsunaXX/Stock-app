@@ -26985,13 +26985,30 @@ def render_stock_auction_prices(rows, room, mode=None, direction_choice='系統�
         for index, row in display.iterrows():
             code = str(row['代號'])
             item = indicative.get(code)
+            limit_note = ''
             if item:
                 notes[index] = f"試撮 {fmt_price(item['price'])} {item['time']:%H:%M:%S}"
+                if clock >= dt_time(13, 25):
+                    notes[index] = '收盤集合競價｜' + notes[index]
+                elif code in quiet:
+                    notes[index] = '可能緩撮｜' + notes[index]
                 if code in quiet:
                     notes[index] += f"｜末筆 {quiet[code]['time']:%H:%M:%S}"
             elif code in quiet:
-                notes[index] = f"末筆 {quiet[code]['time']:%H:%M:%S}"
-                if stream.get('connection_down'):
+                last = quiet[code]
+                price = last['price']
+                change = _safe_number(last.get('change'))
+                upper = _safe_number(row.get('_交易日漲停價'))
+                lower = _safe_number(row.get('_交易日跌停價'))
+                if (not upper or not lower) and change and price > change:
+                    upper, lower = calculate_limits(round(price - change, 8))
+                if upper and lower and upper > lower > 0:
+                    if abs(price - upper) < 1e-6:
+                        limit_note = '末筆漲停'
+                    elif abs(price - lower) < 1e-6:
+                        limit_note = '末筆跌停'
+                notes[index] = f"{limit_note or '末筆'} {last['time']:%H:%M:%S}"
+                if stream.get('connection_down') or stream.get('retired'):
                     notes[index] += '｜斷線'
             health = str(row.get('_daytrade_health'))
             if (mode == '當沖' and '進出場預判' in display and health not in ('缺資料', '補齊中')
@@ -27054,7 +27071,9 @@ def render_stock_auction_prices(rows, room, mode=None, direction_choice='系統�
             else:
                 price = _safe_number(row.get('收盤價'))
                 note = f'報價 {fmt_price(price)}｜待確認' if price and price > 0 else '等待有效價位'
-                display.at[index, '進出場預判'] = note if blocked else '等待'
+                if limit_note:
+                    note = f"{limit_note} {fmt_price(quiet[code]['price'])}｜待新成交"
+                display.at[index, '進出場預判'] = note if blocked or limit_note else '等待'
                 display.at[index, '_quote_note'] = note
             if gap:
                 issue = row.get('_daytrade_issue')

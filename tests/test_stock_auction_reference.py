@@ -18,7 +18,7 @@ def helpers():
         'apply_opening_reference', 'render_stock_preopen_reference', 'parse_trade_plan_numbers',
         'has_trade_prediction_signal', 'fmt_price', '_to_number', '_safe_number',
         '_format_compact_number', '_signed_percent', 'move_tick', 'get_tick_size',
-        'round_to_tick', 'get_taiwan_tick_size',
+        'round_to_tick', 'get_taiwan_tick_size', 'calculate_limits',
     )
 
 
@@ -61,6 +61,7 @@ def test_quiet_trade_trial_and_resumption(view):
     for room in ('stock', 'stock_independent'):
         row = render({}, room)
         assert row['收盤價'] == '101' and '試撮 102 09:05:59' in row['資料狀態']
+        assert '可能緩撮' in row['資料狀態']
         assert '日K參考' in row['進出場預判'] and not row['_提示狀態']
     assert len(state['model_tick_buffers']['2330']) == 1
     assert state['quotes']['2330']['close'] == 101
@@ -160,3 +161,35 @@ def test_waiting_reason_for_both_stock_tables(view):
                           _quote_reference=(now.tz_localize(None),101,102,98,100)), room)
         assert row['方向依據'] == '缺比較量' and '缺比較量' in row['資料狀態']
         assert '盤中參考' in row['進出場預判'] and not row['_提示狀態']
+
+
+@pytest.mark.parametrize('price,label', [(110,'漲停'), (90,'跌停'), (74.3,'漲停')])
+def test_quiet_limit_is_last_trade_only(view, price, label):
+    _, state, push, render = view
+    push(price, 80)
+    if price == 74.3:
+        state['quotes']['2330']['change_price'] = 6.7
+    for room in ('stock', 'stock_independent'):
+        fields = {'_交易日漲停價':None, '_交易日跌停價':None} if price == 74.3 else {}
+        row = render(fields, room)
+        assert f'末筆{label} 09:04:40' in row['資料狀態']
+        assert f'末筆{label} {price}｜待新成交' == row['進出場預判']
+        assert not row['_提示狀態']
+        assert '已進場' in render({'進出場預判':'多·已進場'}, room)['進出場預判']
+    state['connection_down'] = True
+    assert '斷線' in render({})['資料狀態']
+    state['connection_down'] = False
+    push(101, 0)
+    assert label not in render({})['資料狀態']
+
+
+def test_intraday_trial_precedes_quiet_limit_until_real_trade(view):
+    _, state, push, render = view
+    push(90, 80)
+    push(91, 2, True)
+    row = render({})
+    assert '可能緩撮' in row['資料狀態'] and '跌停' not in row['資料狀態']
+    assert row['收盤價'] == '90' and not row['_提示狀態']
+    assert len(state['model_tick_buffers']['2330']) == 1
+    push(92, 0)
+    assert '可能緩撮' not in render({})['資料狀態']
