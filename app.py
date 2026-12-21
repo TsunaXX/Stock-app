@@ -20793,8 +20793,23 @@ def calculate_daytrade_metrics(intraday_df, live_snapshot=None, now_tw=None, int
         opening_low = _safe_number(getattr(live_snapshot, 'low', None))
         vwap = _safe_number(getattr(live_snapshot, 'avg_price', getattr(live_snapshot, 'average_price', None)))
         current_volume = _safe_number(getattr(live_snapshot, 'total_volume', None))
-        if None in (close, open_price, opening_high, opening_low) or current_volume is None or current_volume <= 0:
+        if not close or close <= 0 or not current_volume or current_volume <= 0:
             return None
+        if min(open_price or 0, opening_high or 0, opening_low or 0) <= 0:
+            # A fresh trade may omit session fields. Only audited current-day
+            # candles can supply them, never a prior close or indicative price.
+            if data.empty or data.attrs.get('stock_health') != '' or 'Open' not in data:
+                return None
+            live = data[data.index.date == current.date()]
+            if (live.empty or live.index[0].time() != dt_time(9) or live.Volume.sum() != current_volume
+                    or live.index[-1] > pd.Timestamp(current).tz_localize(None)):
+                return None
+            if not open_price or open_price <= 0:
+                open_price = float(live.Open.iloc[0])
+            if not opening_high or opening_high <= 0:
+                opening_high = max(float(live.High.max()), close)
+            if not opening_low or opening_low <= 0:
+                opening_low = min(float(live.Low.min()), close)
         if vwap is None or vwap <= 0:
             vwap = (opening_high + opening_low + close) / 3
         latest_day = pd.Timestamp(current.date())
@@ -20835,7 +20850,9 @@ def calculate_daytrade_metrics(intraday_df, live_snapshot=None, now_tw=None, int
         # Streaming cumulative volume and official average price keep the current
         # signal fresh without querying minute K bars on every fragment tick.
         close = _safe_number(getattr(live_snapshot, 'close', None), close)
-        open_price = _safe_number(getattr(live_snapshot, 'open', None), open_price)
+        live_open = _safe_number(getattr(live_snapshot, 'open', None))
+        if live_open and live_open > 0:
+            open_price = live_open
         live_vwap = _safe_number(getattr(live_snapshot, 'avg_price', getattr(live_snapshot, 'average_price', None)))
         if live_vwap is not None and live_vwap > 0:
             vwap = live_vwap
@@ -20849,13 +20866,18 @@ def calculate_daytrade_metrics(intraday_df, live_snapshot=None, now_tw=None, int
     daily_volume_to_cutoff = []
     recent_volumes = {}
     minute = pd.Timestamp(datetime.combine(current.date(), cutoff_time)).floor('min')
-    compare_local = (phase == '開盤區間完成' and latest_day.date() == current.date()
-                     and dt_time(9, 15) <= minute.time() <= dt_time(13, 30)
+    compare_local = (latest_day.date() == current.date()
+                     and dt_time(9, 5) <= minute.time() <= dt_time(13, 30)
                      and 0 <= (current.replace(tzinfo=None) - minute).total_seconds() < 120)
     days = data.index.normalize() if not data.empty else []
+    sessions = data.attrs.get('comparison_sessions')
     comparison_days = days.unique()[-3:] if compare_local and len(days) else []
+    if sessions and compare_local:
+        comparison_days = [pd.Timestamp(day) for day in sessions] + [latest_day]
     if not data.empty:
         for trading_day, frame in data.groupby(days):
+            if sessions and trading_day != latest_day and trading_day.date() not in sessions:
+                continue
             if trading_day in comparison_days:
                 end = pd.Timestamp(datetime.combine(trading_day.date(), minute.time()))
                 if frame.index.tz is not None:
@@ -21145,6 +21167,14 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
         else:
             breakout_low = min(opening_low, setup['anchor'])
 
+    # Do not chase a moving high/low on every tick. Only use completed, traded bars.
+    if early and (setup is None or setup.get('kind') == '趨勢突破型'):
+        breakout_high, breakout_low = early_high, early_low
+        if setup:
+            if is_long:
+                breakout_high = max(early_high, setup['anchor'])
+            else:
+                breakout_low = min(early_low, setup['anchor'])
     vwap_aligned = close > vwap if is_long else close < vwap
     vwap_score = 25 if vwap_aligned else 0
     if is_opening_micro:
@@ -21152,8 +21182,8 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
         close_position = (close - opening_low) / range_width
         open_aligned = open_price is not None and (close > open_price if is_long else close < open_price)
         near_live_edge = close_position >= 0.70 if is_long else close_position <= 0.30
-        daily_edge_ok = (close >= breakout_high if is_long else close <= breakout_low) if setup else True
-        range_broken = bool(open_aligned and near_live_edge and daily_edge_ok)
+        daily_edge_ok = (close >= breakout_high if is_long else close <= breakout_low) if setup or early else True
+        range_broken = bool(open_aligned and (early or near_live_edge) and daily_edge_ok)
         range_score = 12 if range_broken else (6 if open_aligned else 0)
     else:
         # Preview one tick before the fixed range breaks; entry still requires the breakout.
@@ -21223,8 +21253,9 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
     # Second chance inside the fixed opening range. Require an actual local
     # break, with either a held pullback or a stronger burst of participation.
     adverse_market = row.get('_stock_market_bias') == ('偏空' if is_long else '偏多')
+    early_window = early and '09:05' <= clock < '09:15' and row.get('_daytrade_open_confirmed') == True
     intraday_break = (
-        aligned and '09:15' <= clock < '12:30' and opening_phase == '開盤區間完成'
+        aligned and (early_window or ('09:15' <= clock < '12:30' and opening_phase == '開盤區間完成'))
         and not range_broken and opening_low < close < opening_high
         and not adverse_market and row.get('_daytrade_guard_ready') == True
         and not row.get('_data_stale', False) and proof['新突破']
@@ -21256,6 +21287,10 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
         restart = (side * (close - prior_entry) > .25 * prior_risk + 1e-9
                    and (proof['回測守穩'] or bool(compact)))
     late_break = adaptive and '12:30' <= clock < '13:25' and proof['急勢']
+    if early_window and intraday_break:
+        intraday_break = early_low < close < early_high
+        if intraday_break:
+            opening_high, opening_low = early_high, early_low
     if ((restart or ((intraday_break or late_break) and not range_broken))
             and row.get('_daytrade_confirmation') == direction
             and row.get('_daytrade_open_confirmed') == True and vwap_aligned):
@@ -25152,6 +25187,10 @@ def get_strategy_intraday_history(api, contract, asset='stock', wait=False, copy
         frames = []
         first = start or now_tw.date() - timedelta(days=lookback)
         end = end or now_tw.date()
+        if asset == 'stock' and start and end < now_tw.date():
+            # A missing comparison minute may reflect a quiet session. Reuse
+            # the same bounded repair call to obtain alternate complete days.
+            first -= timedelta(days=5)
         while first <= end:
             last = min(first + timedelta(days=29), end)
             raw = api.kbars(contract=contract, start=first.isoformat(), end=last.isoformat())
@@ -25203,6 +25242,15 @@ def get_strategy_intraday_history(api, contract, asset='stock', wait=False, copy
                 'mutex': threading.Lock(), 'epoch': state.get('model_stream_epoch', 0),
             }
         future = entry['future']
+        if asset == 'stock' and phase == 'formed' and not wait and not future.done():
+            # The fixed-window refresh is asynchronous. Re-audit the same
+            # session's warm bars below; do not reuse an old signal or quote.
+            warm = histories.get((key[0], asset, key[2], 'opening'))
+            if (warm and warm.get('epoch') == epoch and warm.get('data') is not None
+                    and not warm['data'].empty and not warm.get('failed') and 'mutex' in warm):
+                key = (key[0], asset, key[2], 'opening')
+                entry = warm
+                future = warm['future']
     if entry['data'] is None and (wait or future.done()):
         try:
             seeded = future.result(timeout=15 if wait else 0)
@@ -25234,6 +25282,10 @@ def get_strategy_intraday_history(api, contract, asset='stock', wait=False, copy
     if asset == 'stock' and not entry['data'].empty and quote is not None:
         from stock_history import update
 
+        def tick_snapshot():
+            with state['lock']:
+                return tuple(state.get('model_tick_buffers', {}).get(str(contract.code), ()))
+
         def report_repair(exc):
             report_shioaji_stream_failure(api, exc)
             _remember_stream_error(state, f'補分 K {contract.code}: {exc}')
@@ -25242,7 +25294,7 @@ def get_strategy_intraday_history(api, contract, asset='stock', wait=False, copy
             now_tw = datetime.now(pytz.timezone('Asia/Taipei'))
             data = update(entry, quote, now_tw, lambda day: is_market_closed_func(day),
                           state['strategy_history_pool'], fetch_history, merge_stream_quote_into_intraday,
-                          time.monotonic(), report_repair)
+                          time.monotonic(), report_repair, tick_snapshot)
             with state['lock']:
                 if (histories.get(key) is not entry or entry['epoch'] != state.get('model_stream_epoch', 0)
                         or state.get('connection_down') or state.get('auth_error') or state.get('retired')):
@@ -25302,6 +25354,7 @@ def refresh_daytrade_metrics_for_codes(stock_data, sj_logged_in=False, sj_api=No
 
     def incomplete(reason):
         return {'_daytrade_health': reason, '_daytrade_guard_ready': False,
+                '_daytrade_issue': reason, '_daytrade_guard_side': None,
                 '_daytrade_guard_reason': reason, '_daytrade_confirmation': '',
                 '_daytrade_adaptive': False, '_daytrade_volume_ratio': None,
                 '_daytrade_recent_volume_ratio': None, '_daytrade_data_time': None}
@@ -25320,6 +25373,8 @@ def refresh_daytrade_metrics_for_codes(stock_data, sj_logged_in=False, sj_api=No
             def unavailable(reason):
                 from stock_intraday_reference import reference_prices
                 result = incomplete(reason)
+                issue = '待新成交' if snapshot is None else intraday_df.attrs.get('stock_issue')
+                result['_daytrade_issue'] = issue or reason
                 result['_quote_reference'] = reference_prices(intraday_df, observed.get(code), now_tw)
                 return result
 
@@ -25363,6 +25418,7 @@ def refresh_daytrade_metrics_for_codes(stock_data, sj_logged_in=False, sj_api=No
                 return code, unavailable('補齊中' if intraday_df.empty else '缺資料')
             if metrics:
                 metrics['_daytrade_health'] = ''
+                metrics['_daytrade_issue'] = ''
             return code, metrics
         except Exception:
             if not active:
@@ -26987,6 +27043,12 @@ def render_stock_auction_prices(rows, room, mode=None, direction_choice='系統�
                     reference = plan.partition('｜')[0] + '｜' + reference
                 display.at[index, '進出場預判'] = reference
                 display.at[index, '_預判階段'] = 'reference'
+                if not ended and '方向依據' in display:
+                    reason = str(row.get('盤中觸發', '')).removeprefix('觀察：')
+                    if gap:
+                        reason = row.get('_daytrade_issue')
+                    if isinstance(reason, str) and reason and not reason.startswith('觸發'):
+                        display.at[index, '方向依據'] = reason
             elif ended or not (gap or blocked):
                 continue
             else:
@@ -26995,7 +27057,8 @@ def render_stock_auction_prices(rows, room, mode=None, direction_choice='系統�
                 display.at[index, '進出場預判'] = note if blocked else '等待'
                 display.at[index, '_quote_note'] = note
             if gap:
-                notes[index] = notes.get(index, '待確認') + '｜' + health
+                issue = row.get('_daytrade_issue')
+                notes[index] = notes.get(index, '待確認') + '｜' + (issue if isinstance(issue, str) and issue else health)
                 if '量能' in display:
                     display.at[index, '量能'] = '待確認'
     if mode:
@@ -28210,7 +28273,7 @@ if tab1.open and stock_strategy_tab.open:
                     if is_daytrade_mode:
                         risk_column_config.update({
                             "VWAP 狀態": st.column_config.TextColumn(width=stock_content_width('VWAP 狀態', 72, 150), disabled=True, help="價格相對成交量加權平均價的位置；上方偏多、下方偏空。"),
-                            "開盤區間": st.column_config.TextColumn(width=stock_content_width('開盤區間', 80, 150), disabled=True, help="早盤優先顯示即時高低點，替代計畫採前 3／5 根完整 1 分 K；09:15 後固定。候選點位僅供觀察。"),
+                            "開盤區間": st.column_config.TextColumn(width=stock_content_width('開盤區間', 80, 150), disabled=True, help="早盤突破採前 3／5 根完整 1 分 K，09:05 起可評估區間內順勢突破，09:15 後固定開盤區間。候選點位僅供觀察。"),
                             "量能": st.column_config.TextColumn(width=stock_content_width('量能', 52, 96), disabled=True, help="目前累積量相對最近交易日同時段平均量。"),
                             "盤中觸發": st.column_config.TextColumn(width=stock_content_width('盤中觸發', 72), disabled=True, help="僅在盤中條件同時成立時提供觀察提示，不是自動買賣指令。"),
                             "進出場預判": st.column_config.TextColumn(width=prediction_width, disabled=True, help="進＝進場價、目＝目標價、停＝停損價、防＝減少虧損、本＝預估保本、保＝保護獲利。保 ≈ 是預估啟動價。待進場或觸價仍需確認成交，已進場代表模型持倉。⚠ 表示證據待確認。"),
@@ -28869,7 +28932,7 @@ if tab1.open and stock_strategy_tab.open:
                             if indep_is_daytrade:
                                 indep_column_config.update({
                                     "VWAP 狀態": st.column_config.TextColumn(width=indep_content_width('VWAP 狀態', 72, 150), disabled=True, help="偏多：站上 VWAP；偏空：跌破 VWAP。"),
-                                    "開盤區間": st.column_config.TextColumn(width=indep_content_width('開盤區間', 80, 150), disabled=True, help="早盤優先顯示即時高低點，替代計畫採前 3／5 根完整 1 分 K；09:15 後固定。候選點位僅供觀察。"),
+                                    "開盤區間": st.column_config.TextColumn(width=indep_content_width('開盤區間', 80, 150), disabled=True, help="早盤突破採前 3／5 根完整 1 分 K，09:05 起可評估區間內順勢突破，09:15 後固定開盤區間。候選點位僅供觀察。"),
                                     "量能": st.column_config.TextColumn(width=indep_content_width('量能', 52, 96), disabled=True, help="目前累積量相對最近交易日同時段平均量。"),
                                     "盤中觸發": st.column_config.TextColumn(width=indep_content_width('盤中觸發', 72), disabled=True, help="僅為盤中觀察提示，不是自動買賣指令。"),
                                     "進出場預判": st.column_config.TextColumn(width=indep_content_width('進出場預判', 108, full_content=True), disabled=True, help="以開盤區間與 VWAP 推估點位。" + stock_history.HELP + stock_intraday_reference.HELP),

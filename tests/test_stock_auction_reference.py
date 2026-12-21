@@ -151,3 +151,12 @@ def test_price_limit_and_flat_market(helpers, view):
     assert '盤中參考' not in render({'_quote_reference':(stamp,109,110,100,102)})['進出場預判']
     limited = render({'_quote_reference':(stamp,108,108.5,102,106)})['進出場預判']
     assert '目 110' in limited and '保 —' in limited
+
+
+def test_waiting_reason_for_both_stock_tables(view):
+    now, _, _, render = view
+    for room in ('stock', 'stock_independent'):
+        row = render(dict(方向依據='缺資料', _daytrade_issue='缺比較量',
+                          _quote_reference=(now.tz_localize(None),101,102,98,100)), room)
+        assert row['方向依據'] == '缺比較量' and '缺比較量' in row['資料狀態']
+        assert '盤中參考' in row['進出場預判'] and not row['_提示狀態']

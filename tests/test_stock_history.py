@@ -99,8 +99,15 @@ def test_restart_partial_repair_once_for_both_rooms_and_epoch():
     assert len(pool.jobs) == 2 and calls[-1] == (str(TODAY), str(TODAY))
     metrics = ns['calculate_daytrade_metrics'](data, quote, NOW)
     assert history.ready(metrics) and metrics['_daytrade_recent_volume_ratio'] == 1
+    # At the phase change, a pending seed may use this session's audited cache.
+    key = next(iter(state['strategy_histories']))
+    state['strategy_histories'][(*key[:3], 'opening')] = state['strategy_histories'].pop(key)
+    assert get().attrs['stock_health'] == ''
+    assert len(pool.jobs) == 3
+    finish()
+    assert get().attrs['stock_health'] == ''
     state['model_stream_epoch'] = 1
-    assert get().empty and len(pool.jobs) == 3
+    assert get().empty and len(pool.jobs) == 4
 
 
 def test_repair_failure_is_bounded_and_does_not_replace_live_minute():
@@ -190,3 +197,54 @@ def test_visible_rows_block_old_permission_and_recover():
     recovered, n, _ = refresh(blocked)
     assert n == 1 and recovered.at[0,'_daytrade_guard_ready']
     assert recovered.at[0,'_daytrade_health'] == '' and recovered.at[0,'_daytrade_volume_ratio'] == .7
+
+
+def test_complete_cached_substitute_for_missing_comparison_minute():
+    ns = load_app_symbols('calculate_daytrade_metrics','_is_opening_micro_window','_safe_number','_stream_datetime','get_tick_size')
+    alt = bars(DAYS[0]-pd.Timedelta(days=1))
+    old = bars(DAYS[-1])
+    old.Volume = 99
+    data = pd.concat([alt, bars(DAYS[0]), old.drop(old.index[1]), bars(TODAY, 91)])
+    pool = Pool()
+    quote = SimpleNamespace(updated_at=NOW, total_volume=910)
+    live = history.update({'data':data},quote,NOW,lambda d:d.weekday()>=5,pool,None,
+                          lambda frame,*a:frame,0,None)
+    assert not pool.jobs and live.attrs['stock_health'] == ''
+    metrics = ns['calculate_daytrade_metrics'](live, now_tw=NOW)
+    assert metrics['_daytrade_recent_volume_ratio'] == metrics['_daytrade_volume_ratio'] == 1
+    broken = data.drop(pd.Timestamp('2026-12-17 10:28'))
+    blocked = history.update({'data':broken},quote,NOW,lambda d:d.weekday()>=5,pool,None,
+                             lambda frame,*a:frame,0,None)
+    assert blocked.attrs['stock_issue'] == '缺今日分K' and pool.jobs[-1][2] == (TODAY,TODAY)
+
+
+def test_early_volume_excludes_unfinished_minute():
+    ns = load_app_symbols('calculate_daytrade_metrics','_is_opening_micro_window','_safe_number','_stream_datetime','get_tick_size')
+    time = NOW.replace(hour=9,minute=11)
+    data = sample().loc[:time].copy()
+    data.loc[time.floor('min'),'Volume'] = 1000
+    quote = SimpleNamespace(updated_at=time, total_volume=1110, close=100, high=101, low=99, open=100, avg_price=100)
+    result = ns['calculate_daytrade_metrics'](data,quote,time)
+    assert result['_daytrade_phase'] == '開盤形成中'
+    assert result['_daytrade_recent_volume_ratio'] == 1
+    quote.open = quote.high = quote.low = 0
+    data.attrs['stock_health'] = ''
+    restored = ns['calculate_daytrade_metrics'](data,quote,time)
+    assert restored['_daytrade_open'] == 100 and restored['_daytrade_early_high'] == 101
+    data.attrs['stock_health'] = '缺資料'
+    assert ns['calculate_daytrade_metrics'](data,quote,time) is None
+
+
+def test_buffer_repair_requires_continuity_and_volume():
+    data = sample().drop(pd.Timestamp('2026-12-17 10:29'))
+    ticks = [dict(來源時間=f'2026-12-17T{clock}+08:00', 序號=i, 串流識別='a', 有效=True,
+                  股票成交量=vol, 價格=price)
+             for i,(clock,vol,price) in enumerate([('10:29:01',(4,894),100),
+                                                   ('10:29:45',(6,900),102),
+                                                   ('10:30:12',(2,902),101)])]
+    fixed = history.recover_minutes(data,NOW,902,ticks)
+    assert fixed.iloc[-2].tolist() == [100,102,100,102,10]
+    assert fixed.iloc[-1].Volume == 2
+    for invalid in [ticks[1:],ticks[::2],ticks[::-1],ticks[:1]+[dict(ticks[1],串流識別='b')]+ticks[2:]]:
+        assert history.recover_minutes(data,NOW,902,invalid) is data
+    assert history.recover_minutes(data,NOW,905,ticks) is data

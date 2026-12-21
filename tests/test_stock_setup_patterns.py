@@ -500,6 +500,15 @@ def test_midday_breakout_inside_opening_range(patterns, monkeypatch, sign):
     costly = dict(DEFAULT_COSTS, slippage_ticks=10)
     assert not patterns['build_trade_plan'](row, direction, True, result, costly)['valid']
     assert not evaluate(dict(row, _daytrade_guard_reason='盤整'), direction)['eligible']
+    opening = dict(row, _daytrade_phase='開盤形成中', _daytrade_early_low=74,
+                   _daytrade_early_high=86, _daytrade_data_time='2026/12/17 09:11:39')
+    early = evaluate(opening, direction)
+    assert early['eligible'] and early['stock_setup']['entry'] == 80
+    assert patterns['build_trade_plan'](opening, direction, True, early, DEFAULT_COSTS)['valid']
+    for invalid in [dict(_daytrade_recent_volume_ratio=None), dict(_daytrade_early_high=None),
+                    dict(_daytrade_guard_ready=False), dict(_data_stale=True),
+                    dict(_daytrade_data_time='2026/12/17 09:04:59')]:
+        assert not evaluate({**opening, **invalid}, direction)['eligible']
     # Without a held pullback only the stronger volume path is allowed.
     unheld = dict(row, **({'_daytrade_second_low': 78.7} if sign == 1 else {'_daytrade_second_high': 81.3}))
     assert not evaluate(unheld, direction)['eligible']
