@@ -1,5 +1,12 @@
 # Stock-app 專案狀態
 
+## 2026-12-22 股票盤中缺資料修復（P0+P1，待合併／待部署／待驗收）
+
+- 功能程式 `ca781c7`（分支 `feat/intraday-data-p0p1`），基準 `main` `20e3fcd`；已保留回退分支 `backup/pre-intraday-p0p1`（`20e3fcd`）。未更動策略進場門檻、歷史交易或 Google Sheet 架構。
+- **P0**：新增獨立每分鐘股票成交累加器 `stock_minute_bars`（不受 `model_tick_buffers` 啟動時機與 4096 上限限制，走 `aliases`）；區分無成交靜止分鐘與真缺棒（依總量守恆、累加器或券商補抓確認，不補造零量棒，健康分 K 近五分量比允許靜止分鐘計 0）；自癒過期當下分鐘疊加造成的 `核對累積量` 異常。
+- **P1**：拆開股票／期貨分 K 背景池；依交易日曆初始回溯 4 個交易日；09:15 切換 `formed` 沿用歷史比較日只抓當日；09:00–09:02 空回傳退避 15 秒；過濾 `snapshot_seed`；允許 `-2s..30s` 時鐘微偏；09:00–09:15 快照後備支援晚開盤標的；連線正常但逾 30 秒無新成交另標 `待新成交`（仍阻擋新進場）。
+- 驗證：`py_compile` 與 Ruff（`E9,F63,F7,F82`）通過；定向測試 `tests/test_stock_history.py` + `tests/test_stock_auction_reference.py` 共 55 項通過（含新增 7 項 P0+P1 行為測試與 Streamlit AppTest）。全套 `pytest -n auto` 1,066/1,068 通過，2 項既有平行高負載逾時的 `test_slow_cloud_does_not_block_ordered_local_evidence_or_retry` 單獨重跑全數通過（共 1,068 項驗證通過）。尚未合併至 `main`，正式站執行版本及盤中實盤待驗收。
+
 ## 2026-12-21 股票漲跌停五檔與復撮參考
 
 - 程式 adf79f8，基準 main 2af8950。股期戰略室的股票當沖主表與獨立分析共用 Quote v1，以同筆五檔核對漲跌停市價鎖單，區分疑緩撮試撮漲跌停與末筆價。復撮回測點位僅供參考，試撮及純委託簿更新不算新成交。
@@ -23,18 +30,18 @@
 - 正式 HTTP 回應合計 156,472,461 bytes／73.48 秒 → 4,316,258 bytes／34.51 秒（含本機入庫 34.75 秒）。未異動僅索引 1,444 bytes。另查 11/11 仍約 21.52 MB／28.28 秒，保留舊有進場證據。正式 2,007 筆非事件欄位與備份一致，另抽驗 6 筆封存原始事件。
 - 舊常駐程序轉換首次對照歷史 460.8 秒，確認排隊與待同步歸零才重啟。正式站新程序首次 41.9 秒，例行 9.7 秒，待同步 0。Chrome 今天切至下個開盤日約 1.12 秒顯示 98 筆。單次樣本，無保證上限。待下次開盤新交易寫入、跨裝置併發與長時間負載確認。
 
-最後來源核對：2026-12-21（Asia/Taipei）。功能發布與執行版本各自以 GitHub 和 Streamlit 實際狀態為準。
+最後來源核對：2026-12-22（Asia/Taipei）。功能發布與執行版本各自以 GitHub 和 Streamlit 實際狀態為準。
 
 | 欄位 | 已核對內容 |
 | --- | --- |
 | 專案識別 | stock-app |
 | 主要倉庫 | TsunaXX/Stock-app |
 | 備份倉庫 | XTsunaX/Stock-app；本檔不代表備份已完成最新同步 |
-| 開發分支 | main |
-| 最近功能程式基準 | adf79f8（PR #188 合併至 main 3104b51） |
+| 開發分支 | `feat/intraday-data-p0p1`（目標合併 `main`；回退分支 `backup/pre-intraday-p0p1` @ `20e3fcd`） |
+| 最近功能程式基準 | `main`：adf79f8（PR #188 合併至 main 3104b51）；`feat/intraday-data-p0p1`：ca781c7（待合併） |
 | 正式 Release | 本次未建立 Release |
-| 正式部署版本 | 新版程序未核對。前次 [PR #185](https://github.com/TsunaXX/Stock-app/pull/185) 2026-12-20 12:13:02 合併。Apps Script 第 21 版 12:09 部署，12:11:15 分日完成。Streamlit 12:13:06 更新，12:22:36 啟動，12:24:24 例行同步驗收。程序 SHA 未直接核對。 |
-| 電腦本機版本／未提交修改 | main 3104b51，未納入附件與本機快取。 |
+| 正式部署版本 | 未知／未核對。前次既有紀錄：[PR #185](https://github.com/TsunaXX/Stock-app/pull/185) 2026-12-20 12:13:02 合併，Apps Script 第 21 版 12:09 部署，Streamlit 12:13:06 更新。 |
+| 電腦本機版本／未提交修改 | 未知／未核對（此次於遠端開發環境分支 `feat/intraday-data-p0p1` 執行） |
 
 ## 當前結果
 

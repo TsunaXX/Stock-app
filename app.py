@@ -310,6 +310,17 @@ def _stream_payload(api, payload, security_type):
                 return  # Indicative prices never enter regular quotes or model evidence.
         if close is not None and close > 0 and getattr(payload, 'datetime', None) is not None:
             state['last_stream_activity'] = time.monotonic()
+            if (security_type == 'STK' and not getattr(payload, 'simtrade', False)
+                    and not getattr(payload, 'intraday_odd', False)
+                    and (values.get('volume') or 0) > 0 and (values.get('total_volume') or 0) > 0):
+                import stock_history as _stock_history
+                recorder = getattr(_stock_history, 'record_minute_trade', None)
+                if callable(recorder):
+                    stream_id = f"{id(api)}:{state.get('model_stream_epoch', 0)}"
+                    recorder(
+                        state.setdefault('stock_minute_bars', {}), code, updated_at,
+                        close, values['volume'], values['total_volume'], stream_id=stream_id,
+                    )
         previous = state['quotes'].get(code, {})
         if security_type == 'STK' and previous.get('updated_at') and previous['updated_at'].date() != updated_at.date():
             previous = {}
@@ -769,12 +780,12 @@ def clear_market_stream(api):
     registry, registry_lock = get_market_stream_registry()
     with registry_lock:
         state = registry.get(id(api))
-    workers, pool = [], None
+    workers, pools = [], []
     if state is not None:
         with state['lock']:
             state['retired'] = True
             workers = list(state.get('intraday_background_workers', ()))
-            pool = state.get('strategy_history_pool')
+            pools = [p for p in (state.get('strategy_history_pool'), state.get('strategy_futures_history_pool')) if p is not None]
     try:
         retired_ref = weakref.ref(api)
     except TypeError:
@@ -788,7 +799,7 @@ def clear_market_stream(api):
             registry.pop(key, None)
     for worker in workers:
         worker.close()
-    if pool is not None:
+    for pool in pools:
         pool.shutdown(wait=False, cancel_futures=True)
 
 
@@ -20830,7 +20841,7 @@ def calculate_daytrade_metrics(intraday_df, live_snapshot=None, now_tw=None, int
             if data.empty or data.attrs.get('stock_health') != '' or 'Open' not in data:
                 return None
             live = data[data.index.date == current.date()]
-            if (live.empty or live.index[0].time() != dt_time(9) or live.Volume.sum() != current_volume
+            if (live.empty or live.index[0].time() < dt_time(9) or live.Volume.sum() != current_volume
                     or live.index[-1] > pd.Timestamp(current).tz_localize(None)):
                 return None
             if not open_price or open_price <= 0:
@@ -20903,6 +20914,7 @@ def calculate_daytrade_metrics(intraday_df, live_snapshot=None, now_tw=None, int
     comparison_days = days.unique()[-3:] if compare_local and len(days) else []
     if sessions and compare_local:
         comparison_days = [pd.Timestamp(day) for day in sessions] + [latest_day]
+    verified_healthy = (not data.empty and data.attrs.get('stock_health') == '')
     if not data.empty:
         for trading_day, frame in data.groupby(days):
             if sessions and trading_day != latest_day and trading_day.date() not in sessions:
@@ -20912,7 +20924,8 @@ def calculate_daytrade_metrics(intraday_df, live_snapshot=None, now_tw=None, int
                 if frame.index.tz is not None:
                     end = end.tz_localize(frame.index.tz)
                 window = frame.loc[(frame.index >= end - timedelta(minutes=5)) & (frame.index < end), 'Volume']
-                if len(window) == 5 and window.index.equals(pd.date_range(end=end - timedelta(minutes=1), periods=5, freq='min')) and (window >= 0).all():
+                contiguous = (len(window) == 5 and window.index.equals(pd.date_range(end=end - timedelta(minutes=1), periods=5, freq='min')))
+                if (contiguous or verified_healthy) and (window >= 0).all():
                     recent_volumes[trading_day] = float(window.sum())
 
             if trading_day == latest_day:
@@ -23480,7 +23493,7 @@ def render_stock_preopen_reference(rows, room, now, expected_day, direction_choi
         pending = plans.isin(['', '—', '觀望', '等待']) | plans.str.startswith(('觀望｜', '等待｜'))
         pending &= ~plans.str.contains('停 |進 |失效|不追價|取消|漲跌停價尚未確認')
         if now.time() >= dt_time(9, 15):
-            pending &= rows['_daytrade_health'].isin(['補齊中', '缺資料'])
+            pending &= rows['_daytrade_health'].isin(['補齊中', '缺資料', '待新成交'])
         if '盤中觸發' in rows:
             pending &= ~rows['盤中觸發'].astype(str).str.startswith('不交易')
         if '訊號狀態' in rows:
@@ -23538,7 +23551,7 @@ def render_stock_preopen_reference(rows, room, now, expected_day, direction_choi
             live_side = str(row.get('建議方向', ''))
             if ('空' if side == '多頭' else '多') in live_side:
                 continue
-            gap = row.get('_daytrade_health') in ('補齊中', '缺資料')
+            gap = row.get('_daytrade_health') in ('補齊中', '缺資料', '待新成交')
             price = _safe_number(row.get('收盤價' if gap else '_daytrade_close'))
             stop, target_price = diagnostic['停損價'], diagnostic['目標價']
             if price and not min(stop, target_price) < price < max(stop, target_price):
@@ -23579,7 +23592,7 @@ def apply_opening_reference(rows, stock, mode, direction_choice='系統自動', 
     now = datetime.now(pytz.timezone('Asia/Taipei'))
     if stock:
         if model_market_open({'市場': '股票'}, now):
-            gaps = '_daytrade_health' in rows and rows['_daytrade_health'].isin(['補齊中', '缺資料']).any()
+            gaps = '_daytrade_health' in rows and rows['_daytrade_health'].isin(['補齊中', '缺資料', '待新成交']).any()
             if (mode == '當沖' and room is not None and dt_time(9) <= now.time() < dt_time(13, 25)
                     and (now.time() < dt_time(9, 15) or gaps)):
                 expected_day = latest_completed_stock_trading_date(now).strftime('%Y/%m/%d')
@@ -23691,7 +23704,7 @@ def display_trade_plan_levels(rows, column, hints=False):
             if column == '進出場預判' and row.get('_預判階段') == 'reference':
                 rows.at[i, '_提示狀態'] = rows.at[i, '_提示摘要'] = ''
                 continue
-            if (column == '進出場預判' and str(row.get('_daytrade_health')) in ('補齊中', '缺資料')
+            if (column == '進出場預判' and str(row.get('_daytrade_health')) in ('補齊中', '缺資料', '待新成交')
                     and row.get('_預判階段') not in ('holding', 'reference')
                     and not any(word in plan for word in ('已進場', '已出場', '取消進場', '已收盤', '失效', '不追價'))):
                 note = row.get('_quote_note')
@@ -25205,14 +25218,22 @@ def get_strategy_intraday_history(api, contract, asset='stock', wait=False, copy
     )
     key = (str(contract.code), asset, now_tw.date(), phase)
 
-    def fetch_history(start=None, end=None):
+    def fetch_history(start=None, end=None, carry_from=None):
         # Seeds and limited repairs share the same per-login worker pool.
         time.sleep(max(API_REQUEST_GAP_SECONDS, 0.5))
         with state['lock']:
             if (state.get('connection_down') or state.get('auth_error') or state.get('retired')
                     or state.get('model_stream_epoch', 0) != epoch):
                 return pd.DataFrame()
-        lookback = 5 if asset == 'stock' else 60
+        if asset == 'stock':
+            try:
+                import stock_history as _stock_history
+                lookback_fn = getattr(_stock_history, 'stock_lookback_days', None)
+                lookback = lookback_fn(now_tw.date(), is_market_closed_func) if callable(lookback_fn) else 5
+            except Exception:
+                lookback = 5
+        else:
+            lookback = 60
         frames = []
         first = start or now_tw.date() - timedelta(days=lookback)
         end = end or now_tw.date()
@@ -25227,7 +25248,7 @@ def get_strategy_intraday_history(api, contract, asset='stock', wait=False, copy
                 data = pd.DataFrame({**raw})
                 data['ts'] = pd.to_datetime(data['ts'])
                 if data['ts'].dt.tz is not None:
-                    data['ts'] = data['ts'].dt.tz_convert('Asia/Taipei').dt.tz_localize(None)
+                    data['ts'] = data['ts'].dt.tz_convert('Asia/Taipei').tz_localize(None)
                 frames.append(data.set_index('ts'))
             first = last + timedelta(days=1)
             if first <= end:
@@ -25236,7 +25257,10 @@ def get_strategy_intraday_history(api, contract, asset='stock', wait=False, copy
         result = result.loc[~result.index.duplicated(keep='last')]
         if asset == 'stock':
             from stock_history import stock_bars
-            return stock_bars(result)
+            result = stock_bars(result)
+            if carry_from is not None and not carry_from.empty:
+                result = pd.concat([carry_from, result]).sort_index(kind='stable')
+                result = result.loc[~result.index.duplicated(keep='last')]
         return result
 
     with state['lock']:
@@ -25257,18 +25281,34 @@ def get_strategy_intraday_history(api, contract, asset='stock', wait=False, copy
             histories.pop(key)
             entry = None
         if entry is None:
-            pool = state.setdefault('strategy_history_pool', None)
+            pool_key = 'strategy_history_pool' if asset == 'stock' else 'strategy_futures_history_pool'
+            pool = state.setdefault(pool_key, None)
             if pool is None:
-                pool = state['strategy_history_pool'] = ThreadPoolExecutor(max_workers=ANALYSIS_MAX_WORKERS)
+                workers = ANALYSIS_MAX_WORKERS if asset == 'stock' else 1
+                pool = state[pool_key] = ThreadPoolExecutor(max_workers=workers)
             # Keep pending jobs bounded as well as completed history.
             for old in list(histories):
                 if old[2] != now_tw.date() and histories[old]['future'].done():
                     histories.pop(old)
             if len(histories) >= 180:
                 return pd.DataFrame()
+            carry_from = None
+            if asset == 'stock' and phase == 'formed':
+                warm_entry = histories.get((key[0], asset, key[2], 'opening'))
+                if (warm_entry and warm_entry.get('epoch') == epoch and warm_entry.get('data') is not None
+                        and not warm_entry['data'].empty and not warm_entry.get('failed') and 'mutex' in warm_entry):
+                    warm_prior = warm_entry['data']
+                    prior_days = warm_prior.loc[warm_prior.index.date < now_tw.date()]
+                    if len(prior_days.index.normalize().unique()) >= 2:
+                        carry_from = prior_days.copy()
+            if carry_from is not None:
+                seed_fn = lambda: fetch_history(start=now_tw.date(), end=now_tw.date(), carry_from=carry_from)
+            else:
+                seed_fn = fetch_history
             entry = histories[key] = {
-                'future': pool.submit(fetch_history), 'data': None,
+                'future': pool.submit(seed_fn), 'data': None,
                 'mutex': threading.Lock(), 'epoch': state.get('model_stream_epoch', 0),
+                'pool_key': pool_key,
             }
         future = entry['future']
         if asset == 'stock' and phase == 'formed' and not wait and not future.done():
@@ -25303,27 +25343,41 @@ def get_strategy_intraday_history(api, contract, asset='stock', wait=False, copy
         return pending
     if entry['data'].empty:
         entry['failed'] = True
-        entry.setdefault('retry_after', time.monotonic() + 60)
+        empty_backoff = 15 if (asset == 'stock' and dt_time(9, 0) <= now_tw.time() < dt_time(9, 2)) else 60
+        entry.setdefault('retry_after', time.monotonic() + empty_backoff)
     with state['lock']:
         if state.get('connection_down') or state.get('auth_error') or state.get('retired') or entry['epoch'] != state.get('model_stream_epoch', 0):
             return pd.DataFrame()
     quote = _stream_quote_for_contract(api, contract)
+    if asset == 'stock' and quote is not None and getattr(quote, 'source', None) == 'snapshot_seed':
+        quote = None
     if asset == 'stock' and not entry['data'].empty and quote is not None:
-        from stock_history import update
+        import stock_history as _stock_history
+        update = _stock_history.update
+        acc_snapshot_fn = getattr(_stock_history, 'snapshot_minute_accumulator', None)
+        canonical_code = state.get('aliases', {}).get(str(contract.code), str(contract.code))
 
         def tick_snapshot():
             with state['lock']:
-                return tuple(state.get('model_tick_buffers', {}).get(str(contract.code), ()))
+                return tuple(state.get('model_tick_buffers', {}).get(canonical_code, ()))
+
+        def minute_snapshot():
+            if not callable(acc_snapshot_fn):
+                return None
+            with state['lock']:
+                return acc_snapshot_fn(state.get('stock_minute_bars', {}).get(canonical_code))
 
         def report_repair(exc):
             report_shioaji_stream_failure(api, exc)
             _remember_stream_error(state, f'補分 K {contract.code}: {exc}')
 
+        pool = state.get(entry.get('pool_key', 'strategy_history_pool')) or state['strategy_history_pool']
         with entry['mutex']:
             now_tw = datetime.now(pytz.timezone('Asia/Taipei'))
+            extra = {'minute_snapshot': minute_snapshot} if callable(acc_snapshot_fn) else {}
             data = update(entry, quote, now_tw, lambda day: is_market_closed_func(day),
-                          state['strategy_history_pool'], fetch_history, merge_stream_quote_into_intraday,
-                          time.monotonic(), report_repair, tick_snapshot)
+                          pool, fetch_history, merge_stream_quote_into_intraday,
+                          time.monotonic(), report_repair, tick_snapshot, **extra)
             with state['lock']:
                 if (histories.get(key) is not entry or entry['epoch'] != state.get('model_stream_epoch', 0)
                         or state.get('connection_down') or state.get('auth_error') or state.get('retired')):
@@ -25351,7 +25405,7 @@ def fresh_strategy_stream_quote(quote, now_tw=None):
     except (TypeError, ValueError):
         return False
     age = (now_tw.replace(tzinfo=None) - _stream_datetime(getattr(quote, 'updated_at', None))).total_seconds()
-    return 0 <= age <= 30
+    return -2 <= age <= 30
 
 
 def refresh_daytrade_metrics_for_codes(stock_data, sj_logged_in=False, sj_api=None,
@@ -25392,6 +25446,14 @@ def refresh_daytrade_metrics_for_codes(stock_data, sj_logged_in=False, sj_api=No
     if stream_only:
         snapshot_map = {code: quote for code, quote in snapshot_map.items()
                         if fresh_strategy_stream_quote(quote, now_tw)}
+    connection_ok = True
+    state_getter = globals().get('_stream_state')
+    if callable(state_getter):
+        try:
+            _st = state_getter(sj_api)
+            connection_ok = not any(_st.get(k) for k in ('connection_down', 'auth_error', 'retired'))
+        except Exception:
+            connection_ok = True
 
     def fetch_metrics(code):
         try:
@@ -25408,7 +25470,17 @@ def refresh_daytrade_metrics_for_codes(stock_data, sj_logged_in=False, sj_api=No
                 return result
 
             if snapshot is None and (stream_only or active):
-                return code, unavailable('缺資料') if active else None
+                if not active:
+                    return code, None
+                seen = observed.get(code)
+                seen_time = getattr(seen, 'updated_at', None)
+                quiet_stream = (
+                    connection_ok and seen is not None
+                    and getattr(seen, 'source', None) == 'stream'
+                    and seen_time is not None
+                    and _stream_datetime(seen_time).date() == now_tw.date()
+                )
+                return code, unavailable('待新成交' if quiet_stream else '缺資料')
             health = intraday_df.attrs.get('stock_health', '')
             if active and not intraday_df.empty and 'stock_health' not in intraday_df.attrs:
                 health = '缺資料'
@@ -27058,11 +27130,11 @@ def render_stock_auction_prices(rows, room, mode=None, direction_choice='系統�
                 if item or code in quiet:
                     notes[index] += f"｜末筆 {limit_frames[code][0]['updated_at']:%H:%M:%S}"
             health = str(row.get('_daytrade_health'))
-            if (mode == '當沖' and '進出場預判' in display and health not in ('缺資料', '補齊中')
+            if (mode == '當沖' and '進出場預判' in display and health not in ('缺資料', '補齊中', '待新成交')
                     and str(row.get('盤中觸發', '')).startswith('資料不足')):
                 health = '缺資料'
                 display.at[index, '_daytrade_health'] = health
-            gap = health in ('缺資料', '補齊中')
+            gap = health in ('缺資料', '補齊中', '待新成交')
             blocked = (str(row.get('盤中觸發')).startswith('不交易') or str(row.get('風險')).startswith('🚫')
                        or str(row.get('訊號狀態')).startswith('⛔'))
             upcoming = '下個開盤日處置' in str(row.get('風險'))

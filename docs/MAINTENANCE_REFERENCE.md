@@ -1,5 +1,13 @@
 # 股期戰略室維護參考
 
+## 股票盤中缺資料修復 P0+P1（2026-12-22）
+
+- P0 靜止分鐘與累加器：`_stream_payload` 對有效整股成交同步寫入獨立輕量每分鐘累加器 `state['stock_minute_bars']`（不依賴 `model_tick_buffers` 與 `maxlen=4096`，且走 `aliases`），供 `stock_history.recover_from_minutes` 補齊有成交之缺棒並記錄無斷層的靜止分鐘，不補造零量棒。今日已完成分 K 總量等於報價 `total_volume`（或累加器收支相符、或券商補抓回傳確認無該分鐘）時不再誤判 `缺今日分K`；歷史比較日補抓回傳非空且量正時納入確認靜止日。已確認健康的分 K 在計算近五分量比時允許靜止分鐘貢獻 0 量，未驗證缺棒維持嚴格連續檢查。
+- P0 累積量自癒：當下未收盤分鐘的舊 overlay 造成今日累積量超標時，自動移除該過期分鐘棒並清除 `_stream_cumulative_volume` 重新對帳；今日補抓回傳時以券商完成棒取代 `until` 前區間並清掉膨脹的過期疊加棒。
+- P1 排程與狀態分離：股票與期貨分 K 改用獨立背景池（`strategy_history_pool`／`strategy_futures_history_pool`，登出退休一併關閉）；股票初始回溯依交易日曆抓足 4 個交易日（至少 5 日曆日）；09:15 切換 `formed` 時延用 `opening` 已載入的歷史比較日、僅重抓當日；09:00–09:02 空回傳退避改為 15 秒；`get_strategy_intraday_history` 忽略 `snapshot_seed`；`fresh_strategy_stream_quote` 與 `stock_history.update` 允許最多 2 秒負時鐘偏移（`-2s..30s`）；09:00–09:15 快照後備允許 09:00 後首筆成交的已驗證健康標的。
+- P1 靜止標的狀態：連線正常且已有當日串流成交、僅逾 30 秒無新成交時，`_daytrade_health` 標為 `待新成交`（仍阻擋新進場許可與提醒，不與斷線／缺棒混用）。
+- 測試見 `tests/test_stock_history.py`、`tests/test_stock_auction_reference.py`。回退基準 `20e3fcd`（備份分支 `backup/pre-intraday-p0p1`），不變動既有交易與策略門檻。
+
 ## 股票漲跌停與復撮參考（2026-12-21）
 
 - 股票主表與獨立分析自動更新採原 Quote v1，沒有新訂閱。09:00 至 13:25 前須已收到當日整股成交，末筆到當日漲／跌停且 30 秒內同一份完整五檔有同側首價零、量正、對側無量，才顯示市價鎖單。僅代表揭示當下，無法保證持續。五檔過期只標末筆。斷線清除五檔與試撮。
