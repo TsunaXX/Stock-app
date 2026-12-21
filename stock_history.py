@@ -12,6 +12,7 @@ HELP = ("補齊中＝背景補抓分 K；待新成交＝訂閱正常但逾30秒�
 _BLOCKING_HEALTH = frozenset(("補齊中", "缺資料", "待新成交"))
 _MAX_ACCUMULATOR_CODES = 200
 _CLOCK_SKEW_SECONDS = 2.0
+DIAGNOSTICS_V1 = True
 
 
 def prior_sessions(day, closed, count=2):
@@ -73,7 +74,7 @@ def record_minute_trade(store, code, updated_at, price, volume, total_volume, st
             "last_total": total_f,
             "last_time": ts,
             "contiguous_from_open": (vol_f == total_f),
-            "gap_minutes": set(),
+            "gap_minutes": set() if vol_f == total_f else {bucket},
             "has_gap": (vol_f != total_f),
         }
         store[code] = acc
@@ -135,6 +136,16 @@ def stock_bars(frame):
     return bars.between_time("09:00", "13:30", inclusive="left")
 
 
+def _day_recent_volume_positive(frame, day, minute):
+    minutes = int((minute - (minute.normalize() + pd.Timedelta(hours=9))).total_seconds() // 60)
+    if minutes < 5:
+        return True
+    first = pd.Timestamp(day) + pd.Timedelta(hours=9)
+    end = first + pd.Timedelta(minutes=minutes)
+    window = frame.loc[(frame.index >= end - pd.Timedelta(minutes=5)) & (frame.index < end), "Volume"]
+    return not window.empty and float(window.sum()) > 0
+
+
 def audit(frame, minute, previous, total):
     """Check completed minutes only. Never invent a bar for a quiet minute."""
     start = minute.normalize() + pd.Timedelta(hours=9)
@@ -149,7 +160,9 @@ def audit(frame, minute, previous, total):
             issues[day] = ('開盤' if absent[0] < first + pd.Timedelta(minutes=15)
                            else '近五分' if absent[-1] >= first + pd.Timedelta(minutes=minutes-5)
                            else '分 K')
-        elif day != minute.date() and size and frame.loc[expected, "Volume"].sum() <= 0:
+        elif day != minute.date() and size and (
+                frame.loc[expected, "Volume"].sum() <= 0
+                or not _day_recent_volume_positive(frame, day, minute)):
             issues[day] = '比較量'
     if total is not None and frame.loc[start:minute, "Volume"].sum() > total:
         issues[minute.date()] = '累積量'
@@ -171,7 +184,7 @@ def _day_has_usable_volume(frame, day, minute):
         return False
     end = first + pd.Timedelta(minutes=size - 1)
     window = frame.loc[(frame.index >= first) & (frame.index <= end), "Volume"]
-    return not window.empty and float(window.sum()) > 0
+    return not window.empty and float(window.sum()) > 0 and _day_recent_volume_positive(frame, day, minute)
 
 
 def comparison_sessions(data, minute, previous, issues, closed, quiet_days=()):
@@ -229,6 +242,58 @@ def merge_repair(current, patch, until, replace_today=False):
     return merged
 
 
+def finalize_completed_minutes(data, minute, acc, total):
+    """Update existing completed bars with exact gap-free OHLCV from the minute accumulator on rollover."""
+    if not acc or acc.get("day") != minute.date():
+        return data
+    acc_last_time = acc.get("last_time")
+    if acc_last_time is None or acc_last_time < minute:
+        return data
+    start = minute.normalize() + pd.Timedelta(hours=9)
+    bars = acc.get("bars") or {}
+    gaps = acc.get("gap_minutes") or frozenset()
+    updates = {}
+    for bucket, bar in bars.items():
+        if not (start <= bucket < minute) or bucket in gaps or bucket not in data.index:
+            continue
+        bar_f = [float(x) for x in bar]
+        existing = [float(data.at[bucket, col]) for col in FIELDS]
+        if any(not isfinite(a) or abs(a - b) > 1e-9 for a, b in zip(existing, bar_f)):
+            updates[bucket] = bar_f
+    if not updates:
+        return data
+    patch = pd.DataFrame.from_dict(updates, orient="index", columns=FIELDS).sort_index()
+    candidate = merge_repair(data, patch, minute)
+    if total is not None:
+        completed_sum = float(candidate.loc[(candidate.index >= start) & (candidate.index < minute), "Volume"].sum())
+        if completed_sum > total:
+            return data
+    return candidate
+
+
+def _tail_conservation(completed_sum, minute, source, total, acc):
+    """Verify exact volume conservation for Case A (same quote) or Case B (newer accumulator)."""
+    bars = acc.get("bars") or {}
+    gaps = acc.get("gap_minutes") or frozenset()
+    acc_last_time = acc.get("last_time")
+    acc_last_total = acc.get("last_total")
+    if acc_last_time == source and acc_last_total == total:
+        if minute in gaps:
+            return False
+        live_bar = bars.get(minute)
+        live_vol = float(live_bar[4]) if live_bar else 0.0
+        return completed_sum + live_vol == float(total)
+    if (acc_last_time is not None and acc_last_time > source
+            and acc_last_total is not None and float(acc_last_total) >= float(total)):
+        last_min = acc_last_time.floor("min")
+        tail_minutes = pd.date_range(minute, last_min, freq="min")
+        if any(m in gaps for m in tail_minutes):
+            return False
+        tail_vol = sum(float(v[4]) for m, v in bars.items() if minute <= m <= last_min)
+        return completed_sum + tail_vol == float(acc_last_total)
+    return False
+
+
 def recover_from_minutes(data, source, total, acc):
     """Fill missing completed minutes from the stream accumulator without aborting on quiet minutes."""
     if not acc or total is None:
@@ -259,20 +324,11 @@ def recover_from_minutes(data, source, total, acc):
         patch = pd.DataFrame.from_dict(rows, orient="index", columns=FIELDS).sort_index()
         candidate = merge_repair(data, patch, minute)
     completed_sum = float(candidate.loc[(candidate.index >= start) & (candidate.index < minute), "Volume"].sum())
-    live_bar = bars.get(minute)
-    # Conservation check: completed bars plus current unfinished minute must not exceed total,
-    # and if accumulator matches this quote's total they must match exactly.
     if completed_sum > total:
         return data, set()
-    if acc.get("last_time") == source and acc.get("last_total") == total:
-        live_vol = float(live_bar[4]) if live_bar else 0.0
-        if completed_sum + live_vol != total:
-            return data, set()
+    if _tail_conservation(completed_sum, minute, source, total, acc):
         quiet.update(bucket for bucket in missing if bucket not in bars and bucket not in gaps)
         return candidate, quiet
-    # If newer ticks arrived after `quote`, only apply patches when no gap overlaps the patched minutes.
-    if rows and not any(bucket in gaps for bucket in rows):
-        return candidate, set()
     return data, set()
 
 
@@ -328,20 +384,37 @@ def _quiet_proof_for_today(data, minute, total, acc, confirmed_quiet):
     if total is not None and completed_sum == total:
         # Zero unaccounted volume across the entire session so far.
         return True
-    if acc and acc.get("day") == minute.date() and acc.get("last_total") == total and total is not None:
-        live_bar = (acc.get("bars") or {}).get(minute)
-        live_vol = float(live_bar[4]) if live_bar else 0.0
+    if acc and acc.get("day") == minute.date() and total is not None:
         gaps = acc.get("gap_minutes") or frozenset()
-        if completed_sum + live_vol == total and not any(bucket in gaps for bucket in absent):
-            return True
+        if not any(bucket in gaps for bucket in absent):
+            acc_last_time = acc.get("last_time")
+            acc_last_total = acc.get("last_total")
+            if acc_last_total == total and minute not in gaps:
+                live_bar = (acc.get("bars") or {}).get(minute)
+                live_vol = float(live_bar[4]) if live_bar else 0.0
+                if completed_sum + live_vol == total:
+                    return True
+            elif (acc_last_time is not None and acc_last_time >= minute
+                  and acc_last_total is not None and float(acc_last_total) >= float(total)):
+                last_min = acc_last_time.floor("min")
+                tail_minutes = pd.date_range(minute, last_min, freq="min")
+                if not any(bucket in gaps for bucket in tail_minutes):
+                    tail_vol = sum(float(v[4]) for m, v in (acc.get("bars") or {}).items()
+                                   if minute <= m <= last_min)
+                    if completed_sum + tail_vol == float(acc_last_total):
+                        return True
     if confirmed_quiet and all(bucket in confirmed_quiet for bucket in absent) and (total is None or completed_sum <= total):
         return True
     return False
 
 
 def update(entry, quote, now, closed, pool, fetch, overlay, monotonic, report,
-           tick_snapshot=None, minute_snapshot=None):
+           tick_snapshot=None, minute_snapshot=None, record_diag=None):
     """Called under this contract's lock. The history pool owns all network I/O."""
+    def _emit(event, **fields):
+        if callable(record_diag):
+            record_diag(event, **fields)
+
     data = entry["data"]
     stamp = pd.Timestamp(now).tz_localize(None)
     minute = stamp.floor("min")
@@ -377,6 +450,7 @@ def update(entry, quote, now, closed, pool, fetch, overlay, monotonic, report,
         entry.pop("repair")
         repair_dates = entry.pop("repair_dates", ())
         until = entry.get("until", minute)
+        wait_ms = max(0.0, (monotonic - entry.pop("repair_submitted_at", monotonic)) * 1000.0)
         try:
             patch = pending.result()
             had_today = minute.date() in repair_dates
@@ -388,24 +462,28 @@ def update(entry, quote, now, closed, pool, fetch, overlay, monotonic, report,
                     data = merge_repair(data, patch, until, replace_today=replace_today)
                     # Record authoritative broker-confirmed quiet minutes strictly before `until`.
                     if replace_today:
-                        confirmed = entry.setdefault("confirmed_quiet", set())
+                        confirmed = set(entry.get("confirmed_quiet") or ())
                         expected = pd.date_range(day_start, until, inclusive="left", freq="min")
                         patch_today = patch.loc[(patch.index >= day_start) & (patch.index < until)]
                         if not patch_today.empty:
                             confirmed.update(expected.difference(patch_today.index))
                             confirmed.difference_update(patch_today.index)
+                        entry["confirmed_quiet"] = frozenset(confirmed)
                     # Drop stale live overlay bar at/after `until` if it inflates volume above total.
                     if total is not None and float(data.loc[day_start:minute, "Volume"].sum()) > total:
                         data = data.loc[~((data.index >= until) & (data.index <= minute))].copy()
                         data.attrs.pop('_stream_cumulative_volume', None)
                 else:
                     data = merge_repair(data, patch, until)
-                    confirmed_days = entry.setdefault("confirmed_quiet_days", set())
+                    confirmed_days = set(entry.get("confirmed_quiet_days") or ())
                     for rday in repair_dates:
                         if rday != minute.date() and _day_has_usable_volume(patch, rday, minute):
                             confirmed_days.add(rday)
+                    entry["confirmed_quiet_days"] = frozenset(confirmed_days)
+            _emit("repair_done", ok=True, wait_ms=wait_ms)
         except Exception as exc:
             report(exc)
+            _emit("repair_done", ok=False, wait_ms=wait_ms)
         entry.pop("checked", None)
 
     acc = minute_snapshot() if minute_snapshot else None
@@ -422,8 +500,13 @@ def update(entry, quote, now, closed, pool, fetch, overlay, monotonic, report,
 
     # Check before overlay: never attribute earlier missing volume to the current minute.
     if entry.get("checked") != minute or entry.get("issues", {}).get(minute.date()) == "累積量":
+        if acc is not None:
+            finalized = finalize_completed_minutes(data, minute, acc, total)
+            if finalized is not data:
+                data = finalized
         issues = audit(data, minute, entry["previous"], total)
-        confirmed_quiet = entry.get("confirmed_quiet", set())
+        confirmed_quiet = entry.get("confirmed_quiet") or frozenset()
+        quiet_cleared = False
         if minute.date() in issues and issues[minute.date()] != "累積量":
             if tick_snapshot and entry.get('replay_minute') != minute:
                 entry['replay_minute'] = minute
@@ -434,20 +517,22 @@ def update(entry, quote, now, closed, pool, fetch, overlay, monotonic, report,
             if minute.date() in issues and issues[minute.date()] != "累積量" and acc is not None:
                 repaired, quiet_from_acc = recover_from_minutes(data, source, total, acc)
                 if quiet_from_acc:
-                    confirmed_quiet = entry.setdefault("confirmed_quiet", set())
-                    confirmed_quiet.update(quiet_from_acc)
+                    confirmed_quiet = frozenset(confirmed_quiet | quiet_from_acc)
+                    entry["confirmed_quiet"] = confirmed_quiet
                 if repaired is not data:
                     data = repaired
                     issues = audit(data, minute, entry['previous'], total)
+                    _emit("acc_recovery")
             if minute.date() in issues and issues[minute.date()] != "累積量":
                 if _quiet_proof_for_today(data, minute, total, acc, confirmed_quiet):
                     issues.pop(minute.date(), None)
                     data.attrs["quiet_today"] = True
+                    quiet_cleared = True
                 else:
                     data.attrs.pop("quiet_today", None)
         else:
             data.attrs.pop("quiet_today", None)
-        confirmed_quiet_days = entry.get("confirmed_quiet_days", set())
+        confirmed_quiet_days = entry.get("confirmed_quiet_days") or frozenset()
         selected = comparison_sessions(
             data, minute, entry["previous"], issues, closed, quiet_days=confirmed_quiet_days
         )
@@ -457,10 +542,15 @@ def update(entry, quote, now, closed, pool, fetch, overlay, monotonic, report,
             for day in list(issues):
                 if day != minute.date() and day in confirmed_quiet_days and _day_has_usable_volume(data, day, minute):
                     issues.pop(day, None)
+                    quiet_cleared = True
+        if quiet_cleared and entry.get("last_diag_quiet") != minute:
+            entry["last_diag_quiet"] = minute
+            _emit("quiet_confirmed")
         entry.update(checked=minute, issues=issues, selected=selected)
     data.attrs['comparison_sessions'] = entry['selected']
-    if entry.get("confirmed_quiet"):
-        data.attrs['quiet_today'] = bool(_today_absent(data, minute).isin(entry["confirmed_quiet"]).any())
+    confirmed_quiet_now = entry.get("confirmed_quiet") or frozenset()
+    if confirmed_quiet_now:
+        data.attrs['quiet_today'] = bool(_today_absent(data, minute).isin(confirmed_quiet_now).any())
     issues = entry["issues"]
     if minute.date() not in issues and total is not None:
         displayed = overlay(data, quote, "1m")
@@ -468,26 +558,46 @@ def update(entry, quote, now, closed, pool, fetch, overlay, monotonic, report,
             issues[minute.date()] = "累積量"
         else:
             data = displayed
-    if issues and "repair" not in entry and monotonic >= entry.get("retry", 0):
-        # At most two attempts for the same gap, four extra requests per cache epoch.
+    if not issues:
+        # Clear per-incident retry counts once healthy so a later distinct gap can repair.
+        entry.pop("attempts", None)
+    elif "repair" not in entry and monotonic >= entry.get("retry", 0):
+        # At most two attempts for the same gap incident; session cap bounds total broker requests.
         # Today's missing candles must not be starved by retries for baseline volume.
-        dates = [minute.date()] if minute.date() in issues else sorted(issues)
-        key = tuple((d, issues[d]) for d in dates)
+        has_today = minute.date() in issues
+        dates = [minute.date()] if has_today else sorted(issues)
+        if has_today and issues[minute.date()] != "累積量":
+            absent_today = _today_absent(data, minute)
+            first_gap = absent_today[0] if len(absent_today) else None
+            key = (minute.date(), issues[minute.date()], first_gap)
+        else:
+            key = tuple((d, issues[d]) for d in dates)
         attempts = entry.setdefault("attempts", {})
-        budget = 4 if minute.date() in issues else 2
-        if attempts.get(key, 0) < 2 and sum(attempts.values()) < budget:
+        session_repairs = entry.get("session_repairs", 0)
+        budget = 8 if has_today else 2
+        if attempts.get(key, 0) < 2 and session_repairs < budget:
             entry["until"] = minute
             entry["repair_dates"] = tuple(dates)
+            entry["repair_submitted_at"] = monotonic
             entry["repair"] = pool.submit(fetch, min(dates), max(dates))
             attempts[key] = attempts.get(key, 0) + 1
+            entry["session_repairs"] = session_repairs + 1
             entry["retry"] = monotonic + 60
+            _emit("repair_submitted")
     reason = ""
     if issues or total is None:
         reason = "補齊中" if "repair" in entry else "缺資料"
-    data.attrs["stock_issue"] = ('缺累積量' if total is None else
-                                 '核對累積量' if issues.get(minute.date()) == '累積量' else
-                                 '缺今日分K' if minute.date() in issues else
-                                 '缺比較量' if issues else '')
+    stock_issue = ('缺累積量' if total is None else
+                   '核對累積量' if issues.get(minute.date()) == '累積量' else
+                   '缺今日分K' if minute.date() in issues else
+                   '缺比較量' if issues else '')
+    if stock_issue:
+        if entry.get("last_diag_issue") != (minute, stock_issue):
+            entry["last_diag_issue"] = (minute, stock_issue)
+            _emit("issue", label=stock_issue)
+    else:
+        entry.pop("last_diag_issue", None)
+    data.attrs["stock_issue"] = stock_issue
     data.attrs["stock_health"] = reason
     return data
 

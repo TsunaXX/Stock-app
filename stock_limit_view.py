@@ -29,19 +29,19 @@ def limit_state(now, last, book, trial, top, bottom):
     stamp = last.get('updated_at')
     if not (time(9) <= now.time() < time(13, 25) and top and bottom and 0 < bottom < top
             and stamp and stamp.date() == now.date() and time(9) <= stamp.time()
-            and stamp <= now and last.get('source') == 'stream'
+            and (now - stamp).total_seconds() >= -2 and last.get('source') == 'stream'
             and (last.get('volume') or 0) > 0 and (last.get('close') or 0) > 0):
         return
     if trial:
         when = trial['time']
-        if not (stamp < when <= now and (now - when).total_seconds() <= 12):
+        if not (stamp < when and -2 <= (now - when).total_seconds() <= 12):
             return
         price = trial['price']
     else:
         if not book:
             return
         when = book['time']
-        if not (stamp <= when <= now and (now - when).total_seconds() <= 30):
+        if not (stamp <= when and -2 <= (now - when).total_seconds() <= 30):
             return
         price = last['close']
     if abs(price - top) < 1e-6:

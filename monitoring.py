@@ -64,6 +64,9 @@ def snapshot(state, worker, tracker, market_open, now=None):
                     if not last and quote.get('source') == 'stream':
                         last = quote.get('updated_at')
                     entries.append((code, sub.get('contract'), sub.get('status'), last))
+                raw_diag = state.get('stock_history_diagnostics')
+                diag = (dict(raw_diag, issues=dict(raw_diag.get('issues') or {}))
+                        if isinstance(raw_diag, dict) else None)
             finally:
                 state['lock'].release()
             failed, slow, quiet, opened = [], [], [], 0
@@ -81,9 +84,9 @@ def snapshot(state, worker, tracker, market_open, now=None):
                 dt = datetime.fromisoformat(last) if isinstance(last, str) else last
                 dt = dt.astimezone(now.tzinfo) if dt.tzinfo else dt.replace(tzinfo=now.tzinfo)
                 age = (now - dt).total_seconds()
-                if age >= 0 and (newest is None or dt > newest):
+                if age >= -2 and (newest is None or dt > newest):
                     newest = dt
-                if not 0 <= age <= 30:
+                if not -2 <= age <= 30:
                     slow.append(code)
             if down:
                 lines.append('🔴 行情中斷')
@@ -101,6 +104,25 @@ def snapshot(state, worker, tracker, market_open, now=None):
                 lines.append(f'最近行情 {newest:%H:%M:%S}')
             if groups:
                 lines.append('｜'.join(f'{k} {len(v)}' for k, v in sorted(groups.items()) if v))
+            if diag:
+                submitted = int(diag.get('repairs_submitted') or 0)
+                completed = int(diag.get('repairs_completed') or 0)
+                failed_rep = int(diag.get('repairs_failed') or 0)
+                acc_rec = int(diag.get('acc_recoveries') or 0)
+                quiet_ok = int(diag.get('quiet_confirmed') or 0)
+                issue_map = diag.get('issues') or {}
+                if submitted or acc_rec or quiet_ok or issue_map:
+                    part = f'分K診斷 補抓 {completed}/{submitted}'
+                    if failed_rep:
+                        part += f'(敗{failed_rep})'
+                    part += f'｜本機補 {acc_rec}｜靜止確認 {quiet_ok}'
+                    max_wait = float(diag.get('repair_wait_max_ms') or 0)
+                    if max_wait > 0:
+                        part += f'｜最長 {max_wait:.0f}ms'
+                    top_issues = sorted(issue_map.items(), key=lambda kv: (-kv[1], kv[0]))[:2]
+                    if top_issues:
+                        part += '｜' + '、'.join(f'{k} {v}' for k, v in top_issues)
+                    lines.append(part)
     issues = job_health(worker, clock)
     if issues:
         lines.append('🟠 ' + '、'.join(issues))

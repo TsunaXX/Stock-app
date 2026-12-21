@@ -1,5 +1,17 @@
 # 股期戰略室維護參考
 
+## 股票盤中稽核補強（2026-12-22）
+
+- 分 K 時區與累加器保護：修正 `fetch_history` 帶時區時間戳 `.dt.tz_localize(None)`；`record_minute_trade` 於盤中半途啟動（`vol != total`）時將首筆分鐘列入 `gap_minutes`；`recover_from_minutes` 與 `_quiet_proof_for_today` 移除未經守恆驗證的套用路徑，僅在同報價（Case A）或較新累加器且尾段無斷層並符合 `completed_sum + tail_vol == acc.last_total`（Case B）時通過。
+- 換分鐘定型：`stock_history.finalize_completed_minutes` 於跨分鐘時以累加器內無斷層之完整 OHLCV 更新已存在的剛收盤分鐘（涵蓋 `XX:XX:58–59` 尾秒成交）並清除 `_stream_cumulative_volume` 基準。
+- 快照備援保護：`_stream_store_snapshot` 另存 `state['snapshot_seeds']`，連線正常且已有當日 `source='stream'` 報價時不覆寫 `state['quotes']` 的時間與來源；`get_stream_quotes(..., snapshot_fallback=True)` 僅在快照累積量嚴格高於串流時為該次查詢回傳 `seed_quote`。
+- 時鐘偏移一致化：統一 `-2s..30s` 容忍範圍於 `calculate_daytrade_metrics`（含早盤後備與 `compare_local`）、`held_model_quotes`、`operation_model_samples`、`model_tracking_samples`、`monitoring.snapshot`、`stock_limit_view.limit_state` 與 `render_stock_auction_prices`。
+- 比較量與承接：比較日近 5 分鐘窗內量為 0 時標記 `比較量` 並優先改用較早完整日，無替代且比值缺漏時顯示 `缺比較量`；09:15 `opening`→`formed` 承接排除有未解前日缺口的暖機資料並繼承 `confirmed_quiet_days`／`confirmed_quiet`（改以不可變 `frozenset` 保存）。
+- 期貨夜盤跨午夜與資源清理：期貨快取鍵採交易日，避免 `23:59`→`00:00` 重抓 60 天，且覆蓋 `entry['mutex']`；`sync_strategy_stream_scope` 取消訂閱時一併清除 `stock_minute_bars`。
+- 補抓額度與診斷：當下健康時清除單事件 `attempts`（今日缺口全天上限 8 次、僅比較日上限 2 次）；透過 `DIAGNOSTICS_V1` 相容旗標收集 `stock_history_diagnostics`，`monitoring.snapshot` 僅在有活動時附加 `分K診斷` 摘要。
+- CI 覆蓋：`.github/workflows/ci.yml` 的 `ruff` 與 `py_compile` 擴大至全部根目錄 `*.py`。
+- 測試見 `tests/test_stock_history.py`（新增 10 組回歸測試）。回退基準仍保留 `backup/pre-intraday-p0p1`（`20e3fcd`），或僅回復至 PR #189 合併後 `82e8836`。
+
 ## 股票盤中缺資料修復 P0+P1（2026-12-22）
 
 - P0 靜止分鐘與累加器：`_stream_payload` 對有效整股成交同步寫入獨立輕量每分鐘累加器 `state['stock_minute_bars']`（不依賴 `model_tick_buffers` 與 `maxlen=4096`，且走 `aliases`），供 `stock_history.recover_from_minutes` 補齊有成交之缺棒並記錄無斷層的靜止分鐘，不補造零量棒。今日已完成分 K 總量等於報價 `total_volume`（或累加器收支相符、或券商補抓回傳確認無該分鐘）時不再誤判 `缺今日分K`；歷史比較日補抓回傳非空且量正時納入確認靜止日。已確認健康的分 K 在計算近五分量比時允許靜止分鐘貢獻 0 量，未驗證缺棒維持嚴格連續檢查。
