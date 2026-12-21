@@ -1,11 +1,11 @@
 # Stock-app 專案狀態
 
-## 2026-12-22 股票盤中缺資料修復（P0+P1，待合併／待部署／待驗收）
+## 2026-12-22 股票盤中缺資料修復（P0+P1）
 
-- 功能程式 `ca781c7`（分支 `feat/intraday-data-p0p1`），基準 `main` `20e3fcd`；已保留回退分支 `backup/pre-intraday-p0p1`（`20e3fcd`）。未更動策略進場門檻、歷史交易或 Google Sheet 架構。
+- 功能程式 `ca781c7`，基準 `main` `20e3fcd`；已保留回退分支 `backup/pre-intraday-p0p1`（`20e3fcd`）。未更動策略進場門檻、歷史交易或 Google Sheet 架構。
 - **P0**：新增獨立每分鐘股票成交累加器 `stock_minute_bars`（不受 `model_tick_buffers` 啟動時機與 4096 上限限制，走 `aliases`）；區分無成交靜止分鐘與真缺棒（依總量守恆、累加器或券商補抓確認，不補造零量棒，健康分 K 近五分量比允許靜止分鐘計 0）；自癒過期當下分鐘疊加造成的 `核對累積量` 異常。
 - **P1**：拆開股票／期貨分 K 背景池；依交易日曆初始回溯 4 個交易日；09:15 切換 `formed` 沿用歷史比較日只抓當日；09:00–09:02 空回傳退避 15 秒；過濾 `snapshot_seed`；允許 `-2s..30s` 時鐘微偏；09:00–09:15 快照後備支援晚開盤標的；連線正常但逾 30 秒無新成交另標 `待新成交`（仍阻擋新進場）。
-- 驗證：`py_compile` 與 Ruff（`E9,F63,F7,F82`）通過；定向測試 `tests/test_stock_history.py` + `tests/test_stock_auction_reference.py` 共 55 項通過（含新增 7 項 P0+P1 行為測試與 Streamlit AppTest）。全套 `pytest -n auto` 1,066/1,068 通過，2 項既有平行高負載逾時的 `test_slow_cloud_does_not_block_ordered_local_evidence_or_retry` 單獨重跑全數通過（共 1,068 項驗證通過）。尚未合併至 `main`，正式站執行版本及盤中實盤待驗收。
+- 驗證：`py_compile` 與 Ruff（`E9,F63,F7,F82`）通過；定向測試 `tests/test_stock_history.py` + `tests/test_stock_auction_reference.py` 共 55 項通過（含新增 7 項 P0+P1 行為測試與 Streamlit AppTest）。[PR #189](https://github.com/TsunaXX/Stock-app/pull/189) 於 2026-12-22 03:14:28（Asia/Taipei）合併至 `main` `af2f391`；[CI](https://github.com/TsunaXX/Stock-app/actions/runs/50876755952) Python 3.12、3.14 各 1,068 項全數通過。正式站執行版本及盤中實盤待驗收。
 
 ## 2026-12-21 股票漲跌停五檔與復撮參考
 
@@ -37,11 +37,11 @@
 | 專案識別 | stock-app |
 | 主要倉庫 | TsunaXX/Stock-app |
 | 備份倉庫 | XTsunaX/Stock-app；本檔不代表備份已完成最新同步 |
-| 開發分支 | `feat/intraday-data-p0p1`（目標合併 `main`；回退分支 `backup/pre-intraday-p0p1` @ `20e3fcd`） |
-| 最近功能程式基準 | `main`：adf79f8（PR #188 合併至 main 3104b51）；`feat/intraday-data-p0p1`：ca781c7（待合併） |
+| 開發分支 | `main`（回退分支 `backup/pre-intraday-p0p1` @ `20e3fcd`） |
+| 最近功能程式基準 | `ca781c7`（PR #189 合併至 `main` `af2f391`） |
 | 正式 Release | 本次未建立 Release |
 | 正式部署版本 | 未知／未核對。前次既有紀錄：[PR #185](https://github.com/TsunaXX/Stock-app/pull/185) 2026-12-20 12:13:02 合併，Apps Script 第 21 版 12:09 部署，Streamlit 12:13:06 更新。 |
-| 電腦本機版本／未提交修改 | 未知／未核對（此次於遠端開發環境分支 `feat/intraday-data-p0p1` 執行） |
+| 電腦本機版本／未提交修改 | 未知／未核對（此次已同步推送至 GitHub `main`） |
 
 ## 當前結果
 
