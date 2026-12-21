@@ -468,3 +468,409 @@ def test_verified_quiet_minute_in_metrics_and_late_open_fallback():
     assert early_metrics is not None and early_metrics['_daytrade_open'] == 100
     assert early_metrics['_daytrade_or_high'] == 102 and early_metrics['_daytrade_or_low'] == 99
     assert early_metrics['_daytrade_early_high'] is None
+
+
+def test_tz_aware_kbars_convert_without_type_error():
+    ns = load_app_symbols('get_strategy_intraday_history', '_stream_number', '_stream_datetime',
+                          'merge_stream_quote_into_intraday')
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.tz_localize(tz).to_pydatetime()
+    pool = Pool()
+    state = {'lock': threading.RLock(), 'strategy_history_pool': pool}
+    ns.update(datetime=Clock, time=SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda _: None),
+              _stream_state=lambda api: state, _stream_quote_for_contract=lambda *a: None,
+              API_REQUEST_GAP_SECONDS=0, ANALYSIS_MAX_WORKERS=2,
+              is_market_closed_func=lambda d: d.weekday() >= 5,
+              report_shioaji_stream_failure=lambda *a: None, _remember_stream_error=lambda *a: None)
+    class Raw(dict):
+        __getattr__ = dict.__getitem__
+    def kbars(contract, start, end):
+        frame = bars(TODAY, 5)
+        aware = (frame.index + pd.Timedelta(minutes=1)).tz_localize('Asia/Taipei').tz_convert('UTC')
+        return Raw(ts=aware, **frame.to_dict('list'))
+    api, contract = SimpleNamespace(kbars=kbars), SimpleNamespace(code='2330')
+    assert ns['get_strategy_intraday_history'](api, contract).attrs['stock_health'] == '補齊中'
+    result = pool.jobs[-1][1]()
+    pool.jobs[-1][0].set_result(result)
+    assert len(result) == 5 and result.index.tz is None
+    assert result.index[0] == pd.Timestamp(f'{TODAY} 09:00')
+    assert result.index[-1] == pd.Timestamp(f'{TODAY} 09:04')
+
+
+def test_mid_session_accumulator_gap_and_strict_newer_conservation():
+    store = {}
+    # Mid-session start (vol=5 != total=100) must mark starting bucket 10:27 as partial gap.
+    history.record_minute_trade(store, '2330', pd.Timestamp(f'{TODAY} 10:27:45'), 100, 5, 100, stream_id='s1')
+    assert pd.Timestamp(f'{TODAY} 10:27') in store['2330']['gap_minutes']
+    # Contiguous subsequent minute 10:28 is NOT in gap_minutes.
+    history.record_minute_trade(store, '2330', pd.Timestamp(f'{TODAY} 10:28:10'), 101, 10, 110, stream_id='s1')
+    history.record_minute_trade(store, '2330', pd.Timestamp(f'{TODAY} 10:29:05'), 102, 5, 115, stream_id='s1')
+    acc = history.snapshot_minute_accumulator(store['2330'])
+    assert pd.Timestamp(f'{TODAY} 10:28') not in acc['gap_minutes']
+    # Build data up to 10:26 summing to 95, missing 10:27 (partial), 10:28, and 10:29.
+    data = sample().loc[:pd.Timestamp(f'{TODAY} 10:26')].copy()
+    data.iloc[-1, data.columns.get_loc('Volume')] = 95 - float(data.loc[str(TODAY), 'Volume'].iloc[:-1].sum())
+    # Newer tick arrived after quote (last_time=10:29:05 > source=10:28:10); must reject because 10:27 is gapped.
+    patched, quiet = history.recover_from_minutes(data, pd.Timestamp(f'{TODAY} 10:28:10'), 110, acc)
+    assert patched is data and not quiet
+    # Now supply full 10:27 (vol=5 so sum=100) and newer tick at 10:30:20 -> Case B conservation passes for 10:28+10:29!
+    data_with_27 = pd.concat([data, pd.DataFrame([dict(Open=100, High=100, Low=100, Close=100, Volume=5)],
+                                                 index=[pd.Timestamp(f'{TODAY} 10:27')])])
+    history.record_minute_trade(store, '2330', pd.Timestamp(f'{TODAY} 10:30:20'), 103, 7, 122, stream_id='s1')
+    acc_newer = history.snapshot_minute_accumulator(store['2330'])
+    source_at_30 = pd.Timestamp(f'{TODAY} 10:30:05')
+    patched_ok, quiet_ok = history.recover_from_minutes(data_with_27, source_at_30, 115, acc_newer)
+    assert pd.Timestamp(f'{TODAY} 10:28') in patched_ok.index
+    assert pd.Timestamp(f'{TODAY} 10:29') in patched_ok.index
+    assert not quiet_ok
+    # Quiet proof Case B passes when completed sum + tail_vol == acc.last_total, and rejects if mismatch.
+    bad_acc = dict(acc_newer, last_total=130)
+    assert not history._quiet_proof_for_today(data_with_27, pd.Timestamp(f'{TODAY} 10:30'), 115, bad_acc, frozenset())
+
+
+def test_snapshot_seed_preserves_same_day_stream_quote_and_cold_start():
+    ns = load_app_symbols('_stream_store_snapshot', '_stream_quote_for_contract', '_stream_contract_codes',
+                          '_stream_number', '_stream_datetime', 'get_stream_quotes')
+    now_local = NOW.to_pydatetime()
+    stream_time = now_local - pd.Timedelta(seconds=45)
+    state = {
+        'lock': threading.RLock(),
+        'quotes': {'2330': {'code': '2330', 'source': 'stream', 'close': 101.0, 'total_volume': 500.0, 'updated_at': stream_time}},
+        'aliases': {}, 'subscriptions': {}, 'snapshot_retry_after': {},
+    }
+    ns.update(SimpleNamespace=SimpleNamespace, _stream_state=lambda api: state,
+              ensure_market_stream_subscription=lambda *a: True,
+              _is_contract_stream_session=lambda *a: True,
+              datetime=SimpleNamespace(now=lambda tz=None: NOW.tz_localize(tz).to_pydatetime()))
+    contract = SimpleNamespace(code='2330')
+    # Same total volume snapshot must NOT overwrite stream timestamp or source.
+    snap_same = SimpleNamespace(code='2330', close=101.0, total_volume=500.0)
+    out = ns['get_stream_quotes'](SimpleNamespace(snapshots=lambda cs: [snap_same]), [contract], snapshot_fallback=True)[0]
+    assert out.source == 'stream' and out.updated_at == stream_time
+    assert state['quotes']['2330']['source'] == 'stream'
+    assert state['snapshot_seeds']['2330']['source'] == 'snapshot_seed'
+    # Higher volume snapshot returns seed for manual read WITHOUT clobbering state['quotes'].
+    state['snapshot_retry_after'].clear()
+    snap_higher = SimpleNamespace(code='2330', close=102.0, total_volume=520.0)
+    out_hi = ns['get_stream_quotes'](SimpleNamespace(snapshots=lambda cs: [snap_higher]), [contract], snapshot_fallback=True)[0]
+    assert out_hi.source == 'snapshot_seed' and out_hi.total_volume == 520.0
+    assert state['quotes']['2330']['source'] == 'stream' and state['quotes']['2330']['updated_at'] == stream_time
+    # Cold start (empty quotes) stores snapshot_seed normally.
+    state['snapshot_retry_after'].clear()
+    state['quotes'].clear()
+    out_cold = ns['get_stream_quotes'](SimpleNamespace(snapshots=lambda cs: [snap_same]), [contract], snapshot_fallback=True)[0]
+    assert out_cold.source == 'snapshot_seed' and state['quotes']['2330']['source'] == 'snapshot_seed'
+    # Post-disconnect allows snapshot_seed overwrite.
+    state['quotes']['2330'] = {'code': '2330', 'source': 'stream', 'close': 101.0, 'total_volume': 500.0, 'updated_at': stream_time}
+    state['connection_down'] = True
+    ns['_stream_store_snapshot'](object(), contract, snap_same)
+    assert state['quotes']['2330']['source'] == 'snapshot_seed'
+
+
+def test_tail_second_trades_finalized_on_minute_rollover():
+    data = sample()  # 09:00..10:29, Volume=10 each (sum=900)
+    store = {}
+    # Accumulator recorded exact 10:29 including a tail trade at 10:29:59 (total volume 14 instead of 10).
+    history.record_minute_trade(store, '2330', pd.Timestamp(f'{TODAY} 10:28:50'), 100, 10, 890, stream_id='s1')
+    history.record_minute_trade(store, '2330', pd.Timestamp(f'{TODAY} 10:29:10'), 100, 10, 900, stream_id='s1')
+    history.record_minute_trade(store, '2330', pd.Timestamp(f'{TODAY} 10:29:59'), 103, 4, 904, stream_id='s1')
+    history.record_minute_trade(store, '2330', pd.Timestamp(f'{TODAY} 10:30:01'), 102, 2, 906, stream_id='s1')
+    acc = history.snapshot_minute_accumulator(store['2330'])
+    data.attrs['_stream_cumulative_volume'] = {'session': f'{TODAY}T00:00:00', 'volume': 900}
+    pool = Pool()
+    entry = {'data': data}
+    quote = SimpleNamespace(updated_at=pd.Timestamp(f'{TODAY} 10:30:01'), total_volume=906)
+    def overlay(df, q, interval):
+        out = df.copy()
+        base = float(out.loc[str(TODAY), 'Volume'].sum())
+        out.loc[pd.Timestamp(f'{TODAY} 10:30')] = [102, 102, 102, 102, max(0, q.total_volume - base)]
+        return out
+    res = history.update(entry, quote, pd.Timestamp(f'{TODAY} 10:30:02'), lambda d: d.weekday() >= 5,
+                         pool, None, overlay, 0, lambda _: None, minute_snapshot=lambda: acc)
+    assert res.attrs['stock_health'] == ''
+    assert res.loc[pd.Timestamp(f'{TODAY} 10:29'), 'High'] == 103
+    assert res.loc[pd.Timestamp(f'{TODAY} 10:29'), 'Close'] == 103
+    assert res.loc[pd.Timestamp(f'{TODAY} 10:29'), 'Volume'] == 14
+    assert res.loc[pd.Timestamp(f'{TODAY} 10:30'), 'Volume'] == 2
+
+
+def test_consistent_negative_two_second_clock_skew():
+    import monitoring
+    from collections import deque
+    from stock_limit_view import limit_state
+
+    # 1) calculate_daytrade_metrics: compare_local & early fallback
+    ns_m = load_app_symbols('calculate_daytrade_metrics', '_is_opening_micro_window', '_safe_number',
+                            '_stream_datetime', 'get_tick_size')
+    base_data = sample()
+    base_data.attrs['stock_health'] = ''
+    # Minute timestamp is 1s ahead of local clock -> accepted; 3.5s ahead -> rejected.
+    now_1s = pd.Timestamp(f'{TODAY} 10:29:59.0')
+    q_ahead = SimpleNamespace(updated_at=pd.Timestamp(f'{TODAY} 10:30:00.0'), close=100, open=100,
+                              high=101, low=99, avg_price=100, total_volume=900, source='stream')
+    m_ahead = ns_m['calculate_daytrade_metrics'](base_data, q_ahead, now_1s)
+    assert m_ahead['_daytrade_recent_volume_ratio'] == pytest.approx(1.0)
+    now_3s = pd.Timestamp(f'{TODAY} 10:29:56.5')
+    assert ns_m['calculate_daytrade_metrics'](base_data, q_ahead, now_3s)['_daytrade_recent_volume_ratio'] is None
+
+    # 2) held_model_quotes
+    now_tz = pd.Timestamp(f'{TODAY} 10:30:00', tz='Asia/Taipei').to_pydatetime()
+    def check_held(offset_sec):
+        ns_h = load_app_symbols('held_model_quotes')
+        ts = (pd.Timestamp(now_tz) - pd.Timedelta(seconds=offset_sec)).isoformat()
+        state = {'lock': threading.RLock(), 'aliases': {},
+                 'model_tick_buffers': {'2330': deque([{'來源時間': ts, '串流識別': 's1', '序號': 1, '價格': 100.0}])}}
+        ns_h.update(model_market_open=lambda *a: True)
+        pos = {'t1': {'商品鍵': '2330', '市場': '股票', '方向': '多頭'}}
+        return ns_h['held_model_quotes'](pos, state, None, True, str(TODAY), now_tz, {})
+    assert check_held(-1) and not check_held(-3)
+
+    # 3) monitoring.snapshot
+    def check_mon(offset_sec):
+        ts = (pd.Timestamp(now_tz) - pd.Timedelta(seconds=offset_sec)).isoformat()
+        state = {'lock': threading.RLock(), 'subscriptions': {'TMF': {'contract': 'TMF', 'status': 'active'}},
+                 'strategy_stream_scopes': {'index_1': {'TMF'}}, 'model_tick_buffers': {'TMF': [{'來源時間': ts}]}}
+        return monitoring.snapshot(state, None, None, lambda *a: True, now_tz)[0]
+    assert '正常' in check_mon(-1)
+    assert '30秒' in check_mon(-3)
+
+    # 4) stock_limit_view.limit_state
+    local_now = pd.Timestamp(f'{TODAY} 10:30:00').to_pydatetime()
+    book_1s_ahead = {'time': local_now + pd.Timedelta(seconds=1), 'bid_price': [0]*5, 'bid_volume': [10,0,0,0,0],
+                     'ask_price': [0]*5, 'ask_volume': [0]*5}
+    last_1s_ahead = {'source': 'stream', 'updated_at': local_now + pd.Timedelta(seconds=1), 'volume': 1, 'close': 110}
+    assert limit_state(local_now, last_1s_ahead, book_1s_ahead, None, 110, 90)[0] == '漲停市價鎖單'
+    book_3s_ahead = {**book_1s_ahead, 'time': local_now + pd.Timedelta(seconds=3)}
+    assert limit_state(local_now, last_1s_ahead, book_3s_ahead, None, 110, 90) is None
+
+    # 5) render_stock_auction_prices (intraday trial 1s ahead accepted, 3s ahead rejected)
+    ns_r = load_app_symbols('render_stock_auction_prices', 'stock_close_display_rows', 'calculate_limits',
+                            'fmt_price', '_safe_number', 'apply_opening_reference',
+                            'move_tick', 'round_to_tick', 'get_tick_size', 'get_taiwan_tick_size')
+    r_state = {'lock': threading.RLock(), 'quotes': {}, 'aliases': {},
+               'stock_intraday_trials': {'2330': {'time': local_now + pd.Timedelta(seconds=1), 'price': 102.0}}}
+    ns_r.update(datetime=SimpleNamespace(now=lambda tz=None: pd.Timestamp(local_now, tz=tz)),
+                _stream_state=lambda _: r_state,
+                st=SimpleNamespace(session_state={'sj_api': object(), 'stock_auto_timer_seconds': 2}),
+                is_market_closed_func=lambda d: False, stock_close_display_day=lambda t: None,
+                apply_opening_reference=lambda *a, **k: None,
+                stock_gap_reference=lambda *a: None)
+    df_row = pd.DataFrame([{'代號': '2330', '收盤價': '100', '進出場預判': '等待', '訊號狀態': '⚪ 等待',
+                            '資料狀態': '資料不足', '_daytrade_health': '缺資料'}])
+    assert '試撮 102' in ns_r['render_stock_auction_prices'](df_row, 'stock', '當沖').iloc[0]['資料狀態']
+    r_state['stock_intraday_trials']['2330']['time'] = local_now + pd.Timedelta(seconds=3)
+    assert '試撮 102' not in ns_r['render_stock_auction_prices'](df_row, 'stock', '當沖').iloc[0]['資料狀態']
+
+    # 6) operation_model_samples & model_tracking_samples
+    ns_om = load_app_symbols('operation_model_samples', 'parse_strategy_data_time', 'model_market_open',
+                             'get_futures_trading_date', 'is_market_closed_func', 'get_holidays')
+    om_state = {'lock': threading.RLock(), 'aliases': {}, 'strategy_stream_scopes': {'index_1': {'TMFJ6'}},
+                'subscriptions': {'TMFJ6': {}}, 'model_tick_buffers': {}}
+    ns_om.update(_stream_state=lambda _: om_state, model_market_open=lambda *a: True,
+                 get_futures_trading_date=lambda d: pd.Timestamp(d.date()))
+    for off, expect_valid in ((-1, True), (-3, False)):
+        ts = (pd.Timestamp(now_tz) - pd.Timedelta(seconds=off)).isoformat()
+        om_state['model_tick_buffers']['TMFJ6'] = deque([{'來源時間': ts, '價格': 20000., '序號': 1, '串流識別': 's1', '有效': True}])
+        spec = {'商品鍵': 'TMF', '觸發商品': 'TMFJ6', '選擇權腿': [], '進場許可': False, '方向': '偏多',
+                '策略': '當沖', '策略版本': 'v1', '計畫來源': '指數操作計畫', '計畫類型': '短波',
+                '成本設定': {}, '指標快照': {}, '條件快照': {}, '觀察時間': ts, '新訊號': False}
+        _, q_map = ns_om['operation_model_samples']([spec], object(), 5, now_value=now_tz, after={})
+        assert next(iter(q_map.values()))['有效'] is expect_valid
+
+    ns_mt = load_app_symbols('model_tracking_samples', 'parse_strategy_data_time', 'model_market_open',
+                             '_safe_number', 'parse_trade_plan_numbers', 'get_tick_size', 'get_taiwan_tick_size')
+    mt_state = {'lock': threading.RLock(), 'aliases': {}, 'model_tick_buffers': {}}
+    ns_mt.update(_stream_state=lambda _: mt_state, model_market_open=lambda *a: True,
+                 determine_stock_direction=lambda *a: {'direction': '多頭'},
+                 DEFAULT_COSTS={}, MODEL_VERSION='v1',
+                 datetime=SimpleNamespace(now=lambda tz=None: now_tz))
+    for off, expect_valid in ((-1, True), (-3, False)):
+        ts = (pd.Timestamp(now_tz) - pd.Timedelta(seconds=off)).isoformat()
+        mt_state['model_tick_buffers']['2330'] = deque([{'來源時間': ts, '價格': 100., '序號': 1, '串流識別': 's1', '有效': True}])
+        r_df = pd.DataFrame([{'代號': '2330', '收盤價': 100., '_quote_time': ts, '_data_stale': False,
+                              '_系統方向': '多頭', '進出場預判': '等待', '訊號狀態': '等待', '_預判僅追蹤': True}])
+        _, mt_q = ns_mt['model_tracking_samples'](r_df, True, '當沖', '自動', {'rules_version': 'v1'}, 5, api=object())
+        assert mt_q['股票|2330']['有效'] is expect_valid
+
+
+def test_comparison_day_zero_recent_volume_flagged_and_substituted():
+    minute = NOW.floor('min')
+    alt = bars(DAYS[0] - pd.Timedelta(days=1))
+    zero_recent = bars(DAYS[-1]).copy()
+    zero_recent.loc[pd.date_range(f'{DAYS[-1]} 10:25', periods=5, freq='min'), 'Volume'] = 0
+    data = pd.concat([alt, bars(DAYS[0]), zero_recent, bars(TODAY, 90)])
+    # Directly caught by audit() as '比較量'.
+    assert history.audit(data, minute, DAYS, 900) == {DAYS[-1]: '比較量'}
+    # comparison_sessions skips the zero-5m day and picks the earlier healthy cached day.
+    selected = history.comparison_sessions(data, minute, DAYS, {DAYS[-1]: '比較量'}, lambda d: d.weekday() >= 5)
+    assert DAYS[-1] not in selected and len(selected) == 2
+    # refresh_daytrade_metrics_for_codes labels missing ratio as '缺比較量'.
+    ns = load_app_symbols('refresh_daytrade_metrics_for_codes', 'fresh_strategy_stream_quote', '_stream_datetime')
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.tz_localize(tz).to_pydatetime()
+    frame = sample()
+    frame.attrs['stock_health'] = ''
+    quote = SimpleNamespace(updated_at=NOW, close=100, source='stream')
+    ns.update(datetime=Clock, ANALYSIS_MAX_WORKERS=1, _stream_state=lambda api: {'lock': threading.RLock()},
+              fetch_stock_snapshot_map=lambda *a, **k: {'2330': quote},
+              get_strategy_intraday_history=lambda *a, **k: frame, get_shioaji_stock_contract=lambda *a: None,
+              refresh_stock_quotes_for_codes=lambda rows, *a, **k: (rows, 1),
+              calculate_daytrade_metrics=lambda *a, **k: {'_daytrade_close': 100, '_daytrade_vwap': 99,
+                  '_daytrade_data_time': str(NOW), '_daytrade_volume_ratio': 1.0, '_daytrade_recent_volume_ratio': None},
+              get_tick_size=lambda x: .1, vwap_guard=lambda *a: {'ready': True, 'reason': ''},
+              _safe_number=lambda x: x, snapshot_change_rate=lambda *a: None, _stream_datetime=lambda x: x)
+    rows = pd.DataFrame([{'代號': '2330'}])
+    out, count, _ = ns['refresh_daytrade_metrics_for_codes'](rows, True, object())
+    assert count == 0 and out.at[0, '_daytrade_health'] == '缺資料' and out.at[0, '_daytrade_issue'] == '缺比較量'
+
+
+def test_opening_carry_skips_broken_prior_and_copies_quiet_days():
+    ns = load_app_symbols('get_strategy_intraday_history', '_stream_number', '_stream_datetime',
+                          'merge_stream_quote_into_intraday')
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return pd.Timestamp(f'{TODAY} 09:16:00').tz_localize(tz).to_pydatetime()
+    pool = Pool()
+    state = {'lock': threading.RLock(), 'strategy_history_pool': pool, 'strategy_histories': {}}
+    ns.update(datetime=Clock, time=SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda _: None),
+              _stream_state=lambda api: state, _stream_quote_for_contract=lambda *a: None,
+              API_REQUEST_GAP_SECONDS=0, ANALYSIS_MAX_WORKERS=2,
+              is_market_closed_func=lambda d: d.weekday() >= 5,
+              report_shioaji_stream_failure=lambda *a: None, _remember_stream_error=lambda *a: None)
+    calls = []
+    class Raw(dict):
+        __getattr__ = dict.__getitem__
+    def kbars(contract, start, end):
+        calls.append((contract.code, start, end))
+        frame = sample().loc[start:end]
+        return Raw(ts=frame.index + pd.Timedelta(minutes=1), **frame.to_dict('list'))
+    api = SimpleNamespace(kbars=kbars)
+    # 1) Healthy opening with confirmed_quiet_days carries over prior days + quiet days.
+    quiet_set = frozenset({DAYS[-1]})
+    f_ok = Future()
+    f_ok.set_result(sample())
+    state['strategy_histories'][('2330', 'stock', TODAY, 'opening')] = {
+        'future': f_ok, 'data': sample(), 'mutex': threading.Lock(), 'epoch': 0,
+        'issues': {}, 'confirmed_quiet_days': quiet_set,
+    }
+    ns['get_strategy_intraday_history'](api, SimpleNamespace(code='2330'))
+    pool.jobs[-1][1]()
+    assert calls == [('2330', str(TODAY), str(TODAY))]
+    assert state['strategy_histories'][('2330', 'stock', TODAY, 'formed')]['confirmed_quiet_days'] == quiet_set
+    # 2) Opening with unresolved prior-day issue does NOT carry over; performs full fetch.
+    calls.clear()
+    f_bad = Future()
+    f_bad.set_result(sample())
+    state['strategy_histories'][('2317', 'stock', TODAY, 'opening')] = {
+        'future': f_bad, 'data': sample(), 'mutex': threading.Lock(), 'epoch': 0,
+        'issues': {DAYS[-1]: '分 K'},
+    }
+    ns['get_strategy_intraday_history'](api, SimpleNamespace(code='2317'))
+    pool.jobs[-1][1]()
+    assert calls and calls[0][1] < str(TODAY)
+
+
+def test_futures_night_key_stable_across_midnight_and_locked():
+    ns = load_app_symbols('get_strategy_intraday_history', '_stream_number', '_stream_datetime',
+                          'merge_stream_quote_into_intraday')
+    class Clock(datetime):
+        current = pd.Timestamp('2026-12-17 23:59:30')
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.tz_localize(tz).to_pydatetime()
+    fut_pool = Pool()
+    state = {'lock': threading.RLock(), 'strategy_futures_history_pool': fut_pool}
+    ns.update(datetime=Clock, time=SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda _: None),
+              _stream_state=lambda api: state, _stream_quote_for_contract=lambda *a: None,
+              API_REQUEST_GAP_SECONDS=0, ANALYSIS_MAX_WORKERS=2,
+              is_market_closed_func=lambda d: d.weekday() >= 5,
+              report_shioaji_stream_failure=lambda *a: None, _remember_stream_error=lambda *a: None)
+    api, contract = SimpleNamespace(kbars=lambda **kw: None), SimpleNamespace(code='TXFA7')
+    ns['get_strategy_intraday_history'](api, contract, asset='futures')
+    assert len(fut_pool.jobs) == 1
+    entry = next(iter(state['strategy_histories'].values()))
+    fut_pool.jobs[0][0].set_result(bars(TODAY, 10))
+    ns['get_strategy_intraday_history'](api, contract, asset='futures')
+    # Cross midnight to 00:01:00 -> same cache key, no refetch!
+    Clock.current = pd.Timestamp('2026-12-18 00:01:00')
+    ns['get_strategy_intraday_history'](api, contract, asset='futures')
+    assert len(fut_pool.jobs) == 1
+    assert ('TXFA7', 'futures', TODAY, 'night') in state['strategy_histories']
+    # Verify futures overlay acquires entry['mutex'].
+    locked_during_overlay = []
+    class TrackLock:
+        def __init__(self):
+            self._real = threading.Lock()
+            self.held = False
+        def __enter__(self):
+            self._real.acquire()
+            self.held = True
+        def __exit__(self, *a):
+            self.held = False
+            self._real.release()
+    tracker_lock = TrackLock()
+    entry['mutex'] = tracker_lock
+    ns['_stream_quote_for_contract'] = lambda *a: SimpleNamespace(close=101, updated_at=Clock.current)
+    ns['merge_stream_quote_into_intraday'] = lambda df, *a: (locked_during_overlay.append(tracker_lock.held) or df)
+    ns['get_strategy_intraday_history'](api, contract, asset='futures')
+    assert locked_during_overlay == [True]
+
+
+def test_sync_strategy_stream_scope_cleans_stock_minute_bars():
+    ns = load_app_symbols('sync_strategy_stream_scope')
+    state = {'lock': threading.RLock(), 'subscriptions': {}, 'aliases': {},
+             'strategy_stream_scopes': {'stock': {'2330', '2317'}},
+             'strategy_owned_subscriptions': {'stock': {'2330': {}, '2317': {}}},
+             'model_tick_buffers': {'2330': [], '2317': []},
+             'stock_minute_bars': {'2330': {'day': TODAY}, '2317': {'day': TODAY}}}
+    def subscribe(api, contract):
+        state['subscriptions'].setdefault(contract.code, {'contract': contract, 'status': 'active'})
+        return True
+    ns.update(_stream_state=lambda api: state, _unsubscribe_market_stream=lambda *a: None,
+              ensure_market_stream_subscription=subscribe)
+    ns['sync_strategy_stream_scope'](object(), [SimpleNamespace(code='2330')], 'stock')
+    assert set(state['stock_minute_bars']) == {'2330'}
+    assert set(state['model_tick_buffers']) == {'2330'}
+
+
+def test_per_incident_repair_reset_and_monitoring_diagnostics():
+    import monitoring
+    pool = Pool()
+    diag_events = []
+    rec = lambda ev, **kw: diag_events.append((ev, kw))
+    # First gap at 10:15 resolves cleanly -> clears per-incident attempts so a second distinct gap repairs.
+    d1 = sample().drop(pd.Timestamp(f'{TODAY} 10:15'))
+    entry = {'data': d1}
+    q = SimpleNamespace(updated_at=NOW, total_volume=900)
+    entry['data'] = history.update(entry, q, NOW, lambda d: d.weekday() >= 5, pool, None,
+                                   lambda df, *a: df, 0, lambda _: None, record_diag=rec)
+    assert len(pool.jobs) == 1 and entry['session_repairs'] == 1
+    pool.jobs[-1][0].set_result(sample().loc[str(TODAY):].copy())
+    entry['data'] = history.update(entry, q, NOW, lambda d: d.weekday() >= 5, pool, None,
+                                   lambda df, *a: df, 1.5, lambda _: None, record_diag=rec)
+    assert 'attempts' not in entry and entry['data'].attrs.get('stock_health', '') == ''
+    # Inject a new distinct gap at 10:20 -> still allowed to repair (session cap 8).
+    d2 = sample().drop(pd.Timestamp(f'{TODAY} 10:20'))
+    entry['data'] = d2
+    entry['data'] = history.update(entry, q, NOW, lambda d: d.weekday() >= 5, pool, None,
+                                   lambda df, *a: df, 65, lambda _: None, record_diag=rec)
+    assert len(pool.jobs) == 2 and entry['session_repairs'] == 2
+    assert any(ev == 'repair_submitted' for ev, _ in diag_events)
+    assert any(ev == 'repair_done' and kw.get('ok') is True and kw.get('wait_ms') == pytest.approx(1500.0)
+               for ev, kw in diag_events)
+    # monitoring.snapshot omits diagnostics when empty/absent and renders summary when populated.
+    base_state = {'lock': threading.RLock(), 'subscriptions': {}, 'strategy_stream_scopes': {}}
+    assert not any('分K診斷' in line for line in monitoring.snapshot(base_state, None, None, lambda *a: True, NOW.to_pydatetime()))
+    base_state['stock_history_diagnostics'] = {
+        'day': str(TODAY), 'issues': {'缺今日分K': 2}, 'repairs_submitted': 2,
+        'repairs_completed': 1, 'repairs_failed': 1, 'repair_wait_max_ms': 1500.0,
+        'acc_recoveries': 3, 'quiet_confirmed': 1,
+    }
+    lines = monitoring.snapshot(base_state, None, None, lambda *a: True, NOW.to_pydatetime())
+    assert any('分K診斷 補抓 1/2(敗1)｜本機補 3｜靜止確認 1｜最長 1500ms｜缺今日分K 2' in line for line in lines)
+
