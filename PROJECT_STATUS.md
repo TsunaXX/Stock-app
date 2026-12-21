@@ -1,5 +1,11 @@
 # Stock-app 專案狀態
 
+## 2026-12-22 盤中稽核補強（11 項，待合併／待部署／待驗收）
+
+- 功能程式 `43027b6`（分支 `feat/intraday-audit-fixes`），基準 `main` `82e8836`；回退分支 `backup/pre-intraday-p0p1`（`20e3fcd`）保留不變。未更動策略進場門檻、歷史交易或 Google Sheet 結構。
+- 涵蓋：修正 `fetch_history` `.dt.tz_localize(None)`；半途啟動累加器標記首分缺口並嚴格驗證 Case A/B 守恆；換分鐘定型尾秒成交；`_stream_store_snapshot` 保護當日 `stream` 時間與來源；統一 `-2s..30s` 時鐘微偏至指標、模型、監控與漲跌停顯示；比較日近 5 分零量標記 `比較量`／`缺比較量`；09:15 承接排除壞比較日並繼承不可變靜止集合；期貨夜盤跨午夜交易日鍵與互斥鎖；取消訂閱清理 `stock_minute_bars`；單事件補抓計數重置與 `分K診斷` 摘要；CI `ruff`／`py_compile` 擴至 `*.py`。
+- 驗證：`py_compile *.py` 與 `ruff check *.py tests --select=E9,F63,F7,F82` 通過；`tests/test_stock_history.py` 30/30 通過（含新增 10 組回歸測試）。本機全套 `pytest -n auto` 1,076/1,078 通過；2 項未修改的 `test_slow_cloud_does_not_block_ordered_local_evidence_or_retry` 在此 VM 因 SQLite 600 筆寫入耗時超過其 `release.wait(10)`（單跑兩案 23.23s）而觸發等待逾時，待 PR CI（Python 3.12／3.14）確認。正式站執行版本及實盤待驗收。
+
 ## 2026-12-22 股票盤中缺資料修復（P0+P1）
 
 - 功能程式 `ca781c7`，基準 `main` `20e3fcd`；已保留回退分支 `backup/pre-intraday-p0p1`（`20e3fcd`）。未更動策略進場門檻、歷史交易或 Google Sheet 架構。
@@ -37,11 +43,11 @@
 | 專案識別 | stock-app |
 | 主要倉庫 | TsunaXX/Stock-app |
 | 備份倉庫 | XTsunaX/Stock-app；本檔不代表備份已完成最新同步 |
-| 開發分支 | `main`（回退分支 `backup/pre-intraday-p0p1` @ `20e3fcd`） |
-| 最近功能程式基準 | `ca781c7`（PR #189 合併至 `main` `af2f391`） |
+| 開發分支 | `feat/intraday-audit-fixes`（目標合併 `main`；回退分支 `backup/pre-intraday-p0p1` @ `20e3fcd`） |
+| 最近功能程式基準 | `main`：`ca781c7`（PR #189 合併至 `main` `af2f391`）；`feat/intraday-audit-fixes`：`43027b6`（待合併） |
 | 正式 Release | 本次未建立 Release |
 | 正式部署版本 | 未知／未核對。前次既有紀錄：[PR #185](https://github.com/TsunaXX/Stock-app/pull/185) 2026-12-20 12:13:02 合併，Apps Script 第 21 版 12:09 部署，Streamlit 12:13:06 更新。 |
-| 電腦本機版本／未提交修改 | 未知／未核對（此次已同步推送至 GitHub `main`） |
+| 電腦本機版本／未提交修改 | 未知／未核對（此次於遠端開發環境分支 `feat/intraday-audit-fixes` 執行） |
 
 ## 當前結果
 
