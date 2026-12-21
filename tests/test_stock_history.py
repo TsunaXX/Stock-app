@@ -166,7 +166,7 @@ st.caption(hint(['量','分數']))
 st.checkbox('訊號變化提醒', help=HELP)
 """).run(timeout=15)
     assert not app.exception and app.caption[0].value == '量弱、低分'
-    assert '補齊中' in app.checkbox[0].help
+    assert '補齊中' in app.checkbox[0].help and '待新成交' in app.checkbox[0].help
 
 
 def test_visible_rows_block_old_permission_and_recover():
@@ -248,3 +248,223 @@ def test_buffer_repair_requires_continuity_and_volume():
     for invalid in [ticks[1:],ticks[::2],ticks[::-1],ticks[:1]+[dict(ticks[1],串流識別='b')]+ticks[2:]]:
         assert history.recover_minutes(data,NOW,902,invalid) is data
     assert history.recover_minutes(data,NOW,905,ticks) is data
+
+
+def test_minute_accumulator_recovers_with_quiet_minute_and_past_buffer_limit():
+    store = {}
+    base = pd.Timestamp('2026-12-17 09:00:00')
+    total = 0
+    # Feed >4096 trades (> model_tick_buffers maxlen), skipping 10:28 (quiet minute).
+    for minute_idx in range(90):
+        if minute_idx == 88:  # 10:28 quiet minute
+            continue
+        for sec in range(48):
+            ts = base + pd.Timedelta(minutes=minute_idx, seconds=sec)
+            total += 1
+            history.record_minute_trade(store, '2330', ts, 100 + (sec % 3), 1, total, stream_id='s1')
+    # Add final print at 10:30:12
+    final_ts = NOW
+    total += 2
+    history.record_minute_trade(store, '2330', final_ts, 101, 2, total, stream_id='s1')
+    acc = history.snapshot_minute_accumulator(store['2330'])
+    assert acc['contiguous_from_open'] and not acc['has_gap']
+    # Build data missing 10:27 (traded) and 10:28 (quiet) and 10:29 (traded)
+    day_bars = pd.DataFrame.from_dict(acc['bars'], orient='index', columns=history.FIELDS).sort_index()
+    incomplete = pd.concat([bars(d) for d in DAYS] + [day_bars.loc[day_bars.index < NOW.floor('min')].drop(pd.Timestamp('2026-12-17 10:27'))])
+    incomplete = incomplete.drop(pd.Timestamp('2026-12-17 10:29'), errors='ignore')
+    patched, quiet = history.recover_from_minutes(incomplete, final_ts, total, acc)
+    assert pd.Timestamp('2026-12-17 10:27') in patched.index
+    assert pd.Timestamp('2026-12-17 10:28') not in patched.index  # Never invent zero-volume bars
+    assert pd.Timestamp('2026-12-17 10:28') in quiet
+    # Gap inside accumulator prevents recovery for that minute
+    store_gap = {}
+    history.record_minute_trade(store_gap, '2330', pd.Timestamp('2026-12-17 10:27:00'), 100, 10, 880, stream_id='s1')
+    history.record_minute_trade(store_gap, '2330', pd.Timestamp('2026-12-17 10:29:00'), 101, 10, 900, stream_id='s1')
+    gap_acc = history.snapshot_minute_accumulator(store_gap['2330'])
+    assert gap_acc['has_gap'] and pd.Timestamp('2026-12-17 10:28') in gap_acc['gap_minutes']
+
+
+def test_quiet_today_exact_conservation_and_authoritative_repair():
+    # Case 1: completed bars sum == quote.total_volume -> mathematically proven quiet minute.
+    pool = Pool()
+    data = sample().drop(pd.Timestamp('2026-12-17 10:28'))
+    entry = {'data': data}
+    quote = SimpleNamespace(updated_at=NOW, total_volume=890)
+    res = history.update(entry, quote, NOW, lambda d: d.weekday() >= 5, pool, None,
+                         lambda df, *a: df, 0, lambda _: None)
+    assert not pool.jobs and res.attrs['stock_health'] == '' and res.attrs.get('quiet_today') is True
+    # Case 2: real missing volume triggers repair; authoritative repair confirming same absent heals it.
+    quote_live = SimpleNamespace(updated_at=NOW, total_volume=895)
+    def overlay(df, q, interval):
+        out = df.copy()
+        bucket = NOW.floor('min')
+        base = float(out.loc[str(TODAY), 'Volume'].sum())
+        out.loc[bucket] = [100, 101, 99, 100, max(0, q.total_volume - base)]
+        return out
+    entry2 = {'data': data.copy()}
+    res2 = history.update(entry2, quote_live, NOW, lambda d: d.weekday() >= 5, pool, None,
+                          overlay, 0, lambda _: None)
+    assert res2.attrs['stock_health'] == '補齊中' and res2.attrs['stock_issue'] == '缺今日分K'
+    pool.jobs[-1][0].set_result(data.loc[str(TODAY):].copy())
+    res3 = history.update(entry2, quote_live, NOW, lambda d: d.weekday() >= 5, pool, None,
+                          overlay, 1, lambda _: None)
+    assert res3.attrs['stock_health'] == '' and res3.attrs.get('quiet_today') is True
+
+
+def test_quiet_comparison_day_confirmed_after_nonempty_repair():
+    pool = Pool()
+    current = sample().drop(pd.Timestamp('2026-12-16 10:26'))
+    entry = {'data': current}
+    quote = SimpleNamespace(updated_at=NOW, total_volume=900)
+    res1 = history.update(entry, quote, NOW, lambda d: d.weekday() >= 5, pool, None,
+                          lambda df, *a: df, 0, lambda _: None)
+    assert res1.attrs['stock_health'] == '補齊中'
+    # Broker confirms non-empty frame for 2026-12-16 with 10:26 still absent (quiet minute).
+    pool.jobs[-1][0].set_result(current.loc[str(DAYS[-1])].copy())
+    res2 = history.update(entry, quote, NOW, lambda d: d.weekday() >= 5, pool, None,
+                          lambda df, *a: df, 1, lambda _: None)
+    assert res2.attrs['stock_health'] == '' and res2.attrs['comparison_sessions'] == DAYS
+
+
+def test_cumulative_mismatch_self_heals_stale_overlay_bar():
+    pool = Pool()
+    # Completed bars 09:00..10:29 sum to 900, stale live bar at 10:30 has 15 (total 915 > quote 905).
+    data = pd.concat([bars(d) for d in DAYS] + [bars(TODAY, 91)])
+    data.loc[pd.Timestamp('2026-12-17 10:30'), 'Volume'] = 15
+    data.attrs['_stream_cumulative_volume'] = {'session': str(TODAY) + 'T00:00:00', 'volume': 915}
+    entry = {'data': data}
+    quote = SimpleNamespace(updated_at=NOW, total_volume=905)
+    def overlay(df, q, interval):
+        out = df.copy()
+        bucket = NOW.floor('min')
+        base = float(out.loc[str(TODAY), 'Volume'].sum())
+        out.loc[bucket] = [100, 101, 99, 100, max(0, q.total_volume - base)]
+        return out
+    res = history.update(entry, quote, NOW, lambda d: d.weekday() >= 5, pool, None,
+                         overlay, 0, lambda _: None)
+    assert res.attrs['stock_health'] == ''
+    assert res.loc[str(TODAY), 'Volume'].sum() == 905
+    assert not pool.jobs
+
+
+def test_p1_lookback_and_opening_carry_and_separate_pools_and_early_backoff():
+    # Trading-day lookback spans weekend properly (Monday needs >= 6 calendar days for 4 trading days).
+    monday = pd.Timestamp('2026-12-21').date()
+    span = history.stock_lookback_days(monday, lambda d: d.weekday() >= 5, trading_days=4)
+    assert span >= 6
+
+    ns = load_app_symbols('get_strategy_intraday_history', '_stream_number', '_stream_datetime',
+                          'merge_stream_quote_into_intraday', 'fresh_strategy_stream_quote')
+    class Clock(datetime):
+        current = pd.Timestamp('2026-12-17 09:00:30')
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.tz_localize(tz).to_pydatetime()
+
+    stock_pool, fut_pool = Pool(), Pool()
+    state = {'lock': threading.RLock(), 'strategy_history_pool': stock_pool,
+             'strategy_futures_history_pool': fut_pool}
+    clock = [0.0]
+    ns.update(datetime=Clock, time=SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda _: None),
+              _stream_state=lambda api: state, _stream_quote_for_contract=lambda *a: None,
+              API_REQUEST_GAP_SECONDS=0, ANALYSIS_MAX_WORKERS=2,
+              is_market_closed_func=lambda d: d.weekday() >= 5,
+              report_shioaji_stream_failure=lambda *a: None, _remember_stream_error=lambda *a: None)
+    calls = []
+    class Raw(dict):
+        __getattr__ = dict.__getitem__
+    def kbars(contract, start, end):
+        calls.append((contract.code, start, end))
+        if contract.code == 'EMPTY':
+            return Raw(ts=[], Open=[], High=[], Low=[], Close=[], Volume=[])
+        frame = sample().loc[start:end]
+        return Raw(ts=frame.index + pd.Timedelta(minutes=1), **frame.to_dict('list'))
+    api = SimpleNamespace(kbars=kbars)
+    # Early 09:00 empty response retries after 15s (not 60s).
+    c_empty = SimpleNamespace(code='EMPTY')
+    assert ns['get_strategy_intraday_history'](api, c_empty).attrs['stock_health'] == '補齊中'
+    stock_pool.jobs[-1][0].set_result(stock_pool.jobs[-1][1]())
+    assert ns['get_strategy_intraday_history'](api, c_empty).attrs['stock_health'] == '缺資料'
+    clock[0] = 14
+    ns['get_strategy_intraday_history'](api, c_empty)
+    assert len(stock_pool.jobs) == 1
+    clock[0] = 16
+    ns['get_strategy_intraday_history'](api, c_empty)
+    assert len(stock_pool.jobs) == 2
+
+    # Futures uses separate pool so stock pool isn't blocked.
+    ns['get_strategy_intraday_history'](api, SimpleNamespace(code='TXFA7'), asset='futures')
+    assert len(fut_pool.jobs) == 1 and len(stock_pool.jobs) == 2
+
+    # Phase transition at 09:15 carries over prior days and requests TODAY only.
+    Clock.current = pd.Timestamp('2026-12-17 09:16:00')
+    c_ok = SimpleNamespace(code='2330')
+    state['strategy_histories'][('2330', 'stock', TODAY, 'opening')] = {
+        'future': Future(), 'data': sample(), 'mutex': threading.Lock(), 'epoch': 0
+    }
+    state['strategy_histories'][('2330', 'stock', TODAY, 'opening')]['future'].set_result(sample())
+    ns['get_strategy_intraday_history'](api, c_ok)
+    calls.clear()
+    res = stock_pool.jobs[-1][1]()
+    assert calls == [('2330', str(TODAY), str(TODAY))]
+    assert set(res.index.date) == {*DAYS, TODAY}
+
+    # snapshot_seed quote is ignored by get_strategy_intraday_history.
+    seed_quote = SimpleNamespace(updated_at=NOW, total_volume=10, source='snapshot_seed')
+    ns['_stream_quote_for_contract'] = lambda *a: seed_quote
+    state['strategy_histories'][('2330', 'stock', TODAY, 'formed')]['data'] = res
+    state['strategy_histories'][('2330', 'stock', TODAY, 'formed')]['future'].set_result(res)
+    out = ns['get_strategy_intraday_history'](api, c_ok)
+    assert 'stock_health' not in out.attrs  # Did not run audit against snapshot_seed
+
+    # Clock skew tolerance: -1s accepted, -3s and +31s rejected.
+    q_skew = lambda sec: SimpleNamespace(source='stream', updated_at=Clock.current - pd.Timedelta(seconds=sec))
+    assert ns['fresh_strategy_stream_quote'](q_skew(-1), Clock.current.to_pydatetime())
+    assert not ns['fresh_strategy_stream_quote'](q_skew(-3), Clock.current.to_pydatetime())
+    assert not ns['fresh_strategy_stream_quote'](q_skew(31), Clock.current.to_pydatetime())
+
+
+def test_quiet_stream_labeled_waiting_for_trade_and_still_blocks_entry():
+    ns = load_app_symbols('refresh_daytrade_metrics_for_codes', 'fresh_strategy_stream_quote', '_stream_datetime')
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.tz_localize(tz).to_pydatetime()
+    old_stream = SimpleNamespace(updated_at=NOW - pd.Timedelta(seconds=45), close=100, source='stream')
+    state = {'lock': threading.RLock()}
+    ns.update(datetime=Clock, ANALYSIS_MAX_WORKERS=1, _stream_state=lambda api: state,
+              fetch_stock_snapshot_map=lambda *a, **k: {'2330': old_stream},
+              get_strategy_intraday_history=lambda *a, **k: pd.DataFrame(),
+              get_shioaji_stock_contract=lambda *a: None, sync_strategy_stream_scope=lambda *a: None,
+              refresh_stock_quotes_for_codes=lambda rows, *a, **k: (rows, 0))
+    rows = pd.DataFrame([{'代號': '2330', '_daytrade_guard_ready': True}])
+    refreshed, ready_count, _ = ns['refresh_daytrade_metrics_for_codes'](rows, True, object(), stream_only=True)
+    assert ready_count == 0
+    assert refreshed.at[0, '_daytrade_health'] == '待新成交'
+    assert refreshed.at[0, '_daytrade_issue'] == '待新成交'
+    assert not refreshed.at[0, '_daytrade_guard_ready']
+    assert not history.ready(refreshed.iloc[0].to_dict())
+    # When transport is down, report 缺資料 rather than 待新成交.
+    state['connection_down'] = True
+    down_rows, _, _ = ns['refresh_daytrade_metrics_for_codes'](rows, True, object(), stream_only=True)
+    assert down_rows.at[0, '_daytrade_health'] == '缺資料'
+
+
+def test_verified_quiet_minute_in_metrics_and_late_open_fallback():
+    ns = load_app_symbols('calculate_daytrade_metrics', '_is_opening_micro_window', '_safe_number',
+                          '_stream_datetime', 'get_tick_size')
+    # Verified healthy frame with a quiet minute at 10:27 still computes recent_volume_ratio.
+    data = sample().drop(pd.Timestamp('2026-12-17 10:27'))
+    data.attrs['stock_health'] = ''
+    res = ns['calculate_daytrade_metrics'](data, now_tw=NOW)
+    assert res['_daytrade_recent_volume_ratio'] == pytest.approx(0.8)
+    # Late-opening stock (first trade at 09:02) succeeds in 09:00-09:15 fallback when healthy and volume matches.
+    early_time = NOW.replace(hour=9, minute=5)
+    late_bars = pd.DataFrame(dict(Open=100, High=102, Low=99, Close=101, Volume=5),
+                             index=pd.date_range(str(TODAY) + ' 09:02', periods=3, freq='min'))
+    late_bars.attrs['stock_health'] = ''
+    q = SimpleNamespace(updated_at=early_time, total_volume=15, close=101, open=0, high=0, low=0, avg_price=100)
+    early_metrics = ns['calculate_daytrade_metrics'](late_bars, q, early_time)
+    assert early_metrics is not None and early_metrics['_daytrade_open'] == 100
+    assert early_metrics['_daytrade_or_high'] == 102 and early_metrics['_daytrade_or_low'] == 99
+    assert early_metrics['_daytrade_early_high'] is None
