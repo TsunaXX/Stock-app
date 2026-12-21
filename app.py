@@ -266,6 +266,34 @@ def _stream_payload(api, payload, security_type):
                 return
             trial = bool(getattr(payload, 'simtrade', False))
             clock = updated_at.time()
+            if dt_time(9) <= clock < dt_time(13, 30):
+                # Capture all four arrays atomically. Never combine different book frames.
+                books = state.setdefault('stock_limit_books', {})
+                prior = state['quotes'].get(code, {}).get('updated_at')
+                if prior and updated_at < prior and state['quotes'][code].get('source') == 'stream':
+                    return
+                if updated_at >= books.get(code, {}).get('time', updated_at):
+                    frame = {'time': updated_at}
+                    if (not trial and not getattr(payload, 'suspend', False)
+                            and getattr(payload, 'datetime', None) is not None
+                            and not state.get('connection_down')):
+                        for field in ('bid_price', 'ask_price', 'bid_volume', 'ask_volume'):
+                            if field in values:
+                                frame[field] = values[field]
+                    books[code] = frame
+                if (getattr(payload, 'suspend', False) or state.get('connection_down')
+                        or (trial and (not close or close <= 0))):
+                    state.get('stock_intraday_trials', {}).pop(code, None)
+                    return
+                if not trial:
+                    previous_trade = state['quotes'].get(code, {})
+                    same_total = (prior and prior.date() == updated_at.date()
+                                  and previous_trade.get('source') == 'stream'
+                                  and values.get('total_volume') is not None
+                                  and values['total_volume'] == previous_trade.get('total_volume')
+                                  and 'bid_volume' in values and 'ask_volume' in values)
+                    if not close or close <= 0 or (values.get('volume') or 0) <= 0 or same_total:
+                        return  # Book-only updates are not new trades.
             slot = ('stock_trial_quotes' if trial and clock < dt_time(9)
                     else 'stock_intraday_trials' if trial and clock < dt_time(13, 30)
                     else 'stock_auction_closes' if not trial and dt_time(13, 30) <= clock < dt_time(13, 34)
@@ -5380,6 +5408,7 @@ def mark_shioaji_transport_down(state):
         return
     state['model_stream_epoch'] = state.get('model_stream_epoch', 0) + 1
     state.pop('stock_intraday_trials', None)
+    state.pop('stock_limit_books', None)
     state.setdefault('connection_down_since', time.monotonic())
     state['connection_down'] = True
     for quote in state.get('quotes', {}).values():
@@ -26926,6 +26955,7 @@ def render_stock_auction_prices(rows, room, mode=None, direction_choice='系統�
     intraday = dt_time(9) <= clock < dt_time(13, 30)
     indicative = {}
     quiet = {}
+    limit_frames = {}
     if api is not None and intraday and st.session_state.get(f'{room}_auto_timer_seconds'):
         stream = _stream_state(api)
         local = now.replace(tzinfo=None)
@@ -26943,6 +26973,10 @@ def render_stock_auction_prices(rows, room, mode=None, direction_choice='系統�
                         and (not stamp or item['time'] > stamp)
                         and 0 <= (local - item['time']).total_seconds() <= 30):
                     indicative[code] = item
+                book = stream.get('stock_limit_books', {}).get(key)
+                if (not stream.get('connection_down') and not stream.get('retired')
+                        and not stream.get('auth_error') and ((book and 'bid_volume' in book) or code in indicative)):
+                    limit_frames[code] = (last.copy(), book)
     if api is not None and (trial or clock >= dt_time(13, 30)):
         stream = _stream_state(api)
         local = now.replace(tzinfo=None)
@@ -26981,11 +27015,23 @@ def render_stock_auction_prices(rows, room, mode=None, direction_choice='系統�
         quotes = quiet
     display = stock_close_display_rows(rows, quotes) if quotes else rows.copy()
     notes = {}
-    if intraday and (indicative or quiet or '盤中觸發' in display or '_daytrade_health' in display):
+    if intraday and (limit_frames or indicative or quiet or '盤中觸發' in display or '_daytrade_health' in display):
         for index, row in display.iterrows():
             code = str(row['代號'])
             item = indicative.get(code)
             limit_note = ''
+            limit = None
+            upper = _safe_number(row.get('_交易日漲停價'))
+            lower = _safe_number(row.get('_交易日跌停價'))
+            if code in limit_frames or code in quiet:
+                last = limit_frames[code][0] if code in limit_frames else {}
+                price = last.get('close') or quiet.get(code, {}).get('price')
+                change = _safe_number(last.get('change_price', quiet.get(code, {}).get('change')))
+                if (not upper or not lower) and change and price and price > change:
+                    upper, lower = calculate_limits(round(price - change, 8))
+                if code in limit_frames:
+                    from stock_limit_view import limit_state
+                    limit = limit_state(local, last, limit_frames[code][1], item, upper, lower)
             if item:
                 notes[index] = f"試撮 {fmt_price(item['price'])} {item['time']:%H:%M:%S}"
                 if clock >= dt_time(13, 25):
@@ -26997,11 +27043,6 @@ def render_stock_auction_prices(rows, room, mode=None, direction_choice='系統�
             elif code in quiet:
                 last = quiet[code]
                 price = last['price']
-                change = _safe_number(last.get('change'))
-                upper = _safe_number(row.get('_交易日漲停價'))
-                lower = _safe_number(row.get('_交易日跌停價'))
-                if (not upper or not lower) and change and price > change:
-                    upper, lower = calculate_limits(round(price - change, 8))
                 if upper and lower and upper > lower > 0:
                     if abs(price - upper) < 1e-6:
                         limit_note = '末筆漲停'
@@ -27010,6 +27051,12 @@ def render_stock_auction_prices(rows, room, mode=None, direction_choice='系統�
                 notes[index] = f"{limit_note or '末筆'} {last['time']:%H:%M:%S}"
                 if stream.get('connection_down') or stream.get('retired'):
                     notes[index] += '｜斷線'
+            if limit:
+                label, sign, evidence_time = limit
+                edge = upper if sign > 0 else lower
+                notes[index] = f'{label} {fmt_price(edge)} {evidence_time:%H:%M:%S}'
+                if item or code in quiet:
+                    notes[index] += f"｜末筆 {limit_frames[code][0]['updated_at']:%H:%M:%S}"
             health = str(row.get('_daytrade_health'))
             if (mode == '當沖' and '進出場預判' in display and health not in ('缺資料', '補齊中')
                     and str(row.get('盤中觸發', '')).startswith('資料不足')):
@@ -27024,6 +27071,28 @@ def render_stock_auction_prices(rows, room, mode=None, direction_choice='系統�
             plan = str(row.get('進出場預判'))
             ended = any(word in plan for word in ('已出場', '取消進場', '失效'))
             if row.get('_預判階段') == 'holding' or any(word in plan for word in ('已進場', '已收盤', '不追價')):
+                continue
+            # A quiet last print can still supply reference levels, never a current lock.
+            quiet_limit = (limit_note and not stream.get('connection_down') and not stream.get('retired')
+                           and not stream.get('auth_error') and clock < dt_time(13, 25)
+                           and _safe_number(row.get('_risk_atr14'), 0) > 0)
+            if (limit or quiet_limit) and not ended and row.get('_預判階段') != 'plan' and '進 ' not in plan:
+                from stock_limit_view import unlock_reference
+                if not limit:
+                    label, sign = limit_note, 1 if limit_note == '末筆漲停' else -1
+                reference = unlock_reference(
+                    sign, upper, lower, _safe_number(row.get('_risk_atr14')),
+                    _safe_number(limit_frames[code][0].get('avg_price')) if limit else None,
+                    direction_choice, round_to_tick, fmt_price)
+                display.at[index, '進出場預判'] = reference
+                display.at[index, '_預判階段'] = 'reference'
+                if '方向依據' in display:
+                    display.at[index, '方向依據'] = label + '｜待恢復成交'
+                if gap:
+                    issue = row.get('_daytrade_issue')
+                    notes[index] += '｜' + (issue if isinstance(issue, str) and issue else health)
+                    if '量能' in display:
+                        display.at[index, '量能'] = '待確認'
                 continue
             if not (gap or blocked or upcoming or ended or '進 ' not in plan):
                 continue
