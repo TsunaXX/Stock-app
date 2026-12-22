@@ -7,7 +7,7 @@ def enabled(row):
     return (
         row.get("市場") == "股票"
         and row.get("策略") == "當沖"
-        and any(tag in str(row.get("策略版本", "")) for tag in ("-sd2-", "-sd3-", "-sd4-", "-sd5-"))
+        and any(tag in str(row.get("策略版本", "")) for tag in ("-sd2-", "-sd3-", "-sd4-", "-sd5-", "-sd6-"))
     )
 
 
@@ -23,7 +23,11 @@ def sd4(row):
 
 
 def sd5(row):
-    return enabled(row) and "-sd5-" in row["策略版本"]
+    return enabled(row) and ("-sd5-" in row["策略版本"] or sd6(row))
+
+
+def sd6(row):
+    return enabled(row) and "-sd6-" in row["策略版本"]
 
 
 def awaiting_auction(row, last, now):
@@ -56,9 +60,19 @@ def weakness(row, quote, ts, entered, sign, price, decision):
     if entered is None or row.get("資料缺口") or ts.date() != entered.date():
         return ""
     seconds = (ts - entered).total_seconds()
+    peak = row["MFE(R)"]
+    if sd6(row) and seconds >= 120:
+        entry_ref = row.get("模擬進場價") or row["進場價"]
+        risk = row.get("初始風險") or abs(entry_ref - row["停損價"])
+        adverse = sign * (entry_ref - price)
+        prev = row.pop("快砍序號", None)
+        seq, stream = quote.get("序號"), quote.get("串流識別")
+        if peak < 0.15 and risk > 0 and adverse >= 0.55 * risk and seq is not None and stream:
+            if prev == [stream, seq - 1]:
+                return "假突破快砍"
+            row["快砍序號"] = [stream, seq]
     if seconds < 180:
         return ""
-    peak = row["MFE(R)"]
     if peak < .15:
         row.setdefault("動能偏弱時間", ts.isoformat())
     if seconds < 300 or sign * (price - row["進場價"]) >= 0:
@@ -73,7 +87,19 @@ def weakness(row, quote, ts, entered, sign, price, decision):
     return ""
 
 
-def floor_distance(peak, risk, cost, threshold=.65):
+def floor_distance(peak, risk, cost, threshold=.65, *, staged_v6=False):
+    if staged_v6:
+        if peak < 0.45 * risk:
+            return None
+        if peak < threshold * risk:
+            return -0.45 * risk
+        if peak < 0.85 * risk:
+            return cost
+        if peak < 1.15 * risk:
+            return max(cost, 0.40 * risk)
+        if peak < 1.45 * risk:
+            return max(cost, 0.70 * risk)
+        return max(cost, 0.70 * risk, peak - 0.45 * risk)
     if peak < threshold * risk:
         return -0.5 * risk
     if peak < risk:
@@ -179,3 +205,205 @@ def retry_reason(previous, candidate, evidence, elapsed):
     ):
         return "停損後等新結構"
     return ""
+
+
+def _num(row, key):
+    try:
+        value = float(row.get(key))
+        return value if isfinite(value) and value > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def pullback_setup(row, direction, move, rounded, tick_fn):
+    """VWAP/structure pullback-reclaim entry without chasing session extremes."""
+    if direction not in ("多頭", "空頭"):
+        return None
+    clock = str(row.get("_daytrade_data_time") or "")[11:16]
+    if (
+        not ("09:05" <= clock < "13:15")
+        or row.get("_daytrade_open_confirmed") != True
+        or row.get("_daytrade_adaptive") != True
+        or bool(row.get("_data_stale", False))
+    ):
+        return None
+    guard_ready = row.get("_daytrade_guard_ready") == True
+    guard_pb = row.get("_daytrade_guard_pullback_zone") == True
+    guard_reason = str(row.get("_daytrade_guard_reason") or "")
+    if (
+        not (guard_ready or guard_pb)
+        or (row.get("_daytrade_guard_crosses") or 0) > 2
+        or "反覆穿越" in guard_reason
+        or "斜率反向" in guard_reason
+    ):
+        return None
+    close = _num(row, "_daytrade_close")
+    vwap = _num(row, "_daytrade_vwap")
+    open_p = _num(row, "_daytrade_open")
+    atr = _num(row, "_risk_atr14")
+    session_high = _num(row, "_daytrade_session_high")
+    session_low = _num(row, "_daytrade_session_low")
+    pb_low = _num(row, "_daytrade_pullback_low")
+    pb_high = _num(row, "_daytrade_pullback_high")
+    last_high = _num(row, "_daytrade_last_bar_high")
+    last_low = _num(row, "_daytrade_last_bar_low")
+    last_close = _num(row, "_daytrade_last_bar_close")
+    prev_close = _num(row, "_daytrade_prev_bar_close")
+    limit_up = _num(row, "_交易日漲停價") or _num(row, "當日漲停價")
+    limit_down = _num(row, "_交易日跌停價") or _num(row, "當日跌停價")
+    if (
+        None in (
+            close, vwap, open_p, atr, session_high, session_low,
+            pb_low, pb_high, last_high, last_low, last_close, prev_close,
+            limit_up, limit_down,
+        )
+        or limit_down >= limit_up
+    ):
+        return None
+    side = 1 if direction == "多頭" else -1
+    tick = tick_fn(close)
+    session_extreme = session_high if side > 0 else session_low
+    if side * (session_extreme - open_p) <= 0 or side * (session_extreme - vwap) < max(2 * tick, 0.15 * atr):
+        return None
+    if side * (session_extreme - close) < tick:
+        return None
+    pullback_extreme = pb_low if side > 0 else pb_high
+    or_edge = _num(row, "_daytrade_or_high" if side > 0 else "_daytrade_or_low")
+    touched_vwap = side * (pullback_extreme - vwap) <= max(3 * tick, 0.25 * atr)
+    touched_or = (
+        or_edge is not None
+        and side * (session_extreme - or_edge) > 0
+        and side * (pullback_extreme - or_edge) <= max(2 * tick, 0.15 * atr)
+    )
+    if not (touched_vwap or touched_or):
+        return None
+    if side * (pullback_extreme - vwap) < -max(2 * tick, 0.25 * atr):
+        return None
+    if not (-max(tick, 0.10 * atr) <= side * (close - vwap) <= 0.55 * atr):
+        return None
+    if side * (close - pullback_extreme) < tick:
+        return None
+    if side * (last_close - vwap) < 0 or side * (last_close - pullback_extreme) < tick:
+        return None
+    if not (side * (close - last_close) >= 0 or side * (last_close - prev_close) > 0):
+        return None
+    vol = _num(row, "_daytrade_volume_ratio")
+    recent = _num(row, "_daytrade_recent_volume_ratio")
+    adverse = row.get("_stock_market_bias") == ("偏空" if side > 0 else "偏多")
+    if adverse:
+        if vol is None or vol < 1.5 or recent is None or recent < 1.25:
+            return None
+    elif not ((vol is not None and vol >= 0.55) or (recent is not None and recent >= 0.85)):
+        return None
+    anchor = last_high if side > 0 else last_low
+    entry = move(anchor, side)
+    raw_stop = move(min(pullback_extreme, vwap) if side > 0 else max(pullback_extreme, vwap), -side)
+    raw_risk = side * (entry - raw_stop)
+    min_risk = max(3 * tick, 0.18 * atr)
+    max_risk = 0.65 * atr
+    if raw_risk < min_risk:
+        stop = rounded(entry - side * min_risk)
+    elif raw_risk > max_risk:
+        return None
+    else:
+        stop = rounded(raw_stop)
+    risk = side * (entry - stop)
+    if (
+        risk <= 0
+        or not (limit_down <= min(entry, stop) < max(entry, stop) <= limit_up)
+        or side * (close - stop) <= 0
+    ):
+        return None
+    if side * (entry - close) > max(2 * tick, 0.30 * atr) or side * (close - entry) > 0.25 * risk + 1e-9:
+        return None
+    target = rounded(min(limit_up, max(limit_down, entry + side * risk * 1.6)))
+    if side * (target - entry) / risk < 1.25 - 1e-9:
+        return None
+    return {
+        "kind": "盤中回測型",
+        "label": "VWAP回測轉折",
+        "anchor": anchor,
+        "entry": entry,
+        "stop": stop,
+        "target": target,
+        "pullback_entry": True,
+    }
+
+
+def orb_failure_setup(row, direction, move, rounded, tick_fn):
+    """Opening-range failed-breakout reversal once price re-enters range across VWAP."""
+    if direction not in ("多頭", "空頭"):
+        return None
+    clock = str(row.get("_daytrade_data_time") or "")[11:16]
+    if (
+        not ("09:15" <= clock < "12:30")
+        or row.get("_daytrade_phase") != "開盤區間完成"
+        or row.get("_daytrade_open_confirmed") != True
+        or row.get("_daytrade_adaptive") != True
+        or bool(row.get("_data_stale", False))
+        or row.get("_daytrade_guard_ready") != True
+        or str(row.get("_daytrade_guard_reason") or "")
+    ):
+        return None
+    side = 1 if direction == "多頭" else -1
+    if row.get("_stock_market_bias") == ("偏空" if side > 0 else "偏多"):
+        return None
+    failed = row.get("_daytrade_or_failed_low" if side > 0 else "_daytrade_or_failed_high") == True
+    if not failed:
+        return None
+    close = _num(row, "_daytrade_close")
+    vwap = _num(row, "_daytrade_vwap")
+    atr = _num(row, "_risk_atr14")
+    or_high = _num(row, "_daytrade_or_high")
+    or_low = _num(row, "_daytrade_or_low")
+    last_high = _num(row, "_daytrade_last_bar_high")
+    last_low = _num(row, "_daytrade_last_bar_low")
+    limit_up = _num(row, "_交易日漲停價") or _num(row, "當日漲停價")
+    limit_down = _num(row, "_交易日跌停價") or _num(row, "當日跌停價")
+    if (
+        None in (close, vwap, atr, or_high, or_low, last_high, last_low, limit_up, limit_down)
+        or limit_down >= limit_up
+    ):
+        return None
+    if not (or_low < close < or_high) or side * (close - vwap) <= 0:
+        return None
+    if row.get("_daytrade_confirmation") != direction:
+        return None
+    vol = _num(row, "_daytrade_volume_ratio")
+    recent = _num(row, "_daytrade_recent_volume_ratio")
+    if not ((vol is not None and vol >= 0.75) or (recent is not None and recent >= 1.15)):
+        return None
+    tick = tick_fn(close)
+    anchor = last_high if side > 0 else last_low
+    entry = move(anchor, side)
+    stop_ref = min(last_low, vwap) if side > 0 else max(last_high, vwap)
+    raw_stop = move(stop_ref, -side)
+    raw_risk = side * (entry - raw_stop)
+    min_risk = max(3 * tick, 0.20 * atr)
+    max_risk = 0.70 * atr
+    if raw_risk < min_risk:
+        stop = rounded(entry - side * min_risk)
+    elif raw_risk > max_risk:
+        return None
+    else:
+        stop = rounded(raw_stop)
+    risk = side * (entry - stop)
+    if risk <= 0:
+        return None
+    target = rounded(min(limit_up, max(limit_down, entry + side * risk * 1.6)))
+    if (
+        not (limit_down <= min(entry, stop, target) < max(entry, stop, target) <= limit_up)
+        or side * (target - entry) / risk < 1.25 - 1e-9
+        or side * (entry - close) > max(2 * tick, 0.30 * atr)
+        or side * (close - entry) > 0.25 * risk + 1e-9
+    ):
+        return None
+    return {
+        "kind": "假突破反轉型",
+        "label": "開盤假突破反轉",
+        "anchor": anchor,
+        "entry": entry,
+        "stop": stop,
+        "target": target,
+        "pullback_entry": True,
+    }

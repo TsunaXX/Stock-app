@@ -20,6 +20,7 @@ import requests
 
 import short_wave_v4 as wave4
 import stock_day
+import futures_day
 import index_policy
 
 logger = logging.getLogger(__name__)
@@ -418,7 +419,7 @@ def event(record, state, ts, reason='', evidence=None, *, quote_context=None):
             causes.append(reason)
     if state in ('監控中斷', '資料不足') and record.get('模擬進場價') is None:
         record['未進場分類'] = '成交證據不足' if record.get('資料缺口') else '暖機等待'
-    protection = {key: record[key] for key in ('保利價', '保利淨額', '保利最大浮盈', '初始風險') if key in record} if reason.startswith('保利') or (reason == '縮減風險' and stock_day.enabled(record)) else {}
+    protection = {key: record[key] for key in ('保利價', '保利淨額', '保利最大浮盈', '初始風險') if key in record} if reason.startswith('保利') or (reason == '縮減風險' and (stock_day.enabled(record) or futures_day.enabled(record))) else {}
     identity = '|'.join([record['交易ID'], state, ts, reason]) + (json.dumps(protection, sort_keys=True) if protection else '')
     if evidence:
         identity += json.dumps(evidence, ensure_ascii=False, sort_keys=True)
@@ -607,7 +608,7 @@ def restore_profit_protection(row):
     if row.get('保利價') is not None or row.get('保利淨額') is not None:
         row['保利狀態'] = ('縮減風險' if wave4.enabled(row) and not wave4.night(row) and
                          row.get('保利最大浮盈', 0) < row.get('初始風險', 0) else '保利中')
-    if (stock_day.enabled(row) and row.get('保利價') is not None
+    if ((stock_day.enabled(row) or futures_day.enabled(row)) and row.get('保利價') is not None
             and row.get('模擬進場價') is not None
             and (row['保利價'] - row['模擬進場價']) * (1 if row['方向'] in ('多頭','偏多') else -1) < 0):
         row['保利狀態'] = '縮減風險'
@@ -643,7 +644,8 @@ def update_profit_protection(row, price, text, pnl=None):
         row['保利最大浮盈(R)'] = round(peak / risk, 4)
         staged = wave4.enabled(row)
         trend = index_policy.trend(row)
-        start = .5 if stock_day.enabled(row) or wave4.night(row) else .7 if staged else 1.
+        is_sd6_or_fd2 = stock_day.sd6(row) or futures_day.enabled(row)
+        start = .45 if is_sd6_or_fd2 else (.5 if stock_day.enabled(row) or wave4.night(row) else .7 if staged else 1.)
         if trend and wave4.night(row):
             start = trend['night_start_r']
         weak_index = index_policy.adaptive(row) and not trend
@@ -655,8 +657,9 @@ def update_profit_protection(row, price, text, pnl=None):
         slip = row['跳動點'] * row['成本設定']['slippage_ticks']
         # Solve the exact existing fee/tax definition, including adverse exit slippage.
         lo, hi = 0., peak
-        threshold = row.get('保本門檻R', .65) if stock_day.adaptive_exit(row) else .65
-        for _ in range(0 if stock_day.enabled(row) and peak < threshold * risk else 40):
+        threshold = (row.get('保本門檻R', .55 if futures_day.enabled(row) else .65)
+                     if (stock_day.adaptive_exit(row) or futures_day.enabled(row)) else .65)
+        for _ in range(0 if (stock_day.enabled(row) or futures_day.enabled(row)) and peak < threshold * risk else 40):
             distance = (lo + hi) / 2
             result = trade_pnl(row, entry + sign * (distance - slip))
             if result is None:
@@ -678,7 +681,11 @@ def update_profit_protection(row, price, text, pnl=None):
         if early_cover:
             distance = hi + row['跳動點']
         if stock_day.enabled(row):
-            distance = stock_day.floor_distance(peak, risk, hi, threshold)
+            distance = stock_day.floor_distance(peak, risk, hi, threshold, staged_v6=stock_day.sd6(row))
+        elif futures_day.enabled(row):
+            distance = futures_day.floor_distance(peak, risk, hi, threshold)
+        if distance is None:
+            return
         candidate = entry + sign * distance
         step = Decimal(str(protection_tick(row, candidate)))
         candidate = float((Decimal(str(candidate)) / step).to_integral_value(rounding=ROUND_CEILING if sign > 0 else ROUND_FLOOR) * step)
@@ -690,7 +697,7 @@ def update_profit_protection(row, price, text, pnl=None):
         row['保利價'] = candidate if old is None else (max(old, candidate) if sign > 0 else min(old, candidate))
         changed = old != row['保利價']
     row['保利狀態'] = '縮減風險' if wave4.enabled(row) and not wave4.night(row) and peak < risk and not index_policy.adaptive(row) else '保利中'
-    if not legs and ((stock_day.enabled(row) and peak < threshold * risk) or (index_policy.adaptive(row) and sign*(row['保利價']-entry) < 0)):
+    if not legs and (((stock_day.enabled(row) or futures_day.enabled(row)) and peak < threshold * risk) or (index_policy.adaptive(row) and sign*(row['保利價']-entry) < 0)):
         row['保利狀態'] = '縮減風險'
     if changed:
         row.setdefault('保利啟動時間', text)
@@ -1022,7 +1029,7 @@ def advance(record, quote):
         if invalid or (row.get('策略') == '當沖' and str(row.get('交易日')) != str(quote.get('交易日'))):
             event(row, '訊號失效', text, '未進場前已越過停損或交易日已結束')
             return row
-        if stock_day.sd4(row):
+        if stock_day.sd4(row) or futures_day.enabled(row):
             created = stamp(row.get('建立時間'))
             if created is None or (ts - created).total_seconds() >= stock_day.PLAN_LIFETIME_SECONDS:
                 event(row, '訊號失效', text, '等待滿12分鐘，重新評估')
@@ -1121,6 +1128,9 @@ def advance(record, quote):
         if stock_day.adaptive_exit(row):
             row.update(stock_day.fill_context(row, quote, sign, price, text[11:16]))
             row['成交停損淨損益'] = entry_economics(row, price)['停損淨損益']
+        elif futures_day.enabled(row):
+            row.update(futures_day.fill_context(row, quote, sign, price, text[11:16]))
+            row['成交停損淨損益'] = entry_economics(row, price)['停損淨損益']
         if row.get('識別版本') == 2:
             row['進場觸發時間'] = text
             row['成交證據識別'] = {key: quote.get(key) for key in ('來源時間', '序號', '串流識別', '價格', '權利金證據') if key in quote}
@@ -1175,7 +1185,7 @@ def advance(record, quote):
     reached_close = (cutoff.hour == 13 and cutoff.minute >= (30 if row['市場'] == '股票' else 45)) or (row['市場'] == '期貨' and cutoff.hour == 5)
     close_session = quote.get('收盤確認', False) and reached_close and row['策略'] == '當沖'
     early = ''
-    if stock_day.enabled(row) and protected and (stopped or sign * (floor - fill) < 0):
+    if (stock_day.enabled(row) or futures_day.enabled(row)) and protected and (stopped or sign * (floor - fill) < 0):
         stopped, protected = True, False
     if wave4.enabled(row):
         if protected and (stopped or row.get('保利狀態') == '縮減風險'):
@@ -1185,6 +1195,9 @@ def advance(record, quote):
     if stock_day.adaptive_exit(row) and not (stopped or targeted or protected or close_session):
         early = stock_day.weakness(row, quote, ts, stamp(row.get('進場時間')), sign, price,
                                    stamp(quote.get('進場品質時間')))
+    elif futures_day.enabled(row) and not (stopped or targeted or protected or close_session):
+        early = futures_day.weakness(row, quote, ts, stamp(row.get('進場時間')), sign, price,
+                                     stamp(quote.get('進場品質時間')))
     if index_policy.policy(row) and not (stopped or targeted or protected or close_session or early):
         early = index_policy.weakness(row, ts, stamp(row['進場時間']), price, sign)
     closing_now = bool(stopped or targeted or protected or close_session or early)
@@ -2326,10 +2339,10 @@ class ModelTracker:
                         self.health['記錄缺序次數'] = self.health.get('記錄缺序次數',0)+1
                     sample = {**quote, **tick}
                     # A new decision applies from its publication time, never to earlier observed fills.
-                    tick_time = stamp(tick.get('來源時間')) if continuous and (updated.get('模擬進場價') is None or stock_day.adaptive_exit(updated)) else None
+                    tick_time = stamp(tick.get('來源時間')) if continuous and (updated.get('模擬進場價') is None or stock_day.adaptive_exit(updated) or futures_day.enabled(updated)) else None
                     if tick_time is not None and permission_time <= tick_time < current_time:
                         sample.update({field: permission.get(field) for field in ('進場缺項', '進場品質許可', '進場品質方向', '進場品質時間', '進場型態識別', '指標快照', '進場型態版本')})
-                        if stock_day.adaptive_exit(updated):
+                        if stock_day.adaptive_exit(updated) or futures_day.enabled(updated):
                             sample['市場環境'] = permission.get('市場環境')
                     previous = updated
                     updated = self._advance_with_gap_capture(db, updated, sample)
@@ -2487,6 +2500,12 @@ class ModelTracker:
                             if reason:
                                 row['重入等待原因'] = reason
                                 continue
+                        elif futures_day.enabled(row):
+                            reason = futures_day.retry_reason(row, current_candidate, quote.get('指標快照') or {},
+                                                              (evaluated - closed_time).total_seconds())
+                            if reason:
+                                row['重入等待原因'] = reason
+                                continue
                         cleared = {'來源時間': evaluated.isoformat(), '型態':'策略重驗',
                                    '序號':seq, '串流識別':stream, '價格':price}
                     reference_entry = current_candidate['進場價'] if fresh else row['進場價']
@@ -2543,7 +2562,7 @@ class ModelTracker:
                                 row['重入等待原因'] = quality['未建立原因']
                                 row['重入解除'] = cleared
                                 continue
-                        if stock_day.enabled(row):
+                        if stock_day.enabled(row) or futures_day.enabled(row):
                             seed['連續停損'] = row.get('連續停損', 0) + 1 if row.get('出場原因') == '停損' else 0
                         candidate = new_trade(seed)
                         if index_policy.adaptive(candidate):
@@ -2635,7 +2654,7 @@ class ModelTracker:
                     old_hit = price >= row['進場價'] if row['方向'] in ('多頭','偏多') else price <= row['進場價']
                     new_shape = (permission.get('進場型態識別')
                                  and permission['進場型態識別'] != row.get('進場型態識別', '突破'))
-                    expired = stock_day.sd4(row) and row.get('訊號失效原因') == '等待滿12分鐘，重新評估'
+                    expired = (stock_day.sd4(row) or futures_day.enabled(row)) and row.get('訊號失效原因') == '等待滿12分鐘，重新評估'
                     if expired and allowed and continuous and cleared is None and permission_time > invalidated:
                         cleared = {'來源時間': ts.isoformat(), '序號': seq, '串流識別': stream, '型態': '逾時重估'}
                         row['新訊號觸發狀態'] = '已解除'
