@@ -166,7 +166,7 @@ def vwap_guard(bars, price, vwap, tick, previous_side=None):
     if price is None or vwap is None or tick is None or tick <= 0:
         return {'side': None, 'ready': False, 'reason': '等待均價資料'}
     buffer = tick * 2
-    slope, crosses, recent_high, recent_low = None, 0, None, None
+    slope, crosses, recent_high, recent_low, volatility = None, 0, None, None, None
     if isinstance(bars, pd.DataFrame) and not bars.empty:
         required = {'High', 'Low', 'Close', 'Volume'}
         if required.issubset(bars.columns):
@@ -202,6 +202,18 @@ def vwap_guard(bars, price, vwap, tick, previous_side=None):
     # A clear escape from the whole recent range releases the chop veto immediately.
     escaped = (recent_high is not None and price > recent_high + buffer) or (
         recent_low is not None and price < recent_low - buffer)
+    pullback_side = side
+    if pullback_side is None and not choppy and recent_high is not None and recent_low is not None and slope is not None:
+        if slope > tick * 0.05 and recent_high > vwap + buffer:
+            pullback_side = 'long'
+        elif slope < -tick * 0.05 and recent_low < vwap - buffer:
+            pullback_side = 'short'
+    slope_ok = (slope is None) or (pullback_side == 'long' and slope >= -buffer / 10) or (
+        pullback_side == 'short' and slope <= buffer / 10)
+    pullback_zone = bool(
+        not outside and not choppy and crosses <= 2 and pullback_side in ('long', 'short')
+        and slope_ok and recent_high is not None and recent_low is not None
+    )
     if choppy and not escaped:
         reason = '均價反覆穿越，等待脫離震盪區'
     elif not outside:
@@ -212,7 +224,11 @@ def vwap_guard(bars, price, vwap, tick, previous_side=None):
     else:
         reason = ''
     return {'side': side, 'ready': not reason, 'reason': reason,
-            'buffer': buffer, 'slope': slope, 'crosses': crosses}
+            'buffer': buffer, 'slope': slope, 'crosses': crosses,
+            'pullback_zone': pullback_zone,
+            'pullback_side': pullback_side if pullback_zone else None,
+            'recent_high': recent_high, 'recent_low': recent_low,
+            'volatility': volatility}
 
 
 class BackgroundJobs:

@@ -128,6 +128,7 @@ def test_short_history_atr_keeps_first_and_previous_close(futures_calculations, 
 
 
 def test_cpu_alias_is_exact_and_later_rules_get_new_versions():
+    import futures_day
     ns = load_app_symbols('calculate_futures_strategy_levels', 'enrich_futures_strategy_rows',
                           'calculate_entry_confidence', 'model_tracking_samples')
     source = Path(__file__).parents[1] / 'app.py'
@@ -136,16 +137,17 @@ def test_cpu_alias_is_exact_and_later_rules_get_new_versions():
     node.decorator_list = []
     ns.update(inspect=inspect, MODEL_VERSION=model.VERSION)
     exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])), source, 'exec'), ns)
-    fingerprint = ns['data_version']([model.PROTECTION_POLICY, *[inspect.getsource(ns[name]) for name in (
-        'calculate_futures_strategy_levels', 'enrich_futures_strategy_rows',
-        'calculate_entry_confidence', 'model_tracking_samples', 'strategy_execution_terms',
-        'check_plan_execution', 'entry_economics', 'executable_entry_band')]])[:10]
-    expected = model.VERSION + '-exec2-' + {'578502e861': '8cd2e45492', '2d397f2aeb': '04786be43f',
-                                        '00a6f6aa0a': '04786be43f'}.get(fingerprint, fingerprint)
+    fingerprint = ns['data_version']([model.PROTECTION_POLICY, *[inspect.getsource(fn) for fn in (
+        ns['calculate_futures_strategy_levels'], ns['enrich_futures_strategy_rows'],
+        ns['calculate_entry_confidence'], futures_day.plan_intraday_setup,
+        futures_day.floor_distance, futures_day.weakness,
+        ns['model_tracking_samples'], ns['strategy_execution_terms'],
+        ns['check_plan_execution'], ns['entry_economics'], ns['executable_entry_band'])]])[:10]
+    expected = model.VERSION + '-exec2-' + fingerprint + '-fd2'
     assert ns['get_model_rules_version'](False) == expected
     def future_strategy(*args):
         return 'Different rules require a new version'
     ns['calculate_futures_strategy_levels'] = future_strategy
     assert ns['get_model_rules_version'](False) != expected
     ns['data_version'] = lambda data: '10833cdc0b'
-    assert ns['get_model_rules_version'](False) == model.VERSION + '-exec2-10833cdc0b'
+    assert ns['get_model_rules_version'](False) == model.VERSION + '-exec2-10833cdc0b-fd2'
