@@ -22,3 +22,4 @@ description: 維護本專案的股票、期貨、選擇權、費波圖表、行�
 - 執行 `python -m py_compile app.py` 與 `python -m pytest -q`。
 - 涉及頁面流程時使用 Streamlit AppTest；外部網路在測試環境失敗不算成功路徑，需另驗證 fallback。
 - 檢查 `git diff`，不得覆蓋使用者或其他任務的無關修改。
+- 建立 PR 後若 CI（Python 3.12／3.14）全數通過，直接合併至 main（採 merge commit）並依 AGENTS.md 同步更新 PROJECT_STATUS.md，無須再逐次詢問；若 CI 失敗或有衝突則先修復再合併。

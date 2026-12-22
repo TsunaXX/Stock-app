@@ -1,11 +1,10 @@
 # Stock-app 專案狀態
 
-## 2026-12-22 股期戰略室盤中策略升級（SD6／FD2，本機分支待推送）
+## 2026-12-22 股期戰略室盤中策略升級（SD6／FD2）
 
-- 功能程式基準 `3527b81`，開發分支 `feat/intraday-pullback-sd6-fd2`（基於 `main` `414ca32`，**尚未推送或合併至 GitHub `main`**）。未更動 Apps Script、Google Sheet 結構或歷史交易資料；`SD2`–`SD5` 與舊版期貨紀錄以版本尾碼（`-sd6-rr12`／`-fd2`）隔離保留。
+- 功能程式基準 `3527b81`，基準 `main` `414ca32`；前次回退分支 `backup/pre-intraday-p0p1`（`20e3fcd`）保留不變。未更動 Apps Script、Google Sheet 結構或歷史交易資料；`SD2`–`SD5` 與舊版期貨紀錄以版本尾碼（`-sd6-rr12`／`-fd2`）隔離保留。
 - 涵蓋：`market_automation.vwap_guard` 新增向後相容回測帶欄位；股票 `SD6`（`VWAP回測轉折`、`開盤假突破反轉`、健康分 K 靜止分鐘容忍、日 ATR 乖離與處置／注意硬阻擋分離、逆大盤收緊、信心分調整、2-tick `假突破快砍` 與強化分段保利）；期貨 `FD2`（新增 `futures_day.py`：`期貨VWAP回測承接`、`開盤假突破反轉`、`結構壓縮突破`、漲跌停貼近均價救援 `vwap_pullback_rescue`、逆大盤突破否決、價差逾 3 跳阻擋、12 分逾時重估、2-tick `假突破快砍`、強化分段保利與停損後 60 秒冷卻）。
-- 本機驗證（此回合實跑）：`python3 -m py_compile *.py` 與 `python3 -m ruff check *.py tests --select=E9,F63,F7,F82` 通過；`tests/test_intraday_sd6_fd2.py` 22/22 通過；11 支定向回歸測試（`-n auto`）417/417 通過；全套 `pytest -n auto -q` 1,099/1,100 通過（唯一失敗為既有紀錄的 VM SQLite 負載抖動項目 `test_slow_cloud_does_not_block_ordered_local_evidence_or_retry[False]`；單獨重跑 `-k` 該項 1/2 通過，`[False]` 於 `wait_for(5s)` 逾時）。
-- 狀態：待推送／待開 PR 合併／待部署／待盤中實盤驗收；正式站執行版本與實盤成效目前未知／未核對。
+- 驗證：`python3 -m py_compile *.py` 與 `python3 -m ruff check *.py tests --select=E9,F63,F7,F82` 通過；`tests/test_intraday_sd6_fd2.py` 22/22 通過；11 支定向回歸測試（`-n auto`）417/417 通過。本機全套 `pytest -n auto -q` 1,099/1,100 通過（唯一失敗為既有紀錄的 VM SQLite 負載抖動項目 `test_slow_cloud_does_not_block_ordered_local_evidence_or_retry[False]`；單獨重跑 `-k` 該項 1/2 通過）。[PR #191](https://github.com/TsunaXX/Stock-app/pull/191) 於 2026-12-22 11:54:08（Asia/Taipei）合併至 `main` `e40daf6`；[CI](https://github.com/TsunaXX/Stock-app/actions/runs/50966100719) Python 3.12（358.04s）、3.14（364.87s）各 1,100 項全數通過。正式站執行版本及盤中實盤待驗收。
 
 ## 2026-12-22 盤中稽核補強（11 項）
 
@@ -50,11 +49,11 @@
 | 專案識別 | stock-app |
 | 主要倉庫 | TsunaXX/Stock-app |
 | 備份倉庫 | XTsunaX/Stock-app；本檔不代表備份已完成最新同步 |
-| 開發分支 | `main`（回退分支 `backup/pre-intraday-p0p1` @ `20e3fcd`） |
-| 最近功能程式基準 | `43027b6`（PR #190 合併至 `main` `21700a2`） |
+| 開發分支 | `main`（回退基準 `414ca32`；前次回退分支 `backup/pre-intraday-p0p1` @ `20e3fcd`） |
+| 最近功能程式基準 | `3527b81`（PR #191 合併至 `main` `e40daf6`） |
 | 正式 Release | 本次未建立 Release |
 | 正式部署版本 | 未知／未核對。前次既有紀錄：[PR #185](https://github.com/TsunaXX/Stock-app/pull/185) 2026-12-20 12:13:02 合併，Apps Script 第 21 版 12:09 部署，Streamlit 12:13:06 更新。 |
-| 電腦本機版本／未提交修改 | 分支 `feat/intraday-pullback-sd6-fd2`（功能程式 `3527b81`，基於 `main` `414ca32`，尚未推送至 GitHub） |
+| 電腦本機版本／未提交修改 | 未知／未核對（此次已同步推送至 GitHub `main`） |
 
 ## 當前結果
 

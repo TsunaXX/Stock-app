@@ -12,7 +12,7 @@
   - 防護與執行：逆大盤禁止盲目追突破（`等待｜逆勢突破等回測守穩`）；接近漲跌停空間不足時嘗試 `vwap_pullback_rescue`（僅貼近均價時降解為回測確認，遠離均價則等待不追價）；`model_tracking_samples` 阻擋買賣價差 `spread_ticks > 3`；`update_futures_live_rows` 僅在 `market_bias is not None` 時以位置參數傳入以維持既有測試相容。
   - 生命週期與保利：等待滿 12 分鐘失效並可逾時重估；2 筆連續序號 `假突破快砍`；沿用 `SD6` 強化分段保利曲線；停損後至少冷卻 60 秒且須避開原價並位於均價同側。
 - 版本隔離與相容：以 `-sd6-` 與 `-fd2` 隔離，既有 `SD2`–`SD5` 與舊期貨紀錄維持原邏輯；**零 Apps Script 與 Google Sheet 結構變更**（維持期貨 `min_rr=1.3` 與 `executable-reset-v1` 觸發條件相容）。
-- 測試與回退：見 `tests/test_intraday_sd6_fd2.py`（涵蓋實函式 AppTest、`calculate_futures_strategy_levels` 端對端與 `mt.advance` 分段保利）及 `tests/test_cpu_refresh.py`。回退基準為 `main` `414ca32`；本機分支 `feat/intraday-pullback-sd6-fd2` 尚未推送或合併至 `main`。
+- 測試與回退：見 `tests/test_intraday_sd6_fd2.py`（涵蓋實函式 AppTest、`calculate_futures_strategy_levels` 端對端與 `mt.advance` 分段保利）及 `tests/test_cpu_refresh.py`。回退基準為 `main` `414ca32`；已透過 [PR #191](https://github.com/TsunaXX/Stock-app/pull/191) 合併至 `main` `e40daf6`。
 
 ## 股票盤中稽核補強（2026-12-22）
 
