@@ -7,7 +7,7 @@
 - 追價與過價回測（`index_policy.py`、`model_tracking.py`）：短波 IG5 追價上限由 `0.25R` 收緊至 `short_chase_r = 0.15`（同步套用於 `entry_quality_reason`、`executable_entry_band`、`advance` 與 `追價界線`）。發布當下若已越過進場價達 `published_chase_ticks = 2` 跳，標記 `發布已過價` 並在 `confirm` 強制先回測至原點再收復守價；未過價計畫維持原兩筆續強確認。
 - 同向失敗冷卻（`short_wave_v4.py`、`model_tracking.py`、`app.py`）：`streak` 與 SQLite／游標同步帶入 `last_failure_direction`。IG5 同向第 1 敗冷卻 `180` 秒並等新完成 5 分 K、第 2 敗冷卻 `300` 秒並等新完成 5 分 K；反向轉折維持 `30` 秒；連續失敗滿 3 次須等新 5 分 K 且達三週期 `短波共振`（不再放行 60 分盤整）。
 - 保護曲線（`index_policy.py`、`model_tracking.py`、`app.py`）：停用 IG5 的兩筆 `0.40R` 提早護本（`cover_ready` 僅保留給 `revision == 4` 舊倉）。IG5 共振單自 `0.75R` 起保本加一跳、`1.00R → 0.40R`、`1.30R → 0.70R`、`1.55R+ → peak - 0.55R`；非共振自 `0.45R` 起護本加一跳、`0.90R → 0.40R`、`1.25R → 0.70R`、`1.50R+ → peak - 0.50R`。`index_plan_protection_card` 僅在 `revision == 4` 顯示「兩筆 0.4R 護本」。
-- 隔離與回退：僅影響新發布的微台 `短波5分K` 計畫，既有 IG4 持倉、`日線／15分K`、`日線／60分K`、股票當沖、期貨當沖、Apps Script 與 Google Sheet 結構均維持不變；舊待進場隨升版退場。測試見 `tests/test_index_ig5.py`，既有相容鎖定見 `tests/test_index_ig2.py`、`tests/test_short_wave_night.py`、`tests/test_index_policy.py`。回退基準為 `main` `7538c79`（建議待無持倉與待同步歸零後切換）。
+- 隔離與回退：僅影響新發布的微台 `短波5分K` 計畫，既有 IG4 持倉、`日線／15分K`、`日線／60分K`、股票當沖、期貨當沖、Apps Script 與 Google Sheet 結構均維持不變；舊待進場隨升版退場。測試見 `tests/test_index_ig5.py`，既有相容鎖定見 `tests/test_index_ig2.py`、`tests/test_short_wave_night.py`、`tests/test_index_policy.py`。回退基準為 `main` `7538c79`（建議待無持倉與待同步歸零後切換）；已透過 [PR #192](https://github.com/TsunaXX/Stock-app/pull/192) 合併至 `main` `85ee948`（標籤 `IG5-aeff1e28`）。
 
 ## 股期戰略室盤中策略升級 SD6／FD2（2026-12-22）
 

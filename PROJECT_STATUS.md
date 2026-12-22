@@ -5,7 +5,7 @@
 - 功能程式基準 `9b015fa`，基準 `main` `7538c79`；前次回退分支 `backup/pre-intraday-p0p1`（`20e3fcd`）保留不變。未更動 Apps Script、Google Sheet 結構、歷史交易資料、`15/60 分 K` 或股期當沖規則；既有 `IG4` 持倉續用原快照，舊待進場隨升版退場。
 - 覆盤摘要（2026-10-13～2026-12-23 Google Sheet 唯讀核對 1,767 筆 `短波5分K`，230 筆完整驗證平倉，IG1～IG4 缺口率 0/106）：全紀錄勝率 47.0%、淨損 -10,748 元（原始優勢 +1,950 元遭滑價 -4,600 與費稅 -8,098 吞噬）；其中 `IG1` 為唯一正報酬版本（52 筆，勝率 53.8%，+1,118 元，PF 1.23），`IG4` 勝率 52.0% 卻因保利均賺崩至 +24.9 元而淨損 -1,470 元。反事實篩檢（現代 v5 157 筆基準 -3,788 元、2/5 正日）顯示疊加站離 EMA5、雙週期同向、同向冷卻與 0.15R 追價後翻正至 +2,610 元（64 筆，PF 1.43，4/5 正日），再排除發布即過價秒追達 +4,216 元（42 筆，PF 2.31，4/5 正日，尚未計入分段保利改善）。
 - 涵蓋（`index_policy.json` `revision: 5`／`IG5-`）：5/15 分同向與 EMA5 淨空（`>= max(2.0, 0.08*ATR)` 及前根收盤同側，`get_cached_short_wave_plan` 拉回保留淨空）；同向失敗冷卻（1 敗 180s／2 敗 300s 並等新 5 分 K，反向 30s，3 敗須三週期共振，發布與寫入端同步）；追價收緊至 `0.15R`；`發布已過價`（`>= 2` 跳）強制回測收復守價；取消 IG5 兩筆 `0.40R` 刮痧護本並啟用單調分段鎖利（共振 `0.75R→保本+1跳／1.00R→0.40R／1.30R→0.70R／1.55R+→peak-0.55R`；非共振 `0.45R→保本+1跳／0.90R→0.40R／1.25R→0.70R／1.50R+→peak-0.50R`）。詳見 `docs/MAINTENANCE_REFERENCE.md`。
-- 驗證：`python3 -m py_compile *.py` 與 `python3 -m ruff check *.py tests --select=E9,F63,F7,F82` 通過；`tests/test_index_ig5.py` 13/13 通過；`tests/test_index_ig2.py` 27/27 通過；本機全套 `pytest -n auto -q` 1,111/1,113 通過（唯一失敗為既有紀錄的 VM SQLite 寫入耗時逾 `release.wait(10)` 抖動項目 `test_slow_cloud_does_not_block_ordered_local_evidence_or_retry[False/True]`，單獨重跑亦逾 `release.wait(10)`）。待建立 PR 並確認 GitHub Actions Python 3.12／3.14 CI 通過後合併；正式站執行版本及夜盤實盤待驗收。
+- 驗證：`python3 -m py_compile *.py` 與 `python3 -m ruff check *.py tests --select=E9,F63,F7,F82` 通過；`tests/test_index_ig5.py` 13/13 通過；`tests/test_index_ig2.py` 27/27 通過；本機全套 `pytest -n auto -q` 1,111/1,113 通過（唯一失敗為既有紀錄的 VM SQLite 寫入耗時逾 `release.wait(10)` 抖動項目 `test_slow_cloud_does_not_block_ordered_local_evidence_or_retry[False/True]`，單獨重跑亦逾 `release.wait(10)`）。[PR #192](https://github.com/TsunaXX/Stock-app/pull/192) 於 2026-12-22 22:07:49（Asia/Taipei）合併至 `main` `85ee948`（新策略標籤 `IG5-aeff1e28`）；[CI](https://github.com/TsunaXX/Stock-app/actions/runs/51075858084) Python 3.12（485.02s）、3.14（434.85s）各 1,113 項全數通過。正式站執行版本及夜盤實盤待驗收。
 
 ## 2026-12-22 股期戰略室盤中策略升級（SD6／FD2）
 
@@ -56,8 +56,8 @@
 | 專案識別 | stock-app |
 | 主要倉庫 | TsunaXX/Stock-app |
 | 備份倉庫 | XTsunaX/Stock-app；本檔不代表備份已完成最新同步 |
-| 開發分支 | `main`（回退基準 `414ca32`；前次回退分支 `backup/pre-intraday-p0p1` @ `20e3fcd`） |
-| 最近功能程式基準 | `3527b81`（PR #191 合併至 `main` `e40daf6`） |
+| 開發分支 | `main`（回退基準 `7538c79`；前次回退分支 `backup/pre-intraday-p0p1` @ `20e3fcd`） |
+| 最近功能程式基準 | `9b015fa`（PR #192 合併至 `main` `85ee948`，`IG5-aeff1e28`） |
 | 正式 Release | 本次未建立 Release |
 | 正式部署版本 | 未知／未核對。前次既有紀錄：[PR #185](https://github.com/TsunaXX/Stock-app/pull/185) 2026-12-20 12:13:02 合併，Apps Script 第 21 版 12:09 部署，Streamlit 12:13:06 更新。 |
 | 電腦本機版本／未提交修改 | 未知／未核對（此次已同步推送至 GitHub `main`） |
