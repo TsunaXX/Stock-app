@@ -202,7 +202,7 @@ def test_ig3_session_parity(sign):
     ns = load_app_symbols('prepare_short_wave_spec', '_safe_number', 'index_plan_protection_card', 'model_protection_text')
     prepare = ns['prepare_short_wave_spec']
     direction = '偏多' if sign == 1 else '偏空'
-    cfg = index_policy.current()
+    cfg = dict(index_policy.current(), revision=3)
     versions = set()
     for hour in (10, 19, 2):
         now = datetime.fromisoformat(f'2026-12-18T{hour:02}:05:00+08:00')

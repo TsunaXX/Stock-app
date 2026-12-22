@@ -531,8 +531,9 @@ def entry_quality_reason(row, price):
     if not row.get('進場品質檢查') or row.get('選擇權腿') or row.get('策略') != '當沖':
         return ''
     sign = 1 if row['方向'] in ('多頭', '偏多') else -1
-    if sign * (price - row['進場價']) > abs(row['進場價'] - row['停損價']) * .25:
-        return '已偏離原進場點超過 0.25R，等待回測'
+    limit = index_policy.short_chase_limit(row)
+    if sign * (price - row['進場價']) > abs(row['進場價'] - row['停損價']) * limit:
+        return f'已偏離原進場點超過 {limit:g}R，等待回測'
     return entry_economics(row, price)['未建立原因']
 
 
@@ -543,7 +544,7 @@ def executable_entry_band(row):
     if entry_economics(row, entry)['未建立原因']:
         return None
     minimum = row.get('最低原始RR', 1.3)
-    lo, hi = 0., min(abs(entry-stop)*.25, max(0., sign*((row['目標價']+minimum*stop)/(1+minimum)-entry)))
+    lo, hi = 0., min(abs(entry-stop)*index_policy.short_chase_limit(row), max(0., sign*((row['目標價']+minimum*stop)/(1+minimum)-entry)))
     for _ in range(18):
         mid = (lo+hi)/2
         if entry_economics(row, entry+sign*mid)['未建立原因']:
@@ -680,6 +681,8 @@ def update_profit_protection(row, price, text, pnl=None):
             distance = max(distance, hi + row['跳動點'])
         if early_cover:
             distance = hi + row['跳動點']
+        if index_policy.short_v5(row):
+            distance = index_policy.short_floor(row, peak, risk, hi, row['跳動點'])
         if stock_day.enabled(row):
             distance = stock_day.floor_distance(peak, risk, hi, threshold, staged_v6=stock_day.sd6(row))
         elif futures_day.enabled(row):
@@ -1100,7 +1103,7 @@ def advance(record, quote):
             return row
         quality_reason = entry_quality_reason(row, price)
         if quality_reason:
-            if wave4.enabled(row) and sign * (price - entry) > abs(entry - stop) * .25:
+            if wave4.enabled(row) and sign * (price - entry) > abs(entry - stop) * index_policy.short_chase_limit(row):
                 row['回測階段'] = '等回測'
             # Keep the original levels and wait; do not relabel an old loss or move the target.
             waiting(row, text, '品質檢查不符', quality_reason)
@@ -2199,8 +2202,8 @@ class ModelTracker:
                         if last and index_policy.duplicate(json.loads(last[0]), row):
                             continue
                     # Another session may have closed a trade since this producer last read the ledger.
-                    latest = [dict(狀態='已平倉', 結案時間=end, 出場原因=reason) for end, reason in db.execute(
-                        """SELECT json_extract(body,'$.結案時間'),json_extract(body,'$.出場原因')
+                    latest = [dict(狀態='已平倉', 結案時間=end, 出場原因=reason, 方向=side) for end, reason, side in db.execute(
+                        """SELECT json_extract(body,'$.結案時間'),json_extract(body,'$.出場原因'),json_extract(body,'$.方向')
                            FROM trades WHERE slot>=? AND slot<? AND state='已平倉'
                            AND json_extract(body,'$.交易日')=? ORDER BY 1 DESC LIMIT 3""",
                         (prefix, prefix + chr(65535), row['交易日']))]
@@ -2211,7 +2214,7 @@ class ModelTracker:
                 if not existing and not same_open:
                     if index_policy.adaptive(row) and row.get('短波鎖定'):
                         sign = 1 if row['方向'] == '偏多' else -1
-                        lo, hi = 0, int(abs(row['進場價']-row['停損價'])*.25 / row['跳動點'])
+                        lo, hi = 0, int(abs(row['進場價']-row['停損價'])*index_policy.short_chase_limit(row) / row['跳動點'])
                         while lo < hi:
                             mid = (lo + hi + 1)//2
                             if entry_quality_reason(row, row['進場價'] + sign*mid*row['跳動點']):

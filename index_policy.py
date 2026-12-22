@@ -37,6 +37,13 @@ def _read(path, window):
             and 30 <= settings['retry_seconds'] <= settings['failure_window']
             and 0 < settings['retry_radius_r'] <= 1):
         raise ValueError('invalid IG4 policy')
+    if settings['revision'] >= 5 and not (
+            0 < settings['ema_clear_atr'] <= .5
+            and 60 <= settings['same_dir_cooldown_seconds'] <= 900
+            and .05 <= settings['short_chase_r'] <= .25
+            and type(settings['published_chase_ticks']) is int
+            and 1 <= settings['published_chase_ticks'] <= 10):
+        raise ValueError('invalid IG5 policy')
     digest = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:8]
     return dict(settings, tag=f"IG{settings['revision']}-{digest}")
 
@@ -82,6 +89,11 @@ def attach(specs, snapshot, settings):
             if ema and atr and atr > 0 and spec.get('進場價'):
                 # Evaluate at the observed price; a distant daily level alone is not an extension.
                 spec['條件快照']['延伸'] = sign*((snapshot.get('live_price') or spec['進場價']) - ema) >= settings['extension_atr']*atr
+        if settings['revision'] >= 5 and kind == KINDS[0]:
+            live = snapshot.get('live_price')
+            sign = 1 if direction == '偏多' else -1
+            if live and spec.get('進場價'):
+                spec['條件快照']['發布已過價'] = sign * (live - spec['進場價']) >= settings['published_chase_ticks']
 
 
 def confirm(row, quote, ts, delta, tick):
@@ -96,11 +108,12 @@ def confirm(row, quote, ts, delta, tick):
     adaptive_guard = adaptive(row)
     reverse = live.get('逆勢', ctx.get('逆勢'))
     extended = adaptive_guard and (ctx.get('延伸') or live.get('延伸'))
+    published_past = bool(cfg['revision'] >= 5 and row.get('短波鎖定') and ctx.get('發布已過價'))
     stressed = (adaptive_guard and row.get('連敗重驗') is not None
                 and ts <= datetime.fromisoformat(row['連敗截止']))
     if (row.get('逆勢確認') or {}).get('近價重試') and not stressed:
         row.pop('逆勢確認', None)
-    required = extended or stressed
+    required = extended or stressed or published_past
     if adaptive_guard and not (required or reverse or row.get('逆勢確認')):
         # Preserve the first advancing breakout. A fading touch from above/below
         # must first stop retreating before it can authorize an entry.
@@ -117,24 +130,24 @@ def confirm(row, quote, ts, delta, tick):
     if not (required or reverse or row.get('逆勢確認')):
         return ''
     def reset():
-        row['逆勢確認'] = {'階段': '等突破'}
+        row['逆勢確認'] = {'階段': '等回測' if published_past else '等突破'}
     seq, stream = quote.get('序號'), quote.get('串流識別')
     if (not stream or seq is None or not quote.get('進場許可')
             or quote.get('許可方向', row['方向']) != row['方向']):
         reset()
         return '等同向許可'
-    proof = row.setdefault('逆勢確認', {'階段': '等突破'})
+    proof = row.setdefault('逆勢確認', {'階段': '等回測' if published_past else '等突破'})
     if (adaptive_guard and proof.get('階段') == '已守價' and proof.get('序號') == seq
             and proof.get('串流') == stream):
         return ''  # The re-entry candidate validates the same confirmed print.
     if proof.get('串流', stream) != stream or seq != proof.get('序號', seq-1) + 1:
         reset()
         proof = row['逆勢確認']
-    if cfg['revision'] >= 4 and stressed and not (extended or reverse):
+    if cfg['revision'] >= 4 and stressed and not (extended or reverse or published_past):
         proof['近價重試'] = True
     proof.update(串流=stream, 序號=seq)
     stage = proof['階段']
-    if stressed and not (reverse or extended) and stage in ('等突破', '等回測') and delta >= tick and delta > row['連敗重驗']:
+    if stressed and not (reverse or extended or published_past) and stage in ('等突破', '等回測') and delta >= tick and delta > row['連敗重驗']:
         proof.update(階段='等守價', 時間=ts.isoformat(), 收復距離=delta, 新突破=True)
         return '等守價'
     if stage == '等突破' and delta >= tick:
@@ -198,10 +211,42 @@ def short_rules(row):
         return cfg
 
 
+def short_v5(row):
+    cfg = short_rules(row)
+    return cfg if cfg and cfg.get('revision', 0) >= 5 else None
+
+
+def short_chase_limit(row):
+    cfg = short_v5(row)
+    return cfg['short_chase_r'] if cfg else .25
+
+
+def short_floor(row, peak, risk, cost, tick):
+    cfg = short_v5(row)
+    if not cfg or risk <= 0:
+        return None
+    base = cost + tick
+    if row.get('進場共振'):
+        if peak >= 1.55 * risk:
+            return max(base, peak - cfg['night_trail_r'] * risk)
+        if peak >= 1.3 * risk:
+            return max(base, .7 * risk)
+        if peak >= risk:
+            return max(base, .4 * risk)
+        return base
+    if peak >= 1.5 * risk:
+        return max(base, peak - .5 * risk)
+    if peak >= 1.25 * risk:
+        return max(base, .7 * risk)
+    if peak >= .9 * risk:
+        return max(base, .4 * risk)
+    return base
+
+
 def cover_ready(row, sign, price, text):
     # Confirm against current ordered trades, never a historical high or a gap estimate.
     cfg = short_rules(row)
-    if not cfg:
+    if not cfg or cfg.get('revision', 0) >= 5:
         return False
     prev = row.pop('護本確認', None)
     seq, stream = row.get('最後序號'), row.get('串流識別')

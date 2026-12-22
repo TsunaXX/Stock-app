@@ -1,5 +1,9 @@
 {
-  "revision": 4,
+  "revision": 5,
+  "ema_clear_atr": 0.08,
+  "same_dir_cooldown_seconds": 180,
+  "short_chase_r": 0.15,
+  "published_chase_ticks": 2,
   "early_cover_r": 0.4,
   "retry_seconds": 180,
   "retry_radius_r": 0.5,
@@ -13,7 +17,7 @@
   "weak_peak_r": 0.15,
   "failure_loss_r": 0.25,
   "night_start_r": 0.75,
-  "night_trail_r": 0.8,
+  "night_trail_r": 0.55,
   "trend_trail_r": 1.2,
   "reset_r": 0.15
 }
