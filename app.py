@@ -5420,7 +5420,7 @@ def index_plan_protection_card(row):
             elif rules.get('revision', 0) >= 2 and not row.get('進場共振'):
                 threshold = f"{rules['weak_floor_r']:g}R"
             status = f"未達 {threshold}（{row.get('保利最大浮盈(R)', 0) or 0:.2f}R）"
-            if rules.get('early_cover_r') and str(row.get('策略版本', '')).endswith('-短波鎖定5'):
+            if rules.get('early_cover_r') and rules.get('revision') == 4 and str(row.get('策略版本', '')).endswith('-短波鎖定5'):
                 status = f"兩筆 {rules['early_cover_r']:g}R 護本｜原門檻 {threshold}"
     return {'label': '移動保利', 'value': value, 'detail': status,
             'color': '#ffc107' if row and (row.get('資料缺口') or '待確認' in status) else '#40c4ff'}
@@ -5671,7 +5671,8 @@ def calculate_short_wave_plan(api, direction, precise=False):
             'ema_fast': ema_fast, 'ema_slow': ema_slow, 'volume_ratio': volume_ratio,
             **({'completed_bar_end': (pd.Timestamp(data.index[-2]) + pd.Timedelta(minutes=5)).isoformat(),
                 'atr': atr, 'previous_high': float(previous_bar['High']),
-                'previous_low': float(previous_bar['Low'])} if precise else {}),
+                'previous_low': float(previous_bar['Low']),
+                'previous_close': previous_close} if precise else {}),
         }
     except Exception:
         return None
@@ -5693,14 +5694,17 @@ def get_cached_short_wave_plan(api, direction, max_age_seconds=8, precise=False)
         fast, slow = value['ema_fast'], value['ema_slow']
         if sign * (fast - slow) > 0:
             tolerance = math.floor(value['atr'] * .15)
+            ema_buffer = max(2.0, value['atr'] * .08)
+            ema_floor = math.ceil(fast + ema_buffer) if sign > 0 else math.floor(fast - ema_buffer)
             old_entry = value['entry']
-            entry = max(math.ceil(fast), old_entry - tolerance) if sign > 0 else min(math.floor(fast), old_entry + tolerance)
-            if entry != old_entry:
-                reward = abs(value['target'] - entry)
-                threshold = '達到或高於' if sign > 0 else '達到或低於'
-                value.update(entry=entry, stop=value['stop'] + entry - old_entry, reward=reward,
-                             rr=reward / value['risk'], momentum_ready=sign * (value['latest'] - entry) >= 0,
-                             trigger=f'EMA5／EMA10 同向回測，微台逐筆成交須{threshold} {entry:,} 點，仍檢查追價與扣成本風報比。')
+            if sign * (old_entry - ema_floor) > 0:
+                entry = max(ema_floor, old_entry - tolerance) if sign > 0 else min(ema_floor, old_entry + tolerance)
+                if entry != old_entry:
+                    reward = abs(value['target'] - entry)
+                    threshold = '達到或高於' if sign > 0 else '達到或低於'
+                    value.update(entry=entry, stop=value['stop'] + entry - old_entry, reward=reward,
+                                 rr=reward / value['risk'], momentum_ready=sign * (value['latest'] - entry) >= 0,
+                                 trigger=f'EMA5／EMA10 同向回測，微台逐筆成交須{threshold} {entry:,} 點，仍檢查追價與扣成本風報比。')
     with cache_lock:
         cache.clear()
         cache[cache_key] = {'saved_at': now, 'value': dict(value) if value else None}
@@ -8403,6 +8407,19 @@ def prepare_short_wave_spec(specs, active, snapshot, cursors, enabled):
         if sign * (draft['目標價'] - price) <= 0:
             snapshot['short_wave_permission'] = '候選已達目標，等新點位'
             return None
+        cfg = (draft.get('條件快照') or {}).get('指數規則') or {}
+        if cfg.get('revision', 0) >= 5:
+            if not context.get('短波雙週期同向'):
+                snapshot['short_wave_permission'] = '等待 5 分 EMA 與 15 分 K 同向'
+                return None
+            ema_fast = _safe_number(wave.get('ema_fast'))
+            atr = _safe_number(wave.get('atr'))
+            prev_close = _safe_number(wave.get('previous_close'))
+            if ema_fast is not None and atr is not None and atr > 0:
+                min_clear = max(2.0, atr * cfg['ema_clear_atr'])
+                if (prev_close is not None and sign * (prev_close - ema_fast) <= 0) or sign * (draft['進場價'] - ema_fast) < min_clear:
+                    snapshot['short_wave_permission'] = '等待前根 5 分 K 與點位站離 EMA5'
+                    return None
     previous = cursors.get('_short_wave_direction', {})
     import index_policy
     if previous.get('day') == snapshot.get('short_wave_trading_day') and previous.get('contract') == contract and index_policy.duplicate(previous.get('invalid'), {**draft, **context}):
@@ -9005,11 +9022,25 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
                     short_wave['risk'], short_wave['reward'], plan['atr'], position_count,
                     '短波風險點數', '短波盈利點數', short_protection,
                 )
+                policy_cfg = snapshot.get('index_policy') or {}
+                if policy_cfg.get('revision', 0) >= 5:
+                    policy_note = (
+                        f"日夜盤同標準（IG5）：需 5/15 分同向且站離 EMA5（≥{policy_cfg.get('ema_clear_atr', .08):.2f} ATR），"
+                        f"追價上限 {policy_cfg.get('short_chase_r', .15):g}R，發布已過價等回測。"
+                        f"同向失敗冷卻 {policy_cfg.get('same_dir_cooldown_seconds', 180)} 秒並等新 5 分 K，反向 30 秒。"
+                        f"共振 {policy_cfg.get('night_start_r', .75):g}R 起分段保利（1R→0.4R／1.3R→0.7R／1.55R+ 留 {policy_cfg.get('night_trail_r', .55):g}R）；"
+                        f"非共振 {policy_cfg.get('weak_floor_r', .45):g}R 起護本。"
+                        f"新計畫 {policy_cfg.get('tag', '—')}。"
+                    )
+                else:
+                    policy_note = (
+                        f"日夜盤同標準，停損冷卻 30 秒，突破需兩筆成交確認。共振 {policy_cfg.get('night_start_r', .5):g}R 起嘗試保利。"
+                        f"逆勢或延伸等回測，近價重試驗守價。非共振 {policy_cfg.get('weak_floor_r', .5):g}R 起嘗試護本。新計畫 {policy_cfg.get('tag', '—')}。"
+                    )
                 st.caption(
                     "以最近 6 根 5 分 K、EMA5 與前根收盤計算；短波停損為日 ATR 的 "
                     f"{_format_compact_number(short_risk_ratio, 2)} 倍。"
-                    f"日夜盤同標準，停損冷卻 30 秒，突破需兩筆成交確認。共振 {(snapshot.get('index_policy') or {}).get('night_start_r', .5):g}R 起嘗試保利。"
-                    f"逆勢或延伸等回測，近價重試驗守價。非共振 {(snapshot.get('index_policy') or {}).get('weak_floor_r', .5):g}R 起嘗試護本。新計畫 {(snapshot.get('index_policy') or {}).get('tag', '—')}。"
+                    + policy_note
                 )
             elif short_wave_direction:
                 st.info("5 分 K 資料尚未就緒，暫不提供短波點位；目前僅有觀察方向，不代表進場條件已通過。")
@@ -24228,6 +24259,7 @@ def record_operation_models(source, specs, api, seconds, tracker=None, cursors=N
                 'entry': recent.get('進場價') if recent else previous.get('entry') if not changed_contract else None,
                 'invalid': recent if recent and recent.get('狀態') == '訊號失效' else None,
                 'failures': history.get('failures', 0), 'last_failure': history.get('last_failure'),
+                'last_failure_direction': history.get('last_failure_direction'),
                 'last_stop': history.get('last_stop'), 'stops': history.get('stops', 0),
                 **({} if recent and recent.get('狀態') in ('模擬持倉', '等待進場', '監控中斷', '資料不足')
                    else {'checked_bar': bar}),
@@ -24811,7 +24843,7 @@ def _model_history_overview(frame):
 def _model_column_config(frame):
     descriptions = {
         '停損淨額差異': '實際模擬淨損益減原訂停損淨損益；負數代表比計畫多虧，兩者均含成本。',
-        '保利價': '微台 IG4 短波兩筆達 0.4R 嘗試護本，日夜盤非共振 0.45R 嘗試護本、短波共振 0.75R 起嘗試保利，舊倉沿用發布版本。股票當沖 SD3／SD4／SD5 在 0.5R 縮減風險，於 0.5～0.65R 嘗試保本；SD6 與期貨 FD2 在 0.45R 縮減風險、達門檻保本、0.85R 鎖 +0.40R、1.15R 鎖 +0.70R、1.45R 起留 0.45R 回撤。其餘達 1R 後移動保護。',
+        '保利價': '微台 IG5 短波取消兩筆 0.4R 護本，共振 0.75R 起保本、1R→0.4R、1.3R→0.7R、1.55R+ 留 0.55R 回撤，非共振 0.45R 起護本、0.9R→0.4R、1.25R→0.7R、1.5R+ 留 0.5R 回撤；IG4（兩筆達 0.4R 護本）與舊倉沿用發布版本。股票當沖 SD3／SD4／SD5 在 0.5R 縮減風險，於 0.5～0.65R 嘗試保本；SD6 與期貨 FD2 在 0.45R 縮減風險、達門檻保本、0.85R 鎖 +0.40R、1.15R 鎖 +0.70R、1.45R 起留 0.45R 回撤。其餘達 1R 後移動保護。',
         '保利淨額': '選擇權以實際各腿權利金計算的淨損益保護下限（元），不是指數點位。',
         '保利狀態': '未啟動、縮減風險、保利中、保利出場或資料待確認。',
         '初始風險': '進場時固定的 1R；股期／指數為點位距離，選擇權為實際建倉最大風險金額。',
@@ -25043,7 +25075,7 @@ def render_model_tracking_room():
 - **看績效**　完整驗證只計入證據齊全、已確認的平倉交易。缺口參考另列有進出場與損益的缺口交易，合併參考包含兩組。
 - **股票當沖 SD6／期貨 FD2**　新增 VWAP 回測轉折／承接、開盤假突破反轉與期貨 12 分鐘壓縮突破。進場後 120 秒內浮盈不足 0.15R 且連續兩筆逆走達 0.55R 觸發假突破快砍；0.45R 減風險、達門檻保本、0.85R 鎖 +0.40R、1.15R 鎖 +0.70R、1.45R 起留 0.45R 回撤。停損後同向最短等 60 秒重新驗證結構；舊版 SD2～SD5 與舊期貨交易沿用原規則。
 - **獨立模擬 A2**　可加碼／可攤平為候選，5 秒內下一筆連續成交再確認。已加碼／已攤平顯示同量一次後的均價。選擇權以淨權利金計，負值代表收取。原交易及正式勝率不變。
-- **看保價**　1R 是進場時的風險。微台 IG4 短波兩筆達 0.4R 嘗試護本，日夜盤非共振 0.45R 嘗試護本、短波共振 0.75R 起嘗試保利，舊倉沿用發布版本。股票當沖 SD3／SD4／SD5 達 0.5R 減風險，逆勢或 12:30 後 0.5R、一般 0.55R、順勢放量 0.65R 嘗試保本、1R 保護至少 0.3R、1.3R 起跟隨高點保留 0.7R 回撤。SD6 與期貨 FD2 見上方說明。其他策略沿用均衡保利。股期與微台恢復後的參考保價只供查看。
+- **看保價**　1R 是進場時的風險。微台 IG5 短波取消兩筆 0.4R 護本，共振 0.75R 起保本、1R→0.4R、1.3R→0.7R、1.55R+ 留 0.55R 回撤，非共振 0.45R 起護本、0.9R→0.4R、1.25R→0.7R、1.5R+ 留 0.5R 回撤；IG4（兩筆達 0.4R 護本）與舊倉沿用發布版本。股票當沖 SD3／SD4／SD5 達 0.5R 減風險，逆勢或 12:30 後 0.5R、一般 0.55R、順勢放量 0.65R 嘗試保本、1R 保護至少 0.3R、1.3R 起跟隨高點保留 0.7R 回撤。SD6 與期貨 FD2 見上方說明。其他策略沿用均衡保利。股期與微台恢復後的參考保價只供查看。
 - **調成本**　「費用設定」套用於新訊號。模型依成交證據估算滑價、手續費與稅費，不會送出券商委託。
         """)
     tracker = get_model_tracker(get_app_secret('gsheet_api_url') or '')

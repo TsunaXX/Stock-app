@@ -1,5 +1,14 @@
 # 股期戰略室維護參考
 
+## 微台短波 IG5（2026-12-22）
+
+- 覆盤依據：唯讀查詢 2026-10-13～2026-12-23 Google Sheet 共 1,767 筆 `短波5分K` 紀錄（230 筆完整驗證已平倉，IG1～IG4 缺口率 0/106）。針對五大問題（貼齊 EMA5 反向觸發、5/15 分不同向硬做、同向失敗 30 秒快進、0.25R 追價過寬與發布即過價秒追、IG4 兩筆 0.40R 護本窒息共振單與 0.80R 回吐）升級至 `index_policy.json` `revision: 5`（標籤前綴 `IG5-`）。
+- 發布門檻（`app.py`、`index_policy.py`）：日夜盤與多空對稱。`prepare_short_wave_spec` 要求 `短波雙週期同向`（5 分 EMA 與 15 分 K 同向）、前根 5 分 K 收盤位於 EMA5 順向側，且點位距 EMA5 至少 `max(2.0, atr * ema_clear_atr)`（`ema_clear_atr = 0.08`）。`calculate_short_wave_plan` 回傳 `previous_close`，`get_cached_short_wave_plan` 套用 `0.15 ATR` 容忍拉回時保留相同 EMA5 淨空下限。
+- 追價與過價回測（`index_policy.py`、`model_tracking.py`）：短波 IG5 追價上限由 `0.25R` 收緊至 `short_chase_r = 0.15`（同步套用於 `entry_quality_reason`、`executable_entry_band`、`advance` 與 `追價界線`）。發布當下若已越過進場價達 `published_chase_ticks = 2` 跳，標記 `發布已過價` 並在 `confirm` 強制先回測至原點再收復守價；未過價計畫維持原兩筆續強確認。
+- 同向失敗冷卻（`short_wave_v4.py`、`model_tracking.py`、`app.py`）：`streak` 與 SQLite／游標同步帶入 `last_failure_direction`。IG5 同向第 1 敗冷卻 `180` 秒並等新完成 5 分 K、第 2 敗冷卻 `300` 秒並等新完成 5 分 K；反向轉折維持 `30` 秒；連續失敗滿 3 次須等新 5 分 K 且達三週期 `短波共振`（不再放行 60 分盤整）。
+- 保護曲線（`index_policy.py`、`model_tracking.py`、`app.py`）：停用 IG5 的兩筆 `0.40R` 提早護本（`cover_ready` 僅保留給 `revision == 4` 舊倉）。IG5 共振單自 `0.75R` 起保本加一跳、`1.00R → 0.40R`、`1.30R → 0.70R`、`1.55R+ → peak - 0.55R`；非共振自 `0.45R` 起護本加一跳、`0.90R → 0.40R`、`1.25R → 0.70R`、`1.50R+ → peak - 0.50R`。`index_plan_protection_card` 僅在 `revision == 4` 顯示「兩筆 0.4R 護本」。
+- 隔離與回退：僅影響新發布的微台 `短波5分K` 計畫，既有 IG4 持倉、`日線／15分K`、`日線／60分K`、股票當沖、期貨當沖、Apps Script 與 Google Sheet 結構均維持不變；舊待進場隨升版退場。測試見 `tests/test_index_ig5.py`，既有相容鎖定見 `tests/test_index_ig2.py`、`tests/test_short_wave_night.py`、`tests/test_index_policy.py`。回退基準為 `main` `7538c79`（建議待無持倉與待同步歸零後切換）。
+
 ## 股期戰略室盤中策略升級 SD6／FD2（2026-12-22）
 
 - 共用均價守衛（`market_automation.vwap_guard`）：向下相容新增 `pullback_zone`、`pullback_side`、`recent_high`、`recent_low`、`volatility` 欄位，既有 `side`／`ready`／`reason`／`buffer`／`slope`／`crosses` 行為不變；震盪（`crosses >= 3` 且平緩）或斜率反向時不開放回測帶。

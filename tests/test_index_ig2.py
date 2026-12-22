@@ -71,7 +71,7 @@ def test_replacement_only_after_new_completed_bar(tmp_path, kind, minutes):
 def test_loss_guard_preserves_new_breakout(tmp_path, sign):
     tracker = ModelTracker(tmp_path/'guard.db', start=False)
     for n in (0, 100):
-        draft = dict(plan(policy.KINDS[0], sign, aligned=True), 計畫發布時間=at(n), 來源時間=at(n))
+        draft = dict(plan(policy.KINDS[0], sign, aligned=True, settings=dict(policy.current(), revision=2)), 計畫發布時間=at(n), 來源時間=at(n))
         held = step(new_trade(draft), n+1, 40000)
         closed = step(held, n+2, 40000-sign*101)
         with tracker.write_db() as db:

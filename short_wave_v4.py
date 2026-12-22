@@ -54,7 +54,8 @@ def streak(entered):
             break
         failures += 1
     return {'stops': stops, 'last_stop': entered[0].get('結案時間') if stops else None,
-            'failures': failures, 'last_failure': entered[0].get('結案時間') if failures else None}
+            'failures': failures, 'last_failure': entered[0].get('結案時間') if failures else None,
+            'last_failure_direction': entered[0].get('方向') if failures else None}
 
 
 def local(value):
@@ -75,6 +76,29 @@ def cooldown(history, now, ctx):
     if not now or pd.isna(end):
         return '等待停損時間確認'
     current = local(now)
+    cfg = (ctx.get('條件快照') or {}).get('指數規則') or {}
+    if cfg.get('revision', 0) >= 5:
+        bar = ctx.get('短波完成K')
+        elapsed = (current - end).total_seconds()
+        if count >= 3:
+            if not (bar and end < local(bar) <= current):
+                return '連續失敗，等出場後新 5 分 K'
+            if not ctx.get('短波共振'):
+                return '連續失敗，等三週期共振'
+            return ''
+        last_dir = history.get('last_failure_direction') or history.get('direction')
+        same_dir = bool(ctx.get('方向') and last_dir == ctx.get('方向'))
+        if same_dir:
+            base_wait = cfg['same_dir_cooldown_seconds']
+            wait = base_wait if count == 1 else min(360, round(base_wait * 5 / 3))
+            if elapsed < wait:
+                return f'同向失敗冷卻 {wait} 秒'
+            if not (bar and end < local(bar) <= current):
+                return '同向失敗，等出場後新 5 分 K'
+            return ''
+        if elapsed < 30:
+            return '停損冷卻 30 秒' if recent_stop else '失敗冷卻 30 秒'
+        return ''
     if recent_stop and (current - end).total_seconds() < 30:
         return '停損冷卻 30 秒'
     if count >= 3:
