@@ -8311,7 +8311,7 @@ def index_operation_model_specs(snapshot, quantity, profile, cost_settings=None,
     live_price = _safe_number(snapshot.get('live_price'))
     atr = _safe_number(plan.get('atr')) or 0.0
     entry_level = _safe_number(trade.get('entry_level'))
-    max_15m_gap = max(150.0, atr * 0.35)
+    max_15m_gap = max(250.0, atr * 0.65)
     reachable_15m = (live_price is None or entry_level is None
                      or abs(live_price - entry_level) <= max_15m_gap)
     if trade['can_enter'] and reachable_15m and (_safe_number(intraday.get('vwap')) or 0) > 0:
@@ -8443,8 +8443,8 @@ def prepare_short_wave_spec(specs, active, snapshot, cursors, enabled):
             if risk > cfg['max_short_risk_points']:
                 snapshot['short_wave_permission'] = f"短波停損 {risk:g} 點過寬，等待波動收斂"
                 return None
-            if risk > 0 and sign * (price - draft['進場價']) > risk * cfg['short_chase_r']:
-                snapshot['short_wave_permission'] = '候選已過追價上限，等回測或新 5 分 K'
+            if risk > 0 and sign * (price - draft['進場價']) >= risk * 0.50:
+                snapshot['short_wave_permission'] = '候選已大幅偏離進場點，等回測或新 5 分 K'
                 return None
     previous = cursors.get('_short_wave_direction', {})
     import index_policy
@@ -9052,7 +9052,7 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
                 if policy_cfg.get('revision', 0) >= 6:
                     policy_note = (
                         f"日夜盤同標準（IG6）：需 5/15 分同向且站離 EMA5（≥{policy_cfg.get('ema_clear_atr', .08):.2f} ATR），"
-                        f"停損上限 {policy_cfg.get('max_short_risk_points', 35):g} 點，追價上限 {policy_cfg.get('short_chase_r', .15):g}R，目標上限 {policy_cfg.get('short_max_target_r', 1.8):g}R。"
+                        f"停損上限 {policy_cfg.get('max_short_risk_points', 45):g} 點，追價上限 {policy_cfg.get('short_chase_r', .15):g}R，目標上限 {policy_cfg.get('short_max_target_r', 1.8):g}R。"
                         f"發布已過價等回測守價（≥{policy_cfg.get('short_min_confirm_seconds', 2)} 秒）。"
                         f"同向失敗冷卻 {policy_cfg.get('same_dir_cooldown_seconds', 180)}/300/360 秒並等新 5 分 K，反向 30 秒。"
                         f"共振 {policy_cfg.get('short_reduce_r', .5):g}R 減風險、{policy_cfg.get('night_start_r', .7):g}R 保本、0.85R→0.3R／1.1R→0.6R／1.35R+ 留 {policy_cfg.get('night_trail_r', .45):g}R；"

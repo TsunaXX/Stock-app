@@ -1,5 +1,16 @@
 # 股期戰略室維護參考
 
+## 微台短波 IG6 進場死鎖修復（2026-12-23）
+
+- 針對 PR #194（`IG6-22a67e3c`）上線後夜盤 `16:01–18:26+` 出現的「達點位未進場」與 86+ 分鐘無發布問題，修復 6 項根因（維持 `short_chase_r = 0.15` 不變，並隔離保留 `IG1`–`IG5` 與既有 `SD2`–`SD7`／`FD2`）：
+  - **三連敗 60 分盤整死鎖**（`short_wave_v4.cooldown`）：`IG6`（`revision >= 6`）在 `count >= 3` 且滿冷卻（同向 `360s`／反向 `30s`）與新完成 5 分 K 後，若無三週期共振但符合 `短波雙週期同向` 且 `60 分 K == '盤整'` 則放行；60 分 K 逆向或缺資料仍阻擋。`IG5` 維持嚴格三週期共振。
+  - **發布前追價過早阻擋**（`app.py:prepare_short_wave_spec`）：`IG6` 未發布候選改於偏離進場價 `>= 0.50R` 才跳過發布；`2 跳 .. < 0.50R` 仍發布並標記 `發布已過價`，交由回測→收復→守價→續強與成交當下追價上限驗證。
+  - **停損上限過緊**（`index_policy.json`）：`max_short_risk_points` 由 `35` 調升至 `45`（`app.py` 說明文字預設值同步更新為 `45`），自動產生新 `IG6-<8hex>` 標籤以淘汰舊待進場並保留既有持倉。
+  - **`已守價` 退回與冷門時段 5 秒窗格重置**（`index_policy.confirm`、`short_wave_v4.night_confirmation`）：`IG6` `published_past` 達 `已守價` 且 `delta >= tick` 時維持黏著不因逾時退回 `等守價`；`hold_window` 與 `IG6` `night_confirmation` 窗格放寬至 `15s`（`IG1`–`IG5` 維持 `5s`）；2 秒停留期內 `+2 → +1` 微幅晃動不重置計時（保留 `proof['時間']` 並取 `min(收復距離, delta)`）。
+  - **小風險追價下限數學死鎖**（`index_policy.short_chase_distance`、`model_tracking.py`）：`IG6` 短波追價距離取 `max(risk * 0.15, 3 * tick)`，同步套用於 `entry_quality_reason`、`executable_entry_band`、`advance` 與 `追價界線`，避免 `risk <= 13` 點時無法同時滿足 `night_confirmation`（`>= 2*tick`）與追價檢查。
+  - **`日線／15分K` 可達區間對齊**（`app.py:index_operation_model_specs`）：`max_15m_gap` 由 `max(150.0, atr * 0.35)` 調至 `max(250.0, atr * 0.65)`，對齊 `evaluate_trade_entry_state` 積極模式 `0.60 * ATR` 進場區，仍過濾 `700+` 點不可達幽靈單。
+- 測試：`tests/test_index_ig6.py`。
+
 ## 盤中參考錨定與股票戰略室錯誤日期防護（2026-12-23）
 
 - 盤中參考改採固定結構價位錨定（`stock_intraday_reference.py`、`app.py`）：

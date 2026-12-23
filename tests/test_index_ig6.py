@@ -44,6 +44,7 @@ def test_ig6_policy_validation(tmp_path, monkeypatch):
     assert cfg['tag'].startswith('IG6-')
     assert cfg['night_start_r'] == 0.7
     assert cfg['night_trail_r'] == 0.45
+    assert cfg['max_short_risk_points'] == 45
     path = tmp_path / 'policy.json'
     monkeypatch.setattr(policy, 'FILE', path)
     for bad in (
@@ -71,8 +72,9 @@ def test_ig6_count3_cooldown_bug_fixed(sign):
     end = '2026-12-23T01:07:46+08:00'
     t = lambda s: (datetime.fromisoformat(end) + timedelta(seconds=s)).isoformat()
 
-    def ctx(side, bar_sec, aligned=True, cfg=cfg6):
+    def ctx(side, bar_sec, aligned=True, cfg=cfg6, dual=True, hourly='盤整'):
         return {'方向': side, '短波完成K': t(bar_sec), '短波共振': aligned,
+                '短波雙週期同向': dual, '短波小時方向': hourly,
                 '條件快照': {'指數規則': cfg}}
 
     h3 = wave4.streak([{'狀態': '已平倉', '出場原因': '停損', '結案時間': end, '方向': direction}] * 3)
@@ -80,9 +82,17 @@ def test_ig6_count3_cooldown_bug_fixed(sign):
     assert '360 秒' in wave4.cooldown(h3, t(135), ctx(direction, 134, aligned=True, cfg=cfg6))
     assert '360 秒' in wave4.cooldown(h3, t(359), ctx(direction, 300, aligned=True, cfg=cfg6))
     assert not wave4.cooldown(h3, t(360), ctx(direction, 300, aligned=True, cfg=cfg6))
-    # IG5 also enforces its 300s cooldown on count >= 3 now.
+    # IG6 allows 60m 盤整 when 5m+15m align after cooldown + new 5m bar.
+    assert not wave4.cooldown(h3, t(360), ctx(direction, 300, aligned=False, cfg=cfg6, dual=True, hourly='盤整'))
+    assert not wave4.cooldown(h3, t(30), ctx(opposite, 28, aligned=False, cfg=cfg6, dual=True, hourly='盤整'))
+    # IG6 still blocks missing dual alignment, opposing 60m, or missing 60m.
+    assert '5 分與 15 分 K 同向' in wave4.cooldown(h3, t(360), ctx(direction, 300, aligned=False, cfg=cfg6, dual=False, hourly='盤整'))
+    assert '60 分 K 逆向' in wave4.cooldown(h3, t(360), ctx(direction, 300, aligned=False, cfg=cfg6, dual=True, hourly=opposite))
+    assert '完整 60 分 K' in wave4.cooldown(h3, t(360), ctx(direction, 300, aligned=False, cfg=cfg6, dual=True, hourly=None))
+    # IG5 also enforces its 300s cooldown on count >= 3 and keeps strict three-TF resonance.
     assert '300 秒' in wave4.cooldown(h3, t(135), ctx(direction, 134, aligned=True, cfg=cfg5))
     assert not wave4.cooldown(h3, t(300), ctx(direction, 300, aligned=True, cfg=cfg5))
+    assert '三週期共振' in wave4.cooldown(h3, t(300), ctx(direction, 300, aligned=False, cfg=cfg5, dual=True, hourly='盤整'))
     # Opposite reversal enforces 30s even on count >= 3.
     assert '30 秒' in wave4.cooldown(h3, t(29), ctx(opposite, 28, aligned=True, cfg=cfg6))
     assert '新 5 分 K' in wave4.cooldown(h3, t(30), ctx(opposite, 0, aligned=True, cfg=cfg6))
@@ -108,6 +118,24 @@ def test_ig6_published_past_requires_min_confirm_seconds(sign):
     assert not row.get('模擬進場價') and row.get('夜盤突破證據')
     row = step(row, 3.5, 40000 + sign * 2)
     assert row.get('模擬進場價') == 40000 + sign * 3
+
+    # Sticky 已守價 + 15s quiet-session window + micro-flicker (+2 -> +1) does not reset dwell timer.
+    quiet = new_trade(draft_past)
+    for sec, delta in ((1.0, 0), (1.2, 2), (1.5, 1)):
+        quiet = step(quiet, sec, 40000 + sign * delta)
+        assert not quiet.get('模擬進場價')
+    assert quiet['逆勢確認']['時間'] == at(1.2)
+    quiet = step(quiet, 3.2, 40000 + sign * 2)
+    assert not quiet.get('模擬進場價')
+    assert quiet['逆勢確認']['階段'] == '已守價' and quiet.get('夜盤突破證據')
+    # Next print arrives 6.3s later (8.3s after 1.2s): stays 已守價 and fills via 15s window.
+    quiet_filled = step(quiet, 9.5, 40000 + sign * 2)
+    assert quiet_filled.get('模擬進場價') == 40000 + sign * 3
+
+    # Dropping back to entry before filling still demotes to 等收復 and clears 夜盤突破證據.
+    dropped = step(quiet, 5.0, 40000)
+    assert not dropped.get('模擬進場價')
+    assert dropped['逆勢確認']['階段'] == '等收復' and not dropped.get('夜盤突破證據')
 
 
 @pytest.mark.parametrize('sign', [1, -1])
@@ -154,21 +182,48 @@ def test_ig6_prepare_blocks_wide_risk_and_over_chase(sign):
                     進場許可=True, 進場價=40000, 停損價=40000 - sign * 30, 目標價=40000 + sign * 54)
     assert prepare([ok_draft], [], dict(base_snap), {}, True) is not None
 
-    # Risk > 35 pts blocked on IG6.
-    wide = dict(ok_draft, 停損價=40000 - sign * 36, 目標價=40000 + sign * 64)
+    # Risk <= 45 allowed on IG6; risk > 45 pts blocked on IG6.
+    ok_40 = dict(ok_draft, 停損價=40000 - sign * 40, 目標價=40000 + sign * 72)
+    assert prepare([ok_40], [], dict(base_snap), {}, True) is not None
+    wide = dict(ok_draft, 停損價=40000 - sign * 46, 目標價=40000 + sign * 82)
     snap_wide = dict(base_snap)
     assert prepare([wide], [], snap_wide, {}, True) is None
     assert '過寬' in snap_wide['short_wave_permission']
 
-    # Already past entry by > 0.15R (30 * 0.15 = 4.5 -> 5 pts) blocked on IG6.
-    chased_snap = dict(base_snap, live_price=40000 + sign * 5)
+    # Slightly past entry (0.17R < 0.50R) still publishes for 發布已過價 retest tracking; >= 0.50R blocked.
+    past_snap = dict(base_snap, live_price=40000 + sign * 5)
+    assert prepare([ok_draft], [], past_snap, {}, True) is not None
+    chased_snap = dict(base_snap, live_price=40000 + sign * 15)
     assert prepare([ok_draft], [], chased_snap, {}, True) is None
-    assert '追價上限' in chased_snap['short_wave_permission']
+    assert '大幅偏離' in chased_snap['short_wave_permission']
 
     # IG5 stays isolated from IG6-only guards.
     wide_ig5 = dict(plan(policy.KINDS[0], sign, aligned=True, night=True, settings=cfg5),
-                    進場許可=True, 進場價=40000, 停損價=40000 - sign * 40, 目標價=40000 + sign * 80)
+                    進場許可=True, 進場價=40000, 停損價=40000 - sign * 48, 目標價=40000 + sign * 96)
     assert prepare([wide_ig5], [], dict(base_snap), {}, True) is not None
+
+
+@pytest.mark.parametrize('sign', [1, -1])
+def test_ig6_small_risk_chase_floor_allows_night_confirm_fill(tmp_path, sign):
+    cfg = _ig6_settings()
+    draft = dict(plan(policy.KINDS[0], sign, aligned=True, night=True, settings=cfg),
+                 進場價=40000, 停損價=40000 - sign * 12, 目標價=40000 + sign * 30)
+    row = new_trade(draft)
+    assert policy.short_chase_distance(row) == 3.0
+    assert mt.entry_quality_reason(row, 40000 + sign * 2) == ''
+    assert mt.entry_quality_reason(row, 40000 + sign * 3) == ''
+    assert '0.15R' in mt.entry_quality_reason(row, 40000 + sign * 4)
+
+    tracker = ModelTracker(tmp_path / f'ig6_small_{sign}.db', start=False)
+    tracker.process([draft], {})
+    stored = tracker.records()[0]
+    assert sign * (stored['追價界線'] - stored['進場價']) == 3
+
+    # Normal 2-tick night confirm fills even when second tick arrives 7s later (15s IG6 quiet window).
+    first = step(row, 1, 40000 + sign)
+    assert not first.get('模擬進場價')
+    filled = step(first, 8, 40000 + sign * 2)
+    assert filled.get('模擬進場價') == 40000 + sign * 3
 
 
 @pytest.mark.parametrize('sign', [1, -1])
@@ -261,6 +316,8 @@ def test_15m_reachability_filter_in_index_operation_model_specs():
                         'entry_level': 37612.9, 'invalidation': 37800.0, 'target': 37200.0},
     }
     assert ns['index_operation_model_specs'](base, 1, '積極') == []
+    mid = dict(base, trade_state={**base['trade_state'], 'entry_level': 38100.0})
+    assert len(ns['index_operation_model_specs'](mid, 1, '積極')) == 1
     near = dict(base, trade_state={**base['trade_state'], 'entry_level': 38250.0})
     assert len(ns['index_operation_model_specs'](near, 1, '積極')) == 1
 
