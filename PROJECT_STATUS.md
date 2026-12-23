@@ -1,5 +1,13 @@
 # Stock-app 專案狀態
 
+## 2026-12-24 日線／15 分 K 持倉方向與最新背景顯示對齊修復
+
+- 功能程式基準 `f936efb`，基準 `main` `6fd483c`；前次回退分支 `backup/pre-intraday-p0p1`（`20e3fcd`）保留不變。未更動 `google_apps_script.gs`、Google Sheet 結構／歷史交易資料、`index_policy.json`（維持 `IG6-33c6aca0`）或策略進出場邏輯。
+- 針對截圖「`建議做空｜可快進快出` 卻顯示多方目標 `40,031` 與停損 `36,779`」修復（`app.py`）：
+  - 根因：先前已有模擬持倉中的 `偏多` `日線／15分K` 模型單（`37,614`，原停損 `36,779`／原目標 `40,031`）直接覆寫下方指標卡，但上方區塊標題、`進場確認` 與底部 `15 分 K` 狀態列仍沿用最新轉向的 `偏空` 背景。
+  - 修正：新增純函式 `resolve_main_index_plan_display` 並於渲染 `日線費波撐壓 × 15 分 K 確認` 前呼叫。若存在持倉中 `main_model`，標題改為 `沿用已進場做多｜模擬持倉中`（或做空）並匹配持倉顏色與原點位；當最新背景與持倉反向時，`進場確認` 另列最新參考點位（`參考進場／停損／目標`）且底部狀態改顯示反向警告，說明須待原部位結案才會建立新計畫。無持倉或僅有反向未成交 `等待進場` 單時維持原即時方向與點位。
+- 驗證：`python3 -m py_compile *.py` 與 `python3 -m ruff check *.py tests --select=E9,F63,F7,F82` 通過；定向測試 `tests/test_index_ig6.py`、`tests/test_market_automation.py`、`tests/test_core_calculations.py` `263 passed in 365.11s`（含新增 4 情境單元測試 `test_main_15m_plan_display_aligns_header_and_targets_with_held_position`）。[PR #197](https://github.com/TsunaXX/Stock-app/pull/197) 於 2026-12-24 00:11:38（Asia/Taipei）合併至 `main` `e359107`；[CI](https://github.com/TsunaXX/Stock-app/actions/runs/51376504735) Python 3.12（`372.94s`）、3.14（`416.96s`）各 `1,173 passed`。正式站重啟更新與畫面顯示**待驗收**。
+
 ## 2026-12-23 微台 IG6 雙週期 15 分趨勢與 EMA5 跨棒比較修復
 
 - 功能程式基準 `c77a578`，基準 `main` `1644510`；前次回退分支 `backup/pre-intraday-p0p1`（`20e3fcd`）保留不變。未更動 `index_policy.json`（維持策略標籤 **`IG6-33c6aca0`**）、`google_apps_script.gs`、Google Sheet 結構／歷史交易資料或既有 `IG1`–`IG5`／`SD2`–`SD7`／`FD2` 行為。
@@ -92,8 +100,8 @@
 | 專案識別 | stock-app |
 | 主要倉庫 | TsunaXX/Stock-app |
 | 備份倉庫 | XTsunaX/Stock-app；本檔不代表備份已完成最新同步 |
-| 開發分支 | `main`（回退基準 `1644510`；前次回退分支 `backup/pre-intraday-p0p1` @ `20e3fcd`） |
-| 最近功能程式基準 | `c77a578`（PR #196 合併至 `main` `bec4e49`；策略標籤 `IG6-33c6aca0`） |
+| 開發分支 | `main`（回退基準 `6fd483c`；前次回退分支 `backup/pre-intraday-p0p1` @ `20e3fcd`） |
+| 最近功能程式基準 | `f936efb`（PR #197 合併至 `main` `e359107`；策略標籤 `IG6-33c6aca0`） |
 | 正式 Release | 本次未建立 Release |
 | 正式部署版本 | 未知／未核對。前次既有紀錄：[PR #185](https://github.com/TsunaXX/Stock-app/pull/185) 2026-12-20 12:13:02 合併，Apps Script 第 21 版 12:09 部署，Streamlit 12:13:06 更新。 |
 | 電腦本機版本／未提交修改 | 未知／未核對（此次已同步推送至 GitHub `main`） |
