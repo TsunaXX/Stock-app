@@ -725,3 +725,24 @@ python -m pytest -q
 - 自動補驗只接受同日正常盤、兩個串流成交錨點一致、逐筆時間嚴格遞增，且錨點間成交量總和等於券商累計量差的區間。回放呼叫原交易邏輯，沒有資料時不補 K 棒、不假造成交。
 - 只在回放確認與既有結案的成交價、時間、原因、損益及幅度都一致，且本機紀錄未被更新時，解除缺口註記並保留原始事件；不改寫任何進出場價或結案。缺少缺口前快照、無法驗證歷史指標、或可能觸發不同出場的交易，繼續待確認。改版前已出現的缺口不冒充完備紀錄。
 補驗時核對原持倉的觸發商品、交易日、成交量及保利狀態；有跨裝置衝突或到期未確認時保留缺口。Sheets 僅接收往前推進的增量版本。已知月份回讀版本倒退或缺交易清單時保留待同步，不更新本機版本。
+
+## 2026-12-23 微台 IG6、股期 SD7、15 分可達過濾與短暫缺口保利執行
+
+- **微台短波 IG6（`index_policy.json` `revision: 6`）**：
+  - 修復 `short_wave_v4.cooldown` 在 `count >= 3` 時跳過冷卻秒數的錯誤；同向連敗依序冷卻 `180/300/360` 秒並等待出場後新 5 分 K（`count >= 3` 另須三週期共振），反向維持 30 秒。
+  - 發布已過價（`發布已過價=True`）於 `index_policy.confirm` 新增 `short_min_confirm_seconds: 2` 守價停留時間；`calculate_short_wave_plan(precise=True)` 改讀前根完整 5 分 K（`iloc[-2]`）計算 `volume_ratio` 並將目標距離上限設為 `short_max_target_r: 1.8`。
+  - `prepare_short_wave_spec` 阻擋超過 `max_short_risk_points: 35` 點或已逾 `short_chase_r: 0.15` 追價上限的未發布短波候選。
+  - `short_floor` 調整為：共振 `0.50R→-0.45R`（縮減風險，觸及記停損）／`0.70R→保本+1跳`／`0.85R→0.30R`／`1.10R→0.60R`／`1.35R+→peak-0.45R`；非共振 `0.45R→保本+1跳`／`0.70R→0.25R`／`0.95R→0.55R`／`1.25R+→peak-0.45R`。
+  - `add_simulation` 對 IG6 短波停用 `攤平`，`加碼` 須 `MFE >= 1.0R` 且保護價已達成本以上；`15/60 分 K`、股期與既有測試版本不受影響。
+- **股期當沖 SD7（`-sd7-rr12`）**：
+  - `stock_day.pullback_setup` 收緊 VWAP 距離上限至 `max(3*tick, min(0.25*atr, 0.015*vwap))`；`pullback_setup` 與 `orb_failure_setup` 皆阻擋逆日 `MA5` 延伸逾 `5%` 的反向單。
+  - `stock_day.retry_reason` 將 `停損`、`突破未守穩`、`假突破快砍`、`動能反轉` 均納入失敗冷卻（首敗 `180s`、連敗 `300s` 並須結構重驗；**不設當日同向次數上限**），`model_tracking.py` 同步累計 `連續停損`。
+  - `stock_day.weakness` 對 SD7 的 `盤中回測型`／`假突破反轉型` 要求逆走達 `0.35R` 或跌破／站回 VWAP 才觸發 `突破未守穩`，避免 1～3 跳雜訊出場。
+  - `stock_day.floor_distance(..., staged_v7=True)` 新增 `0.70R→max(cost, 0.20R)` 中階鎖利。
+- **15 分 K 可達過濾、事件節流與串流修復**：
+  - `index_operation_model_specs` 略過現價距進場價逾 `max(150.0, 0.35*atr)` 的 `日線／15分K` 候選。
+  - `model_tracking.event` 對尾段連續 `等待進場` 且無缺口證據的重複原因原地合併計數，防止交替原因洗版。
+  - `shioaji_auto_stream_stalled` 納入指數操盤室活躍判定（維持 120s 門檻）；`monitoring.repair_subscriptions` 針對靜默逾 60s 的活躍指數基準契約（`TXF/MXF/TMF/IX0001`）執行節流重訂，不更動個股。
+- **短暫監控逾時防護與恢復保利（P1）**：
+  - `held_model_quotes` 與 `model_tracking_samples` 於連線健康、訂閱活躍且今日無新成交逾 30 秒時送出 `等待新成交` 心跳（不偽造成交、不推進游標），維持 `index_monitors` 租約；後續真實成交依 `volume_delta` 判定是否缺漏。
+  - 針對 `SD7` 與 `IG6` 新版持倉，缺口後恢復的連續成交所算出之 `恢復參考保價` 會實際執行保護出場（標記 `恢復保利出場=True` 且仍保留 `資料缺口=True` 以排除正式績效）；`SD2`–`SD6` 與 `IG1`–`IG5` 維持既有只供查看行為。

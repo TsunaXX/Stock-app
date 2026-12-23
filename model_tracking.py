@@ -419,13 +419,22 @@ def event(record, state, ts, reason='', evidence=None, *, quote_context=None):
             causes.append(reason)
     if state in ('監控中斷', '資料不足') and record.get('模擬進場價') is None:
         record['未進場分類'] = '成交證據不足' if record.get('資料缺口') else '暖機等待'
-    protection = {key: record[key] for key in ('保利價', '保利淨額', '保利最大浮盈', '初始風險') if key in record} if reason.startswith('保利') or (reason == '縮減風險' and (stock_day.enabled(record) or futures_day.enabled(record))) else {}
+    protection = {key: record[key] for key in ('保利價', '保利淨額', '保利最大浮盈', '初始風險') if key in record} if reason.startswith('保利') or (reason == '縮減風險' and (stock_day.enabled(record) or futures_day.enabled(record) or index_policy.short_v6(record))) else {}
     identity = '|'.join([record['交易ID'], state, ts, reason]) + (json.dumps(protection, sort_keys=True) if protection else '')
     if evidence:
         identity += json.dumps(evidence, ensure_ascii=False, sort_keys=True)
     eid = hashlib.sha256(identity.encode()).hexdigest()
     events = record.setdefault('事件', [])
     diagnostic = record.get('識別版本') == 2 and reason and not protection and state in ('監控中斷', '資料不足', '等待進場')
+    if diagnostic and state == '等待進場' and not evidence and not quote_context:
+        for item in reversed(events):
+            if item.get('狀態') != '等待進場' or item.get('缺漏證據') or item.get('缺口行情'):
+                break
+            if item.get('原因') == reason:
+                if ts > item.get('結束時間', item['時間']):
+                    item.update({'起始時間': item.get('起始時間', item['時間']), '結束時間': ts, '次數': item.get('次數', 1) + 1})
+                record['事件數'] = event_count(record)
+                return
     last = events[-1] if events else None
     if diagnostic and last and last['狀態'] == state and last.get('原因') == reason and last.get('缺漏證據') == evidence:
         if ts > last.get('結束時間', last['時間']):
@@ -609,12 +618,22 @@ def restore_profit_protection(row):
     if row.get('保利價') is not None or row.get('保利淨額') is not None:
         row['保利狀態'] = ('縮減風險' if wave4.enabled(row) and not wave4.night(row) and
                          row.get('保利最大浮盈', 0) < row.get('初始風險', 0) else '保利中')
-    if ((stock_day.enabled(row) or futures_day.enabled(row)) and row.get('保利價') is not None
+    if ((stock_day.enabled(row) or futures_day.enabled(row) or index_policy.short_v6(row)) and row.get('保利價') is not None
             and row.get('模擬進場價') is not None
             and (row['保利價'] - row['模擬進場價']) * (1 if row['方向'] in ('多頭','偏多') else -1) < 0):
         row['保利狀態'] = '縮減風險'
     if row.get('初始風險', 0) > 0:
         row['保利最大浮盈(R)'] = round(row.get('保利最大浮盈', 0) / row['初始風險'], 4)
+
+
+def _recoverable_gap_protection(row):
+    return bool(
+        row.get('資料缺口')
+        and row.get('狀態') == '模擬持倉'
+        and row.get('保利規則') == PROTECTION_POLICY
+        and not row.get('選擇權腿')
+        and (stock_day.sd7(row) or index_policy.short_v6(row))
+    )
 
 
 def update_profit_protection(row, price, text, pnl=None):
@@ -645,10 +664,11 @@ def update_profit_protection(row, price, text, pnl=None):
         row['保利最大浮盈(R)'] = round(peak / risk, 4)
         staged = wave4.enabled(row)
         trend = index_policy.trend(row)
+        v6 = index_policy.short_v6(row)
         is_sd6_or_fd2 = stock_day.sd6(row) or futures_day.enabled(row)
         start = .45 if is_sd6_or_fd2 else (.5 if stock_day.enabled(row) or wave4.night(row) else .7 if staged else 1.)
         if trend and wave4.night(row):
-            start = trend['night_start_r']
+            start = v6['short_reduce_r'] if v6 else trend['night_start_r']
         weak_index = index_policy.adaptive(row) and not trend
         if weak_index:
             start = min(start, index_policy.policy(row)['weak_floor_r'])
@@ -660,7 +680,11 @@ def update_profit_protection(row, price, text, pnl=None):
         lo, hi = 0., peak
         threshold = (row.get('保本門檻R', .55 if futures_day.enabled(row) else .65)
                      if (stock_day.adaptive_exit(row) or futures_day.enabled(row)) else .65)
-        for _ in range(0 if (stock_day.enabled(row) or futures_day.enabled(row)) and peak < threshold * risk else 40):
+        skip_cost_search = (
+            ((stock_day.enabled(row) or futures_day.enabled(row)) and peak < threshold * risk)
+            or (bool(v6) and bool(row.get('進場共振')) and peak < v6['night_start_r'] * risk)
+        )
+        for _ in range(0 if skip_cost_search else 40):
             distance = (lo + hi) / 2
             result = trade_pnl(row, entry + sign * (distance - slip))
             if result is None:
@@ -684,7 +708,7 @@ def update_profit_protection(row, price, text, pnl=None):
         if index_policy.short_v5(row):
             distance = index_policy.short_floor(row, peak, risk, hi, row['跳動點'])
         if stock_day.enabled(row):
-            distance = stock_day.floor_distance(peak, risk, hi, threshold, staged_v6=stock_day.sd6(row))
+            distance = stock_day.floor_distance(peak, risk, hi, threshold, staged_v6=stock_day.sd6(row), staged_v7=stock_day.sd7(row))
         elif futures_day.enabled(row):
             distance = futures_day.floor_distance(peak, risk, hi, threshold)
         if distance is None:
@@ -918,6 +942,8 @@ def advance(record, quote):
               '契約已到期；沒有結算或到期前平倉證據，不估算損益')
         return row
     if (quote.get('有效') or not str(row.get('代碼', '')).startswith('TMF')) and prior is not None and ts == prior and row['狀態'] != '等待進場' and quote.get('序號') == row.get('最後序號') and quote.get('串流識別') == row.get('串流識別'):
+        if quote.get('等待新成交') and row.get('計畫來源') == '股期戰略室' and row.get('模擬進場價') is not None:
+            row['等待新成交'] = True
         return row
     text = ts.isoformat()
     stream = quote.get('串流識別')
@@ -943,6 +969,9 @@ def advance(record, quote):
         if quote.get('等待微台成交') and (row.get('模擬進場價') is not None or index_policy.adaptive(row)):
             row['等待微台成交'] = True
             return row
+        if quote.get('等待新成交') and row.get('計畫來源') == '股期戰略室' and row.get('模擬進場價') is not None:
+            row['等待新成交'] = True
+            return row
         seq = None  # Record the invalid source without rewinding the last observed evidence cursor.
     if seq is not None and old_seq is not None and seq > old_seq + 1:
         row['資料缺口'] = True
@@ -954,6 +983,9 @@ def advance(record, quote):
         if stream:
             row.setdefault('串流序號', {})[stream] = seq
     if not quote.get('有效', False) or price is None or price <= 0:
+        if quote.get('等待新成交') and row.get('計畫來源') == '股期戰略室' and row.get('模擬進場價') is not None:
+            row['等待新成交'] = True
+            return row
         if row.get('短波鎖定'):
             short_wave_observe(row, quote, ts, price)
         row.pop('前次累計成交量', None)
@@ -962,6 +994,7 @@ def advance(record, quote):
             event(row, '資料不足', text, '行情過期、來源失效或成交證據不足')
         return row
     row.pop('等待微台成交', None)
+    row.pop('等待新成交', None)
     gap_limit = max(30, float(quote.get('更新秒數', 5)) * 3)
     sequential = bool(stream and stream == old_stream and seq is not None and old_seq is not None and seq == old_seq + 1)
     rest_bridge = row.get('策略') == '波段' and quote.get('休市銜接') and sequential
@@ -1177,21 +1210,29 @@ def advance(record, quote):
         event(row, '資料不足', text, '保利追蹤缺少同時段的各腿權利金成交證據')
         return row
     protected = False
+    floor = None
+    recovered_floor = None
+    active_floor = None
     if row.get('保利規則') == PROTECTION_POLICY:
         if option_legs:
             floor = number(row.get('保利淨額'))
             protected = floor is not None and pnl is not None and pnl['模擬損益'] <= floor
         else:
             floor = number(row.get('保利價'))
-            protected = floor is not None and sign * (price - floor) <= 0
+            recovered_floor = number(row.get('恢復參考保價')) if _recoverable_gap_protection(row) else None
+            active_floor = floor
+            if recovered_floor is not None:
+                active_floor = recovered_floor if active_floor is None else (max(active_floor, recovered_floor) if sign > 0 else min(active_floor, recovered_floor))
+            protected = active_floor is not None and sign * (price - active_floor) <= 0
     cutoff = ts.time()
     reached_close = (cutoff.hour == 13 and cutoff.minute >= (30 if row['市場'] == '股票' else 45)) or (row['市場'] == '期貨' and cutoff.hour == 5)
     close_session = quote.get('收盤確認', False) and reached_close and row['策略'] == '當沖'
     early = ''
-    if (stock_day.enabled(row) or futures_day.enabled(row)) and protected and (stopped or sign * (floor - fill) < 0):
+    if (stock_day.enabled(row) or futures_day.enabled(row)) and protected and (stopped or sign * (active_floor - fill) < 0):
         stopped, protected = True, False
     if wave4.enabled(row):
-        if protected and (stopped or row.get('保利狀態') == '縮減風險'):
+        loss_floor = (active_floor is not None and sign * (active_floor - fill) < 0) if index_policy.short_v6(row) else (row.get('保利狀態') == '縮減風險')
+        if protected and (stopped or loss_floor):
             stopped, protected = True, False
         if not (stopped or targeted or protected or close_session):
             early = wave4.weakness(row, quote, ts, price, sign)
@@ -1224,13 +1265,16 @@ def advance(record, quote):
             event(row, '資料不足', text, '此商品未確認期交稅率')
             row['資料缺口'] = True
             return row
+        recovered_exit = bool(protected and recovered_floor is not None and (floor is None or active_floor != floor))
         if protected:
-            row['保利狀態'] = '保利出場'
+            row['保利狀態'] = '恢復保利出場' if recovered_exit else '保利出場'
+            if recovered_exit:
+                row['恢復保利出場'] = True
         row.update({**pnl, '模擬出場價': exit_price, '結案時間': text,
                     '結果(R)': round(sign * (price - trigger_fill) / risk, 4) if option_legs else round(sign * (exit_price - fill) / risk, 4),
                     '出場原因': early or ('保利' if protected else ('停損' if stopped else ('停利' if targeted else '收盤')))})
         row.pop('暫定收盤', None)
-        event(row, '已平倉', text)
+        event(row, '已平倉', text, '恢復追蹤後觸及參考保利出場' if recovered_exit else '')
     elif row.get('保利規則') == PROTECTION_POLICY:
         if row.get('加碼規則') == 'A2':
             from add_simulation import observe
@@ -2284,7 +2328,8 @@ class ModelTracker:
                 owner = self.leases.get((owner_key, row['交易ID']) if held_ids is not None else owner_key)
                 live_owner = (stock_room and owner and time.monotonic() - owner[0] <= owner[1]
                               and quote.get('串流識別') and quote.get('序號') is not None)
-                if ((row.get('計畫來源') == '指數操作計畫' or live_owner) and quote.get('有效')
+                if ((row.get('計畫來源') == '指數操作計畫' or live_owner)
+                        and (quote.get('有效') or (live_owner and quote.get('等待新成交')))
                         and quote.get('交易日') == row['交易日']):
                     # Commit alongside the observed trade, with no new polling or cloud writes.
                     expires = time.time() + (owner[1] - (time.monotonic() - owner[0]) if live_owner
@@ -2565,7 +2610,9 @@ class ModelTracker:
                                 row['重入等待原因'] = quality['未建立原因']
                                 row['重入解除'] = cleared
                                 continue
-                        if stock_day.enabled(row) or futures_day.enabled(row):
+                        if stock_day.sd7(row):
+                            seed['連續停損'] = row.get('連續停損', 0) + 1 if row.get('出場原因') in stock_day.FAILED_EXITS else 0
+                        elif stock_day.enabled(row) or futures_day.enabled(row):
                             seed['連續停損'] = row.get('連續停損', 0) + 1 if row.get('出場原因') == '停損' else 0
                         candidate = new_trade(seed)
                         if index_policy.adaptive(candidate):

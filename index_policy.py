@@ -22,7 +22,7 @@ def _read(path, window):
             or not 0 < settings['weak_peak_r'] <= .25
             or not 0 < settings['failure_loss_r'] < 1
             or not .5 <= settings['night_start_r'] <= 1
-            or not .5 <= settings['night_trail_r'] <= 1
+            or not .35 <= settings['night_trail_r'] <= 1
             or not 1 <= settings['trend_trail_r'] <= 2
             or not 0 < settings['reset_r'] < 1):
         raise ValueError('invalid index policy')
@@ -44,6 +44,13 @@ def _read(path, window):
             and type(settings['published_chase_ticks']) is int
             and 1 <= settings['published_chase_ticks'] <= 10):
         raise ValueError('invalid IG5 policy')
+    if settings['revision'] >= 6 and not (
+            .35 <= settings['short_reduce_r'] < settings['night_start_r']
+            and type(settings['short_min_confirm_seconds']) is int
+            and 1 <= settings['short_min_confirm_seconds'] <= settings['hold_seconds']
+            and 15 <= settings['max_short_risk_points'] <= 100
+            and 1.2 <= settings['short_max_target_r'] <= 3.0):
+        raise ValueError('invalid IG6 policy')
     digest = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:8]
     return dict(settings, tag=f"IG{settings['revision']}-{digest}")
 
@@ -155,9 +162,10 @@ def confirm(row, quote, ts, delta, tick):
     elif stage == '等回測' and delta <= 0:
         proof['階段'] = '等收復'
     elif stage in ('等收復', '等守價', '已守價'):
+        elapsed = (ts - datetime.fromisoformat(proof['時間'])).total_seconds() if stage != '等收復' and proof.get('時間') else -1
         if delta < tick:
             proof['階段'] = '等收復'
-        elif stage == '等收復' or not 0 <= (ts-datetime.fromisoformat(proof['時間'])).total_seconds() <= cfg['hold_seconds']:
+        elif stage == '等收復' or not 0 <= elapsed <= cfg['hold_seconds']:
             proof.update(階段='等守價', 時間=ts.isoformat(), 收復距離=delta)
         elif adaptive_guard and delta < proof.get('收復距離', tick) + (tick if reverse else 0):
             # A retreat is not follow-through. Require another advancing print against the prior trend.
@@ -165,6 +173,9 @@ def confirm(row, quote, ts, delta, tick):
                 proof.update(階段='等回測')
                 return '等回測'
             proof.update(時間=ts.isoformat(), 收復距離=delta)
+            return '等守價'
+        elif cfg['revision'] >= 6 and published_past and elapsed < cfg['short_min_confirm_seconds']:
+            proof['階段'] = '等守價'
             return '等守價'
         else:
             proof['階段'] = '已守價'
@@ -216,6 +227,11 @@ def short_v5(row):
     return cfg if cfg and cfg.get('revision', 0) >= 5 else None
 
 
+def short_v6(row):
+    cfg = short_rules(row)
+    return cfg if cfg and cfg.get('revision', 0) >= 6 else None
+
+
 def short_chase_limit(row):
     cfg = short_v5(row)
     return cfg['short_chase_r'] if cfg else .25
@@ -226,6 +242,28 @@ def short_floor(row, peak, risk, cost, tick):
     if not cfg or risk <= 0:
         return None
     base = cost + tick
+    if cfg.get('revision', 0) >= 6:
+        if row.get('進場共振'):
+            if peak < cfg['short_reduce_r'] * risk:
+                return None
+            if peak < cfg['night_start_r'] * risk:
+                return -0.45 * risk
+            if peak >= 1.35 * risk:
+                return max(base, 0.60 * risk, peak - cfg['night_trail_r'] * risk)
+            if peak >= 1.10 * risk:
+                return max(base, 0.60 * risk)
+            if peak >= 0.85 * risk:
+                return max(base, 0.30 * risk)
+            return base
+        if peak < cfg['weak_floor_r'] * risk:
+            return None
+        if peak >= 1.25 * risk:
+            return max(base, 0.55 * risk, peak - 0.45 * risk)
+        if peak >= 0.95 * risk:
+            return max(base, 0.55 * risk)
+        if peak >= 0.70 * risk:
+            return max(base, 0.25 * risk)
+        return base
     if row.get('進場共振'):
         if peak >= 1.55 * risk:
             return max(base, peak - cfg['night_trail_r'] * risk)

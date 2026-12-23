@@ -7,7 +7,7 @@ def enabled(row):
     return (
         row.get("市場") == "股票"
         and row.get("策略") == "當沖"
-        and any(tag in str(row.get("策略版本", "")) for tag in ("-sd2-", "-sd3-", "-sd4-", "-sd5-", "-sd6-"))
+        and any(tag in str(row.get("策略版本", "")) for tag in ("-sd2-", "-sd3-", "-sd4-", "-sd5-", "-sd6-", "-sd7-"))
     )
 
 
@@ -16,18 +16,23 @@ def adaptive_exit(row):
 
 
 PLAN_LIFETIME_SECONDS = 12 * 60
+FAILED_EXITS = ("停損", "突破未守穩", "假突破快砍", "動能反轉")
 
 
 def sd4(row):
-    return enabled(row) and ("-sd4-" in row["策略版本"] or sd5(row))
+    return enabled(row) and ("-sd4-" in str(row.get("策略版本", "")) or sd5(row))
 
 
 def sd5(row):
-    return enabled(row) and ("-sd5-" in row["策略版本"] or sd6(row))
+    return enabled(row) and ("-sd5-" in str(row.get("策略版本", "")) or sd6(row))
 
 
 def sd6(row):
-    return enabled(row) and "-sd6-" in row["策略版本"]
+    return enabled(row) and ("-sd6-" in str(row.get("策略版本", "")) or sd7(row))
+
+
+def sd7(row):
+    return enabled(row) and "-sd7-" in str(row.get("策略版本", ""))
 
 
 def awaiting_auction(row, last, now):
@@ -78,6 +83,15 @@ def weakness(row, quote, ts, entered, sign, price, decision):
     if seconds < 300 or sign * (price - row["進場價"]) >= 0:
         return ""
     if peak < .25:
+        if sd7(row) and row.get("策略類型") in ("盤中回測型", "假突破反轉型"):
+            entry_ref = row.get("模擬進場價") or row["進場價"]
+            risk = row.get("初始風險") or abs(entry_ref - row["停損價"])
+            adverse = sign * (entry_ref - price)
+            vwap = (quote.get("指標快照") or {}).get("VWAP")
+            lost_vwap = bool(vwap and vwap > 0 and sign * (price - vwap) < 0)
+            if (risk > 0 and adverse >= 0.35 * risk) or lost_vwap:
+                return "突破未守穩"
+            return ""
         return "突破未守穩"
     if seconds >= 600 and peak < .30 and decision and 0 <= (ts - decision).total_seconds() <= 30:
         data = quote.get("指標快照") or {}
@@ -87,7 +101,21 @@ def weakness(row, quote, ts, entered, sign, price, decision):
     return ""
 
 
-def floor_distance(peak, risk, cost, threshold=.65, *, staged_v6=False):
+def floor_distance(peak, risk, cost, threshold=.65, *, staged_v6=False, staged_v7=False):
+    if staged_v7:
+        if peak < 0.45 * risk:
+            return None
+        if peak < threshold * risk:
+            return -0.45 * risk
+        if peak < 0.70 * risk:
+            return cost
+        if peak < 0.85 * risk:
+            return max(cost, 0.20 * risk)
+        if peak < 1.15 * risk:
+            return max(cost, 0.40 * risk)
+        if peak < 1.45 * risk:
+            return max(cost, 0.70 * risk)
+        return max(cost, 0.70 * risk, peak - 0.45 * risk)
     if staged_v6:
         if peak < 0.45 * risk:
             return None
@@ -176,6 +204,20 @@ def wait_reason(clock, evidence, stretch, against, distance, minutes):
 
 
 def retry_reason(previous, candidate, evidence, elapsed):
+    if sd7(previous):
+        if previous.get("出場原因") not in FAILED_EXITS:
+            return ""
+        old = abs(previous["進場價"] - previous["停損價"])
+        wider = abs(candidate["進場價"] - candidate["停損價"]) > 1.5 * old
+        repeated = previous.get("連續停損", 0) >= 1
+        cooldown = 300 if repeated else 180
+        sign = 1 if previous["方向"] == "多頭" else -1
+        vwap = evidence.get("VWAP")
+        if (elapsed < cooldown or not vwap or sign * (candidate["進場價"] - vwap) <= 0
+                or not evidence.get("兩分突破") or (evidence.get("近5分量比") or 0) < 1
+                or ((repeated or wider) and not (evidence.get("回測守穩") or evidence.get("急勢")))):
+            return "失敗後等量價重啟"
+        return ""
     if previous.get("出場原因") != "停損":
         return ""
     same = all(
@@ -279,7 +321,11 @@ def pullback_setup(row, direction, move, rounded, tick_fn):
         return None
     if side * (pullback_extreme - vwap) < -max(2 * tick, 0.25 * atr):
         return None
-    if not (-max(tick, 0.10 * atr) <= side * (close - vwap) <= 0.55 * atr):
+    max_vwap_dist = max(3 * tick, min(0.25 * atr, 0.015 * vwap))
+    if not (-max(tick, 0.10 * atr) <= side * (close - vwap) <= max_vwap_dist):
+        return None
+    ma5 = _num(row, "_ma5")
+    if ma5 is not None and -side * (close - ma5) >= 0.05 * ma5:
         return None
     if side * (close - pullback_extreme) < tick:
         return None
@@ -366,6 +412,9 @@ def orb_failure_setup(row, direction, move, rounded, tick_fn):
     ):
         return None
     if not (or_low < close < or_high) or side * (close - vwap) <= 0:
+        return None
+    ma5 = _num(row, "_ma5")
+    if ma5 is not None and -side * (close - ma5) >= 0.05 * ma5:
         return None
     if row.get("_daytrade_confirmation") != direction:
         return None

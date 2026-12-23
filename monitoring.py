@@ -160,7 +160,8 @@ def snapshot(state, worker, tracker, market_open, now=None):
 
 
 def repair_subscriptions(state, api, schedule, subscribe, session):
-    """Only confirmed transport failures for still-owned contracts, never quiet prices."""
+    """Only confirmed transport failures or silent liquid benchmarks for still-owned contracts."""
+    import re
     now = time.monotonic()
     if not state['lock'].acquire(blocking=False):
         return
@@ -171,6 +172,12 @@ def repair_subscriptions(state, api, schedule, subscribe, session):
         retry = [(code, sub) for code, sub in state.get('subscriptions', {}).items()
                  if code in codes and sub.get('status') in ('reconnect', 'error')
                  and sub.get('contract') is not None and now >= sub.get('retry_after', 0)]
+        last_activity = state.get('last_stream_activity', 0)
+        silent = [(code, sub) for code, sub in state.get('subscriptions', {}).items()
+                  if code in codes and sub.get('status') == 'active'
+                  and sub.get('contract') is not None and sub.get('subscribed_at') is not None
+                  and re.fullmatch(r'(?:TXF|MXF|TMF)[A-L]\d|IX0001', str(code))
+                  and now - max(sub['subscribed_at'], last_activity) >= 60]
     finally:
         state['lock'].release()
     for code, sub in retry[:2]:
@@ -184,6 +191,20 @@ def repair_subscriptions(state, api, schedule, subscribe, session):
                     return
             subscribe(api, sub['contract'])
         schedule().poll(('stream-repair', id(api), code), repair, interval=30)
+    for code, sub in silent[:2]:
+        if not session(sub['contract'], datetime.now(ZoneInfo('Asia/Taipei'))):
+            continue
+        def repair_silent(code=code, sub=sub):
+            with state['lock']:
+                check_now = time.monotonic()
+                if (state.get('subscriptions', {}).get(code) is not sub or
+                        sub.get('status') != 'active' or not any(
+                            code in owned for owned in state.get('strategy_stream_scopes', {}).values())
+                        or check_now - max(sub['subscribed_at'], state.get('last_stream_activity', 0)) < 60):
+                    return
+                sub['status'] = 'reconnect'
+            subscribe(api, sub['contract'])
+        schedule().poll(('stream-silent-repair', id(api), code), repair_silent, interval=60)
 
 
 def ready(cursors):

@@ -12,7 +12,7 @@ from test_index_policy import at, plan, step
 
 
 def _ig5_settings(**overrides):
-    cfg = dict(policy.current(), revision=5)
+    cfg = dict(policy.current(), revision=5, night_start_r=0.75, night_trail_r=0.55)
     cfg.update(overrides)
     return cfg
 
@@ -30,11 +30,14 @@ def _held_ig5(sign, aligned=True, settings=None):
 
 
 def test_ig5_policy_validation(tmp_path, monkeypatch):
-    cfg = policy.current()
-    assert cfg['revision'] == 5
-    assert cfg['tag'].startswith('IG5-')
+    cfg = _ig5_settings()
     path = tmp_path / 'policy.json'
     monkeypatch.setattr(policy, 'FILE', path)
+    policy._read.cache_clear()
+    path.write_text(json.dumps(cfg), encoding='utf8')
+    loaded = policy.current()
+    assert loaded['revision'] == 5
+    assert loaded['tag'].startswith('IG5-')
     for bad in (
         dict(cfg, ema_clear_atr=0),
         dict(cfg, ema_clear_atr=0.6),
