@@ -57,7 +57,8 @@ def test_trend_trail_never_recedes(kind, sign):
     row = step(row, 2, 40000+2*sign)
     assert row['進場共振']
     fill, risk = row['模擬進場價'], row['初始風險']
-    row = step(row, 3, fill + sign*60)
+    below = 45 if kind == policy.KINDS[0] and policy.current().get('revision', 0) >= 6 else 60
+    row = step(row, 3, fill + sign*below)
     assert row.get('保利價') is None
     row = step(row, 4, fill + sign*2*risk)
     expected = (2 - policy.current()['night_trail_r']) if kind == policy.KINDS[0] else (2 - policy.current()['trend_trail_r'])

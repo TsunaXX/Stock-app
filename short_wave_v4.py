@@ -80,24 +80,28 @@ def cooldown(history, now, ctx):
     if cfg.get('revision', 0) >= 5:
         bar = ctx.get('短波完成K')
         elapsed = (current - end).total_seconds()
+        last_dir = history.get('last_failure_direction') or history.get('direction')
+        same_dir = bool(ctx.get('方向') and last_dir == ctx.get('方向'))
+        if same_dir:
+            base_wait = cfg['same_dir_cooldown_seconds']
+            if count == 1:
+                wait = base_wait
+            elif count == 2 or cfg.get('revision', 0) < 6:
+                wait = min(360, round(base_wait * 5 / 3))
+            else:
+                wait = min(360, round(base_wait * 2))
+            if elapsed < wait:
+                return f'同向失敗冷卻 {wait} 秒'
+        elif elapsed < 30:
+            return '停損冷卻 30 秒' if recent_stop else '失敗冷卻 30 秒'
         if count >= 3:
             if not (bar and end < local(bar) <= current):
                 return '連續失敗，等出場後新 5 分 K'
             if not ctx.get('短波共振'):
                 return '連續失敗，等三週期共振'
             return ''
-        last_dir = history.get('last_failure_direction') or history.get('direction')
-        same_dir = bool(ctx.get('方向') and last_dir == ctx.get('方向'))
-        if same_dir:
-            base_wait = cfg['same_dir_cooldown_seconds']
-            wait = base_wait if count == 1 else min(360, round(base_wait * 5 / 3))
-            if elapsed < wait:
-                return f'同向失敗冷卻 {wait} 秒'
-            if not (bar and end < local(bar) <= current):
-                return '同向失敗，等出場後新 5 分 K'
-            return ''
-        if elapsed < 30:
-            return '停損冷卻 30 秒' if recent_stop else '失敗冷卻 30 秒'
+        if same_dir and not (bar and end < local(bar) <= current):
+            return '同向失敗，等出場後新 5 分 K'
         return ''
     if recent_stop and (current - end).total_seconds() < 30:
         return '停損冷卻 30 秒'

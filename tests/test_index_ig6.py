@@ -1,0 +1,324 @@
+"""IG6 micro-TMF 5-min rules, 15m reachability filter, wait-event throttling, and stream health tests."""
+import json
+import math
+import threading
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import pytest
+
+import add_simulation
+import index_policy as policy
+import model_tracking as mt
+import monitoring
+import short_wave_v4 as wave4
+from model_tracking import ModelTracker, advance, event, event_count, new_trade
+from test_core_calculations import load_app_symbols
+from test_index_policy import at, plan, step
+
+
+def _ig6_settings(**overrides):
+    cfg = dict(policy.current())
+    assert cfg['revision'] == 6
+    cfg.update(overrides)
+    return cfg
+
+
+def _held_ig6(sign, aligned=True, settings=None):
+    cfg = settings or _ig6_settings()
+    signal = plan(policy.KINDS[0], sign, aligned=aligned, night=True, settings=cfg)
+    row = step(new_trade(signal), 1, 40000 + sign)
+    if aligned:
+        row = step(row, 2, 40000 + sign * 2)
+    else:
+        for sec, delta in ((1, 1), (2, 0), (3, 1), (4, 2), (5, 2)):
+            row = step(new_trade(signal) if sec == 1 else row, sec, 40000 + sign * delta)
+    return signal, row
+
+
+def test_ig6_policy_validation(tmp_path, monkeypatch):
+    cfg = policy.current()
+    assert cfg['revision'] == 6
+    assert cfg['tag'].startswith('IG6-')
+    assert cfg['night_start_r'] == 0.7
+    assert cfg['night_trail_r'] == 0.45
+    path = tmp_path / 'policy.json'
+    monkeypatch.setattr(policy, 'FILE', path)
+    for bad in (
+        dict(cfg, short_reduce_r=0.3),
+        dict(cfg, short_reduce_r=0.7),
+        dict(cfg, short_min_confirm_seconds=0),
+        dict(cfg, short_min_confirm_seconds=2.5),
+        dict(cfg, short_min_confirm_seconds=6),
+        dict(cfg, max_short_risk_points=14),
+        dict(cfg, max_short_risk_points=101),
+        dict(cfg, short_max_target_r=1.1),
+        dict(cfg, short_max_target_r=3.1),
+    ):
+        policy._read.cache_clear()
+        path.write_text(json.dumps(bad), encoding='utf8')
+        assert policy.current() is None
+
+
+@pytest.mark.parametrize('sign', [1, -1])
+def test_ig6_count3_cooldown_bug_fixed(sign):
+    direction = '偏多' if sign > 0 else '偏空'
+    opposite = '偏空' if sign > 0 else '偏多'
+    cfg6 = _ig6_settings()
+    cfg5 = dict(cfg6, revision=5, night_start_r=0.75, night_trail_r=0.55)
+    end = '2026-12-23T01:07:46+08:00'
+    t = lambda s: (datetime.fromisoformat(end) + timedelta(seconds=s)).isoformat()
+
+    def ctx(side, bar_sec, aligned=True, cfg=cfg6):
+        return {'方向': side, '短波完成K': t(bar_sec), '短波共振': aligned,
+                '條件快照': {'指數規則': cfg}}
+
+    h3 = wave4.streak([{'狀態': '已平倉', '出場原因': '停損', '結案時間': end, '方向': direction}] * 3)
+    # Reproduce 01:07:46 -> 01:10:01 (135s) with new 5m bar and resonance.
+    assert '360 秒' in wave4.cooldown(h3, t(135), ctx(direction, 134, aligned=True, cfg=cfg6))
+    assert '360 秒' in wave4.cooldown(h3, t(359), ctx(direction, 300, aligned=True, cfg=cfg6))
+    assert not wave4.cooldown(h3, t(360), ctx(direction, 300, aligned=True, cfg=cfg6))
+    # IG5 also enforces its 300s cooldown on count >= 3 now.
+    assert '300 秒' in wave4.cooldown(h3, t(135), ctx(direction, 134, aligned=True, cfg=cfg5))
+    assert not wave4.cooldown(h3, t(300), ctx(direction, 300, aligned=True, cfg=cfg5))
+    # Opposite reversal enforces 30s even on count >= 3.
+    assert '30 秒' in wave4.cooldown(h3, t(29), ctx(opposite, 28, aligned=True, cfg=cfg6))
+    assert '新 5 分 K' in wave4.cooldown(h3, t(30), ctx(opposite, 0, aligned=True, cfg=cfg6))
+    assert not wave4.cooldown(h3, t(30), ctx(opposite, 28, aligned=True, cfg=cfg6))
+
+
+@pytest.mark.parametrize('sign', [1, -1])
+def test_ig6_published_past_requires_min_confirm_seconds(sign):
+    cfg = _ig6_settings()
+    draft_past = plan(policy.KINDS[0], sign, aligned=True, night=True, settings=cfg)
+    snap_past = dict(live_price=40000 + sign * 2, short_wave={'ema_fast': 40000 - sign * 10, 'atr': 50})
+    policy.attach([draft_past], snap_past, cfg)
+    assert draft_past['條件快照']['發布已過價'] is True
+
+    # Reproduce 0.94s bounce fill: must stay in 等守價 until >= 2s elapsed.
+    row = new_trade(draft_past)
+    for sec, delta in ((1.0, 0), (1.2, 1), (1.5, 2), (2.14, 2)):
+        row = step(row, sec, 40000 + sign * delta)
+        assert not row.get('模擬進場價')
+    # Hold completes at 3.2s (elapsed 2.0s from 1.2s without resetting timer), enters 等續強;
+    # second print at 3.5s confirms night_confirmation and fills.
+    row = step(row, 3.2, 40000 + sign * 2)
+    assert not row.get('模擬進場價') and row.get('夜盤突破證據')
+    row = step(row, 3.5, 40000 + sign * 2)
+    assert row.get('模擬進場價') == 40000 + sign * 3
+
+
+@pytest.mark.parametrize('sign', [1, -1])
+def test_ig6_completed_bar_volume_ratio_and_target_cap(sign):
+    ns = load_app_symbols('calculate_short_wave_plan')
+    idx = pd.date_range('2026-12-23 00:00:00', periods=20, freq='5min')
+    base = 40000.0
+    closes = [base + sign * i * 2 for i in range(20)]
+    highs = [c + (80 if i == 15 else 5) for i, c in enumerate(closes)]
+    lows = [c - (80 if i == 15 else 5) for i, c in enumerate(closes)]
+    vols = [100.0] * 18 + [200.0, 0.0]  # Completed bar = 200, brand-new bar = 0
+    df = pd.DataFrame({'Open': closes, 'High': highs, 'Low': lows, 'Close': closes, 'Volume': vols}, index=idx)
+    ns['get_cached_index_minutes'] = lambda *a, **k: df
+    direction = '偏多' if sign > 0 else '偏空'
+    out = ns['calculate_short_wave_plan'](object(), direction, precise=True)
+    assert out is not None
+    # Volume ratio reads completed bar (iloc[-2] = 200 / mean(prior 19 bars)).
+    expected_avg = sum(vols[:-1]) / len(vols[:-1])
+    assert out['volume_ratio'] == pytest.approx(200.0 / expected_avg)
+    # Target reward capped at ceil(risk * 1.8).
+    assert abs(out['target'] - out['entry']) <= math.ceil(out['risk'] * 1.8)
+
+
+@pytest.mark.parametrize('sign', [1, -1])
+def test_ig6_prepare_blocks_wide_risk_and_over_chase(sign):
+    ns = load_app_symbols('prepare_short_wave_spec', 'short_wave_reversal',
+                          'SHORT_WAVE_REVERSAL_ATR', '_safe_number')
+    prepare = ns['prepare_short_wave_spec']
+    direction = '偏多' if sign > 0 else '偏空'
+    cfg6 = _ig6_settings()
+    cfg5 = dict(cfg6, revision=5, night_start_r=0.75, night_trail_r=0.55)
+    base_snap = dict(
+        fresh=True, live_price=40000, live_snapshot={'contract_code': 'TMFJ6'},
+        decision_time='2026-12-23T01:05:00+08:00', short_wave_trading_day='2026-12-23',
+        short_wave_direction=direction, hourly={'direction': '盤整'},
+        intraday_state={'is_up_bar': sign > 0, 'is_down_bar': sign < 0},
+        short_wave={
+            'ema_fast': 40000 - sign * 10, 'ema_slow': 40000 - sign * 15,
+            'atr': 50.0, 'previous_close': 40000 - sign * 2,
+            'completed_bar_end': '2026-12-23T01:05:00+08:00',
+        },
+    )
+    ok_draft = dict(plan(policy.KINDS[0], sign, aligned=True, night=True, settings=cfg6),
+                    進場許可=True, 進場價=40000, 停損價=40000 - sign * 30, 目標價=40000 + sign * 54)
+    assert prepare([ok_draft], [], dict(base_snap), {}, True) is not None
+
+    # Risk > 35 pts blocked on IG6.
+    wide = dict(ok_draft, 停損價=40000 - sign * 36, 目標價=40000 + sign * 64)
+    snap_wide = dict(base_snap)
+    assert prepare([wide], [], snap_wide, {}, True) is None
+    assert '過寬' in snap_wide['short_wave_permission']
+
+    # Already past entry by > 0.15R (30 * 0.15 = 4.5 -> 5 pts) blocked on IG6.
+    chased_snap = dict(base_snap, live_price=40000 + sign * 5)
+    assert prepare([ok_draft], [], chased_snap, {}, True) is None
+    assert '追價上限' in chased_snap['short_wave_permission']
+
+    # IG5 stays isolated from IG6-only guards.
+    wide_ig5 = dict(plan(policy.KINDS[0], sign, aligned=True, night=True, settings=cfg5),
+                    進場許可=True, 進場價=40000, 停損價=40000 - sign * 40, 目標價=40000 + sign * 80)
+    assert prepare([wide_ig5], [], dict(base_snap), {}, True) is not None
+
+
+@pytest.mark.parametrize('sign', [1, -1])
+def test_ig6_stepped_floor_and_risk_reduction(sign):
+    _, row = _held_ig6(sign, aligned=True)
+    fill, risk = row['模擬進場價'], row['初始風險']
+    assert risk == 102
+
+    # 0.50R arms 縮減風險 at -0.45R (and persists across restore_profit_protection).
+    row_red = step(row, 3, fill + sign * math.ceil(0.50 * risk))
+    assert row_red['保利狀態'] == '縮減風險'
+    assert sign * (row_red['保利價'] - fill) == pytest.approx(-0.45 * risk, abs=1)
+    restored = dict(row_red, 保利價=None, 保利狀態='未啟動')
+    mt.restore_profit_protection(restored)
+    assert restored['保利狀態'] == '縮減風險' and restored['保利價'] == row_red['保利價']
+    # Hitting 縮減風險 exits as 停損, not 保利.
+    stopped = step(row_red, 4, row_red['保利價'])
+    assert stopped['狀態'] == '已平倉' and stopped['出場原因'] == '停損'
+
+    # Resonant stepped profit ladder: 0.70R -> cost+1, 0.85R -> 0.30R, 1.10R -> 0.60R, 1.40R -> peak - 0.45R.
+    r = step(row, 3, fill + sign * math.ceil(0.70 * risk))
+    assert 0 < sign * (r['保利價'] - fill) < 10
+    for sec, mult, expected_r in ((4, 0.85, 0.30), (5, 1.10, 0.60), (6, 1.40, None)):
+        peak = math.ceil(mult * risk)
+        r = step(r, sec, fill + sign * peak)
+        target_dist = (peak - 0.45 * risk) if expected_r is None else (expected_r * risk)
+        assert sign * (r['保利價'] - fill) == pytest.approx(target_dist, abs=1)
+
+    # Non-resonant ladder: 0.45R -> cost+1, 0.70R -> 0.25R, 0.95R -> 0.55R, 1.30R -> peak - 0.45R.
+    _, weak = _held_ig6(sign, aligned=False)
+    wfill, wrisk = weak['模擬進場價'], weak['初始風險']
+    weak = step(weak, 6, wfill + sign * math.ceil(0.45 * wrisk))
+    assert 0 < sign * (weak['保利價'] - wfill) < 10
+    for sec, mult, expected_r in ((7, 0.70, 0.25), (8, 0.95, 0.55), (9, 1.30, None)):
+        peak = math.ceil(mult * wrisk)
+        weak = step(weak, sec, wfill + sign * peak)
+        target_dist = (peak - 0.45 * wrisk) if expected_r is None else (expected_r * wrisk)
+        assert sign * (weak['保利價'] - wfill) == pytest.approx(target_dist, abs=1)
+
+
+@pytest.mark.parametrize('sign', [1, -1])
+def test_ig6_short_wave_a2_restriction_keeps_60m_enabled(sign):
+    _, row = _held_ig6(sign, aligned=True)
+    row['加碼規則'] = 'A2'
+    fill, risk = row['模擬進場價'], row['初始風險']
+    slip = row['跳動點'] * row['成本設定']['slippage_ticks']
+
+    def q(sec, price):
+        text = at(sec)
+        return dict(有效=True, 交易日=row['交易日'], 來源時間=text, 價格=price,
+                    串流識別='ticks', 序號=10 + sec, 進場許可=True, 許可方向=row['方向'],
+                    進場許可時間=text, 策略版本=row['策略版本'], 短波許可計畫ID=row['原始計畫ID'])
+
+    # Block averaging down (攤平).
+    at_reduce = step(row, 3, fill + sign * math.ceil(0.50 * risk))
+    assert add_simulation._candidate(at_reduce, q(4, fill - sign * 5), datetime.fromisoformat(at(4)),
+                                     fill - sign * 5, sign, slip, fill - sign * 6) is None
+    # Block scale-in at 0.75R (< 1.0R).
+    at_075 = step(row, 3, fill + sign * math.ceil(0.75 * risk))
+    assert add_simulation._candidate(at_075, q(4, fill + sign * 20), datetime.fromisoformat(at(4)),
+                                     fill + sign * 20, sign, slip, fill + sign * 19) is None
+    # Allow scale-in once MFE >= 1.0R with breakeven+ floor.
+    at_100 = step(row, 3, fill + sign * math.ceil(1.00 * risk))
+    cand = add_simulation._candidate(at_100, q(4, fill + sign * 40), datetime.fromisoformat(at(4)),
+                                     fill + sign * 40, sign, slip, fill + sign * 39)
+    assert cand is not None and cand['方式'] == '加碼'
+
+    # 60m trend plan A2 stays enabled.
+    h60 = step(new_trade(plan(policy.KINDS[2], sign, aligned=True, settings=_ig6_settings())), 1, 40000)
+    h60['加碼規則'] = 'A2'
+    h60 = step(h60, 2, h60['模擬進場價'] + sign * math.ceil(2.0 * h60['初始風險']))
+    cand60 = add_simulation._candidate(h60, {**q(3, h60['模擬進場價'] + sign * 100), '策略版本': h60['策略版本']},
+                                       datetime.fromisoformat(at(3)), h60['模擬進場價'] + sign * 100,
+                                       sign, slip, h60['模擬進場價'] + sign * 99)
+    assert cand60 is not None and cand60['方式'] == '加碼'
+
+
+def test_15m_reachability_filter_in_index_operation_model_specs():
+    ns = load_app_symbols('index_operation_model_specs', '_safe_number')
+    captured = []
+    ns['operation_model_spec'] = lambda *a, **k: captured.append(a) or {'進場價': a[4], '進場許可': True}
+    ns['entry_economics'] = lambda *a, **k: {'未建立原因': ''}
+    base = {
+        'plan': {'direction': '偏空', 'atr': 400.0, 'trigger': 't'},
+        'live_snapshot': {'contract_code': 'TMFJ6'},
+        'live_price': 38322.0,
+        'intraday_state': {'vwap': 38300.0},
+        'short_wave': None,
+        'trade_state': {'can_enter': True, 'execution_direction': '偏空',
+                        'entry_level': 37612.9, 'invalidation': 37800.0, 'target': 37200.0},
+    }
+    assert ns['index_operation_model_specs'](base, 1, '積極') == []
+    near = dict(base, trade_state={**base['trade_state'], 'entry_level': 38250.0})
+    assert len(ns['index_operation_model_specs'](near, 1, '積極')) == 1
+
+
+def test_wait_event_ping_pong_throttling():
+    row = new_trade(plan(policy.KINDS[1], 1, aligned=True))
+    for i in range(100):
+        reason = '已偏離原進場點超過 0.25R' if i % 2 == 0 else '等止穩'
+        event(row, '等待進場', at(i + 1), reason)
+    throttled = [e for e in row['事件'] if e.get('原因') in ('已偏離原進場點超過 0.25R', '等止穩')]
+    assert len(throttled) == 2
+    assert sum(e.get('次數', 1) for e in throttled) == 100
+    assert len(row['事件']) == 3
+    assert event_count(row) == 101
+
+
+def test_stream_health_index_room_stall_and_silent_benchmark_repair():
+    # 1. shioaji_auto_stream_stalled detects 120s silence when Index Room is active without stock/futures timers.
+    ns = load_app_symbols('shioaji_auto_stream_stalled')
+    now_dt = datetime(2026, 12, 23, 2, 20, 0)
+    session = {'_index_plan_bound_api': object()}
+    clock = [125.0]
+    ns.update(
+        st=SimpleNamespace(session_state=session),
+        time=SimpleNamespace(monotonic=lambda: clock[0]),
+        datetime=SimpleNamespace(now=lambda tz: tz.localize(now_dt)),
+        is_market_closed_func=lambda day: False,
+        _is_contract_stream_session=lambda c, now: True,
+    )
+    state = {
+        'lock': threading.RLock(),
+        'strategy_stream_scopes': {'index_1': {'TMFL6'}},
+        'subscriptions': {'TMFL6': {'status': 'active', 'subscribed_at': 0.0, 'contract': SimpleNamespace(code='TMFL6')}},
+        'last_stream_activity': 0.0,
+    }
+    assert ns['shioaji_auto_stream_stalled'](state) is True
+
+    # 2. repair_subscriptions re-subscribes silent active benchmark at 60s, never individual stocks.
+    repairs = []
+    pool = SimpleNamespace(poll=lambda key, job, interval: job())
+    check_now = datetime(2026, 12, 23, 2, 20, 0, tzinfo=ZoneInfo('Asia/Taipei'))
+    orig_mono = monitoring.time.monotonic
+    monitoring.time.monotonic = lambda: 65.0
+    try:
+        st_sub = {
+            'lock': threading.RLock(),
+            'strategy_stream_scopes': {'index_1': {'TMFL6'}, 'stock_1': {'2330'}},
+            'subscriptions': {
+                'TMFL6': {'status': 'active', 'subscribed_at': 0.0, 'contract': SimpleNamespace(code='TMFL6')},
+                '2330': {'status': 'active', 'subscribed_at': 0.0, 'contract': SimpleNamespace(code='2330')},
+            },
+            'last_stream_activity': 0.0,
+        }
+        monitoring.repair_subscriptions(st_sub, None, lambda: pool,
+                                        lambda api, contract: repairs.append(contract.code),
+                                        lambda c, now: True)
+        assert repairs == ['TMFL6']
+        assert st_sub['subscriptions']['TMFL6']['status'] == 'reconnect'
+        assert st_sub['subscriptions']['2330']['status'] == 'active'
+    finally:
+        monitoring.time.monotonic = orig_mono

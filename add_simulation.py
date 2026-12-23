@@ -83,6 +83,13 @@ def _candidate(row, q, ts, price, sign, slip, previous):
         floor = mt.number(row.get("保利價"))
         fill = price + sign * slip
         edge = sign * (fill - entry)
+        if mt.index_policy.short_v6(row):
+            # IG6 5-min short wave: disable averaging down (攤平) and require confirmed >=1.0R
+            # trend profit with breakeven+ floor before scale-in (加碼).
+            if edge <= 0:
+                return
+            if floor is None or sign * (floor - entry) < 0 or (row.get("保利最大浮盈(R)") or 0) < 1.0:
+                return
         baseline = mt.trade_pnl(row, row["停損價"] - sign * slip)
         if not baseline:
             return

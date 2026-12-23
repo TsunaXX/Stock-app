@@ -5405,6 +5405,8 @@ def index_plan_protection_card(row):
             if reference is not None:
                 from protection_display import protection_label
                 value = f"參考{protection_label(row, reference)} {reference:,.0f}"
+                if (row.get('條件快照') or {}).get('指數規則', {}).get('revision', 0) >= 6 and row.get('短波鎖定'):
+                    status += '｜含缺口仍執行保護'
             else:
                 status += '｜恢復後未達保利條件'
         if row.get('資料缺口') and row.get('模擬進場價') is not None and state != '已平倉':
@@ -5416,7 +5418,8 @@ def index_plan_protection_card(row):
             threshold = '0.5R' if str(row.get('策略版本','')).endswith('-短波鎖定5') else '0.7R' if str(row.get('策略版本', '')).endswith('-短波鎖定4') else '1R'
             rules = (row.get('條件快照') or {}).get('指數規則') or {}
             if threshold == '0.5R' and row.get('進場共振'):
-                threshold = f"{rules.get('night_start_r', .75):g}R"
+                threshold = (f"{rules.get('short_reduce_r', .5):g}R" if rules.get('revision', 0) >= 6
+                             else f"{rules.get('night_start_r', .75):g}R")
             elif rules.get('revision', 0) >= 2 and not row.get('進場共振'):
                 threshold = f"{rules['weak_floor_r']:g}R"
             status = f"未達 {threshold}（{row.get('保利最大浮盈(R)', 0) or 0:.2f}R）"
@@ -5624,8 +5627,12 @@ def calculate_short_wave_plan(api, direction, precise=False):
         previous_bar = data.iloc[-2]
         last_bar = data.iloc[-1]
         volume = pd.to_numeric(data.get('Volume', pd.Series(0, index=data.index)), errors='coerce').fillna(0)
-        average_volume = float(volume.tail(20).mean())
-        volume_ratio = float(volume.iloc[-1] / average_volume) if average_volume > 0 else 1.0
+        if precise and len(volume) >= 2:
+            average_volume = float(volume.iloc[:-1].tail(20).mean())
+            volume_ratio = float(volume.iloc[-2] / average_volume) if average_volume > 0 else 1.0
+        else:
+            average_volume = float(volume.tail(20).mean())
+            volume_ratio = float(volume.iloc[-1] / average_volume) if average_volume > 0 else 1.0
         zone = max(10.0, atr * 0.35)
         if direction == '偏多':
             entry = min(latest, max(range_low, ema_fast))
@@ -5652,17 +5659,22 @@ def calculate_short_wave_plan(api, direction, precise=False):
                 "不必等待完整 5 分 K 收盤。"
             )
         if precise:
+            import index_policy
             sign = 1 if direction == '偏多' else -1
             previous_close = float(previous_bar['Close'])
             entry = (math.ceil(max(ema_fast, previous_close + 1)) if sign > 0
                      else math.floor(min(ema_fast, previous_close - 1)))
             stop = entry - sign * max(1, math.ceil(atr * .45))
-            target = (math.ceil(max(range_high, entry + atr * .85)) if sign > 0
-                      else math.floor(min(range_low, entry - atr * .85)))
+            risk_pts = abs(entry - stop)
+            max_target_r = (index_policy.current() or {}).get('short_max_target_r', 1.8)
+            raw_target = (math.ceil(max(range_high, entry + atr * .85)) if sign > 0
+                          else math.floor(min(range_low, entry - atr * .85)))
+            max_reward = math.ceil(risk_pts * max_target_r) if risk_pts > 0 else None
+            target = (entry + sign * max_reward) if (max_reward and abs(raw_target - entry) > max_reward) else raw_target
             momentum_ready = sign * (latest - entry) >= 0
             side = '達到或高於' if sign > 0 else '達到或低於'
             trigger = (f"EMA5 與前根收盤同向確認，微台逐筆成交須{side} {entry:,} 點。"
-                       "模型會再檢查同向許可、0.25R 追價上限及扣除成本後的風報比。")
+                       "模型會再檢查同向許可、0.15R 追價上限及扣除成本後的風報比。")
         return {
             'latest': latest, 'entry': entry, 'stop': stop, 'target': target,
             'zone': zone, 'risk': abs(entry - stop), 'reward': abs(target - entry),
@@ -8296,7 +8308,13 @@ def index_operation_model_specs(snapshot, quantity, profile, cost_settings=None,
         return []
     trade, intraday, wave = snapshot['trade_state'], snapshot['intraday_state'], snapshot['short_wave']
     specs = []
-    if trade['can_enter'] and (_safe_number(intraday.get('vwap')) or 0) > 0:
+    live_price = _safe_number(snapshot.get('live_price'))
+    atr = _safe_number(plan.get('atr')) or 0.0
+    entry_level = _safe_number(trade.get('entry_level'))
+    max_15m_gap = max(150.0, atr * 0.35)
+    reachable_15m = (live_price is None or entry_level is None
+                     or abs(live_price - entry_level) <= max_15m_gap)
+    if trade['can_enter'] and reachable_15m and (_safe_number(intraday.get('vwap')) or 0) > 0:
         main = operation_model_spec(
             '指數操作計畫', '日線／15分K', live,
             trade.get('execution_direction') or plan.get('direction'),
@@ -8420,6 +8438,14 @@ def prepare_short_wave_spec(specs, active, snapshot, cursors, enabled):
                 if (prev_close is not None and sign * (prev_close - ema_fast) <= 0) or sign * (draft['進場價'] - ema_fast) < min_clear:
                     snapshot['short_wave_permission'] = '等待前根 5 分 K 與點位站離 EMA5'
                     return None
+        if cfg.get('revision', 0) >= 6:
+            risk = abs(draft['進場價'] - draft['停損價'])
+            if risk > cfg['max_short_risk_points']:
+                snapshot['short_wave_permission'] = f"短波停損 {risk:g} 點過寬，等待波動收斂"
+                return None
+            if risk > 0 and sign * (price - draft['進場價']) > risk * cfg['short_chase_r']:
+                snapshot['short_wave_permission'] = '候選已過追價上限，等回測或新 5 分 K'
+                return None
     previous = cursors.get('_short_wave_direction', {})
     import index_policy
     if previous.get('day') == snapshot.get('short_wave_trading_day') and previous.get('contract') == contract and index_policy.duplicate(previous.get('invalid'), {**draft, **context}):
@@ -9023,7 +9049,17 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
                     '短波風險點數', '短波盈利點數', short_protection,
                 )
                 policy_cfg = snapshot.get('index_policy') or {}
-                if policy_cfg.get('revision', 0) >= 5:
+                if policy_cfg.get('revision', 0) >= 6:
+                    policy_note = (
+                        f"日夜盤同標準（IG6）：需 5/15 分同向且站離 EMA5（≥{policy_cfg.get('ema_clear_atr', .08):.2f} ATR），"
+                        f"停損上限 {policy_cfg.get('max_short_risk_points', 35):g} 點，追價上限 {policy_cfg.get('short_chase_r', .15):g}R，目標上限 {policy_cfg.get('short_max_target_r', 1.8):g}R。"
+                        f"發布已過價等回測守價（≥{policy_cfg.get('short_min_confirm_seconds', 2)} 秒）。"
+                        f"同向失敗冷卻 {policy_cfg.get('same_dir_cooldown_seconds', 180)}/300/360 秒並等新 5 分 K，反向 30 秒。"
+                        f"共振 {policy_cfg.get('short_reduce_r', .5):g}R 減風險、{policy_cfg.get('night_start_r', .7):g}R 保本、0.85R→0.3R／1.1R→0.6R／1.35R+ 留 {policy_cfg.get('night_trail_r', .45):g}R；"
+                        f"非共振 {policy_cfg.get('weak_floor_r', .45):g}R 起分段保利（0.7R→0.25R／0.95R→0.55R／1.25R+ 留 0.45R）。"
+                        f"短波 A2 僅限 ≥1R 順勢加碼（停用攤平）；短暫缺口恢復後仍執行保利。新計畫 {policy_cfg.get('tag', '—')}。"
+                    )
+                elif policy_cfg.get('revision', 0) >= 5:
                     policy_note = (
                         f"日夜盤同標準（IG5）：需 5/15 分同向且站離 EMA5（≥{policy_cfg.get('ema_clear_atr', .08):.2f} ATR），"
                         f"追價上限 {policy_cfg.get('short_chase_r', .15):g}R，發布已過價等回測。"
@@ -16286,7 +16322,12 @@ if 'remember_sj' not in st.session_state:
 def shioaji_auto_stream_stalled(state):
     """Detect silence only when auto is on and an active market benchmark was subscribed."""
     settings = st.session_state
-    if not any(settings.get(f'{room}_auto_timer_seconds') is not None for room in
+    index_active = bool(
+        settings.get('_index_plan_bound_api') is not None
+        and any(scope.startswith(('index', 'model_held')) and codes
+                for scope, codes in state.get('strategy_stream_scopes', {}).items())
+    )
+    if not index_active and not any(settings.get(f'{room}_auto_timer_seconds') is not None for room in
                ('stock', 'stock_independent', 'futures', 'futures_independent')):
         return False
     now_mono = time.monotonic()
@@ -16853,7 +16894,7 @@ def render_stock_strategy_explanation():
     with st.expander("📖 股票戰略室說明", expanded=False):
         st.markdown("""
 - **選股**　用週轉率排行、CSV 或快速查詢加入股票，選好模式後按「執行分析」。
-- **看訊號**　先看方向和訊號狀態。盤前點位供開盤參考，盤中 SD6 支援 VWAP 回測轉折、開盤假突破反轉、回測續攻與突破；日 K 乖離偏高時僅待回測或反轉。待進場滿 12 分鐘重估，停損後等新結構與量能恢復。
+- **看訊號**　先看方向和訊號狀態。盤前點位供開盤參考，盤中 SD7（承接 SD6）支援 VWAP 回測轉折、開盤假突破反轉、回測續攻與突破；回測／反轉收緊均價距離並避開逆日 5 日線逾 5% 延伸，日 K 乖離偏高時僅待回測或反轉。待進場滿 12 分鐘重估，停損／弱勢失敗出場後冷卻 180 秒（連敗 300 秒）等新結構與量能恢復，不設當日同向次數上限。
 - **看風險**　信心分表示條件一致程度。「下個開盤日處置」是預告，「未查核」表示官方名單尚未齊全。
 - **追蹤**　登入永豐後，在「選股條件與進場信心設定」開啟主表自動更新。
 - **報價**　重抓日 K、更新盤中條件或更新注意／處置名單時，會一併更新可取得的即時報價。只看價格可按「即時更新最新成交價」。
@@ -23335,7 +23376,7 @@ def retain_open_model_positions(api, source, stock=False, futures=False):
             quotes = held_model_quotes(active, state, api, stock, today, now_tw, cursors)
             if quotes:
                 submit_batch(tracker, [], quotes, cursors, {
-                    q['持倉成交代碼']: q['持倉成交游標'] for q in quotes.values()
+                    q['持倉成交代碼']: q['持倉成交游標'] for q in quotes.values() if '持倉成交游標' in q
                 })
             if stock:
                 schedule_stock_gap_repair(tracker, api)
@@ -23384,7 +23425,7 @@ def update_index_held_evidence(tracker, api, state, scope, display_contracts, cu
     quotes = held_model_quotes(positions, state, api, False, day, now, cursors)
     if quotes:
         submit_batch(tracker, [], quotes, cursors, {
-            q['持倉成交代碼']: q['持倉成交游標'] for q in quotes.values()
+            q['持倉成交代碼']: q['持倉成交游標'] for q in quotes.values() if '持倉成交游標' in q
         }, index=True)
     return len(quotes)
 
@@ -23399,11 +23440,13 @@ def held_model_quotes(positions, state, api, stock, day, now, cursors):
     quotes = {}
     for key, trades in grouped.items():
         row = next(iter(trades.values()))
-        code = key if stock else row['觸發商品']
+        raw_code = key if stock else row['觸發商品']
         with state['lock']:
             if state.get('connection_down') or state.get('auth_error') or state.get('retired'):
                 return {}
-            code = state.get('aliases', {}).get(code, code)
+            code = state.get('aliases', {}).get(raw_code, raw_code)
+            subs = state.get('subscriptions', {})
+            sub_active = ((subs.get(raw_code) or subs.get(code) or {}).get('status') == 'active')
             buffer = state.get('model_tick_buffers', {}).get(code)
             if not buffer:
                 continue
@@ -23421,11 +23464,25 @@ def held_model_quotes(positions, state, api, stock, day, now, cursors):
             continue
         last = observed[0]
         source = datetime.fromisoformat(last['來源時間'])
-        if not -2 <= (now - source).total_seconds() <= 30:
+        age = (now - source).total_seconds()
+        quiet_heartbeat = bool((stock or row.get('股期持倉')) and sub_active and last['來源時間'][:10] == day)
+        if not -2 <= age <= 30:
+            if quiet_heartbeat and age > 30:
+                quotes[row['市場'] + '|' + key] = {
+                    **last, '有效': False, '等待新成交': True, '成交證據': [],
+                    '交易日': day, '更新秒數': 5, '休市': False,
+                    '僅追蹤持倉': tuple(trades), '持倉成交代碼': key,
+                }
             continue
         cursor = {'stream': last['串流識別'], 'sequence': last['序號'], 'time': last['來源時間'],
                   'allowed': False, 'direction': row.get('方向')}
         if cursor == after:
+            if quiet_heartbeat and age >= 15:
+                quotes[row['市場'] + '|' + key] = {
+                    **last, '有效': False, '等待新成交': True, '成交證據': [],
+                    '交易日': day, '更新秒數': 5, '休市': False,
+                    '僅追蹤持倉': tuple(trades), '持倉成交代碼': key,
+                }
             continue
         if stock or row.get('股期持倉'):
             quote = {**last, '成交證據': list(reversed(observed)), '交易日': day, '更新秒數': 5,
@@ -23588,7 +23645,7 @@ def get_model_rules_version(stock):
                      futures_day.plan_intraday_setup, futures_day.floor_distance, futures_day.weakness)
     functions += (model_tracking_samples, strategy_execution_terms, check_plan_execution, entry_economics, executable_entry_band)
     fingerprint = data_version([PROTECTION_POLICY, *([STOCK_PATTERN_RULES] if stock else []), *[inspect.getsource(f) for f in functions]])[:10]
-    return MODEL_VERSION + '-exec2-' + fingerprint + ('-sd6-rr12' if stock else '-fd2')
+    return MODEL_VERSION + '-exec2-' + fingerprint + ('-sd7-rr12' if stock else '-fd2')
 
 
 def model_market_open(row, now_value=None):
@@ -24087,8 +24144,10 @@ def apply_model_protection(rows, stock, mode, room=None):
                 detail = html.escape(view['狀態說明'])
                 if entered and record.get('狀態') == '模擬持倉' and record.get('資料缺口') and record.get('恢復參考保價') is not None:
                     from protection_display import protection_label
+                    import stock_day
                     reference = record['恢復參考保價']
-                    detail += f"｜恢復參考{protection_label(record, reference)} {fmt_price(reference)}（不作成交依據）"
+                    note_suffix = '（含缺口，仍執行保護）' if stock_day.sd7(record) else '（不作成交依據）'
+                    detail += f"｜恢復參考{protection_label(record, reference)} {fmt_price(reference)}{note_suffix}"
                 if record.get('獨立加碼') or record.get('加碼候選'):
                     from add_simulation import label as add_label, show as show_add
                     extra = (show_add(st, record, datetime.now(pytz.timezone('Asia/Taipei')))
@@ -24484,7 +24543,10 @@ def model_tracking_samples(rows, stock, mode, direction_choice, config, seconds,
             contract = resolve_shioaji_futures_contract(api, row.get('期貨代碼'), row.get('契約月份'))
             stream_code = str(getattr(contract, 'code', key))
         ticks = []
+        stream_healthy = False
+        sub_active = False
         if api is not None:
+            raw_stream_code = stream_code
             state_cache = _stream_state(api)
             with state_cache['lock']:
                 if not stock and contract is not None:
@@ -24493,6 +24555,9 @@ def model_tracking_samples(rows, stock, mode, direction_choice, config, seconds,
                         mapping.pop(next(iter(mapping)))
                     mapping[key] = stream_code
                 stream_code = state_cache.get('aliases', {}).get(stream_code, stream_code)
+                stream_healthy = not (state_cache.get('connection_down') or state_cache.get('auth_error') or state_cache.get('retired'))
+                subs = state_cache.get('subscriptions', {})
+                sub_active = ((subs.get(raw_stream_code) or subs.get(stream_code) or {}).get('status') == 'active')
                 buffers = state_cache.setdefault('model_tick_buffers', {})
                 if stream_code not in buffers and len(buffers) < 200:
                     buffers[stream_code] = deque(maxlen=4096)
@@ -24503,6 +24568,10 @@ def model_tracking_samples(rows, stock, mode, direction_choice, config, seconds,
             tick_time = parse_strategy_data_time(ticks[-1]['來源時間'])
             tick_age = (now.replace(tzinfo=None) - tick_time.to_pydatetime()).total_seconds() if tick_time is not None else None
             quote['有效'] = valid = valid and tick_age is not None and -2 <= tick_age <= 30
+            if (stock and stream_healthy and sub_active and not quote['休市']
+                    and ticks[-1]['來源時間'][:10] == day.isoformat()
+                    and tick_age is not None and tick_age > 30):
+                quote['等待新成交'] = True
             quote['來源時間'] = ticks[-1]['來源時間']
             quote['序號'] = ticks[-1]['序號']
             quote['串流識別'] = ticks[-1].get('串流識別')
@@ -24822,7 +24891,9 @@ def model_version_display_labels(records):
                 date_code = first_seen if first_seen > '20261001' else '20261001'
                 generation = 'V1.2' if raw.startswith('V1.2') else ('V1.1' if raw.startswith('V1.1') else 'V1.0')
                 base = f'{generation}-{market}-{date_code}' + ('-保利' if generation != 'V1.0' else '')
-                if market == 'stock' and '-sd6-' in raw:
+                if market == 'stock' and '-sd7-' in raw:
+                    base += '-SD7'
+                elif market == 'stock' and '-sd6-' in raw:
                     base += '-SD6'
                 elif market == 'stock' and '-sd5-' in raw:
                     base += '-SD5'
@@ -24934,14 +25005,14 @@ def _model_history_overview(frame):
 def _model_column_config(frame):
     descriptions = {
         '停損淨額差異': '實際模擬淨損益減原訂停損淨損益；負數代表比計畫多虧，兩者均含成本。',
-        '保利價': '微台 IG5 短波取消兩筆 0.4R 護本，共振 0.75R 起保本、1R→0.4R、1.3R→0.7R、1.55R+ 留 0.55R 回撤，非共振 0.45R 起護本、0.9R→0.4R、1.25R→0.7R、1.5R+ 留 0.5R 回撤；IG4（兩筆達 0.4R 護本）與舊倉沿用發布版本。股票當沖 SD3／SD4／SD5 在 0.5R 縮減風險，於 0.5～0.65R 嘗試保本；SD6 與期貨 FD2 在 0.45R 縮減風險、達門檻保本、0.85R 鎖 +0.40R、1.15R 鎖 +0.70R、1.45R 起留 0.45R 回撤。其餘達 1R 後移動保護。',
+        '保利價': '微台 IG6 短波取消兩筆 0.4R 護本，共振 0.5R 縮減風險、0.7R 起保本、0.85R→0.3R、1.1R→0.6R、1.35R+ 留 0.45R 回撤，非共振 0.45R 起護本、0.7R→0.25R、0.95R→0.55R、1.25R+ 留 0.45R 回撤；IG5／IG4 與舊倉沿用發布版本。股票當沖 SD3～SD5 在 0.5R 縮減風險，於 0.5～0.65R 嘗試保本；SD6 與期貨 FD2 在 0.45R 縮減風險、達門檻保本、0.85R 鎖 +0.40R、1.15R 鎖 +0.70R、1.45R 起留 0.45R 回撤；SD7 新增 0.70R 鎖 +0.20R。其餘達 1R 後移動保護。',
         '保利淨額': '選擇權以實際各腿權利金計算的淨損益保護下限（元），不是指數點位。',
-        '保利狀態': '未啟動、縮減風險、保利中、保利出場或資料待確認。',
+        '保利狀態': '未啟動、縮減風險、保利中、保利出場、恢復保利出場或資料待確認。',
         '初始風險': '進場時固定的 1R；股期／指數為點位距離，選擇權為實際建倉最大風險金額。',
         '初始風險單位': '股期／指數使用點位；選擇權使用實際建倉最大風險金額（元）。',
         '保利最大浮盈(R)': '保利規則使用的最大浮盈倍數；選擇權以各腿扣除費用後的淨浮盈計算。',
         'MFE(R)': '原有標的點位最大浮盈倍數；選擇權的現金保利倍數另見保利最大浮盈(R)。',
-        '保利規則': '股票當沖 SD2～SD6、期貨當沖 FD2 和短波鎖定4、5 採分段保護，其餘均衡移動達 1R 啟動。',
+        '保利規則': '股票當沖 SD2～SD7、期貨當沖 FD2 和短波鎖定4、5（IG4～IG6）採分段保護，其餘均衡移動達 1R 啟動。',
         '原始RR': '原計畫目標距離／停損距離；股票當沖兩根同向分 K 確認後最低 1.2，其餘股期當沖 1.3。',
         '淨RR': '發布時依相同成本與雙邊滑價計算的淨報酬／淨風險，至少 1；實際成交再驗證。',
         '計畫可執行性': '按原進場價成交是否通過成本檢查；不代表已成交。',
@@ -25164,9 +25235,9 @@ def render_model_tracking_room():
 - **開始記錄**　登入永豐，開啟股期戰略室自動更新。指數與選擇權請在各自的操作計畫開啟「記錄新交易」。
 - **查交易**　預設查今天。夜盤開盤後可在「日期區間」選「明天（下個開盤日）」，再依來源、版本和商品篩選。展開歷史明細可查進出場時間與原因。
 - **看績效**　完整驗證只計入證據齊全、已確認的平倉交易。缺口參考另列有進出場與損益的缺口交易，合併參考包含兩組。
-- **股票當沖 SD6／期貨 FD2**　新增 VWAP 回測轉折／承接、開盤假突破反轉與期貨 12 分鐘壓縮突破。進場後 120 秒內浮盈不足 0.15R 且連續兩筆逆走達 0.55R 觸發假突破快砍；0.45R 減風險、達門檻保本、0.85R 鎖 +0.40R、1.15R 鎖 +0.70R、1.45R 起留 0.45R 回撤。停損後同向最短等 60 秒重新驗證結構；舊版 SD2～SD5 與舊期貨交易沿用原規則。
-- **獨立模擬 A2**　可加碼／可攤平為候選，5 秒內下一筆連續成交再確認。已加碼／已攤平顯示同量一次後的均價。選擇權以淨權利金計，負值代表收取。原交易及正式勝率不變。
-- **看保價**　1R 是進場時的風險。微台 IG5 短波取消兩筆 0.4R 護本，共振 0.75R 起保本、1R→0.4R、1.3R→0.7R、1.55R+ 留 0.55R 回撤，非共振 0.45R 起護本、0.9R→0.4R、1.25R→0.7R、1.5R+ 留 0.5R 回撤；IG4（兩筆達 0.4R 護本）與舊倉沿用發布版本。股票當沖 SD3／SD4／SD5 達 0.5R 減風險，逆勢或 12:30 後 0.5R、一般 0.55R、順勢放量 0.65R 嘗試保本、1R 保護至少 0.3R、1.3R 起跟隨高點保留 0.7R 回撤。SD6 與期貨 FD2 見上方說明。其他策略沿用均衡保利。股期與微台恢復後的參考保價只供查看。
+- **股票當沖 SD7（承接 SD6）／期貨 FD2**　支援 VWAP 回測轉折／承接、開盤假突破反轉與期貨 12 分鐘壓縮突破。進場後 120 秒內浮盈不足 0.15R 且連續兩筆逆走達 0.55R 觸發假突破快砍；0.45R 減風險、達門檻保本、0.70R 鎖 +0.20R（SD7）、0.85R 鎖 +0.40R、1.15R 鎖 +0.70R、1.45R 起留 0.45R 回撤。SD7 失敗出場（停損／突破未守穩／假突破快砍／動能反轉）冷卻 180 秒（連敗 300 秒）重驗結構，不設當日同向次數上限；回測／反轉型避免 1～3 跳雜訊洗出，並於缺口恢復後執行保利。舊版 SD2～SD6 與舊期貨交易沿用原規則。
+- **獨立模擬 A2**　可加碼／可攤平為候選，5 秒內下一筆連續成交再確認。已加碼／已攤平顯示同量一次後的均價。微台 IG6 短波停用攤平並須 ≥1R 才可順勢加碼。選擇權以淨權利金計，負值代表收取。原交易及正式勝率不變。
+- **看保價**　1R 是進場時的風險。微台 IG6 短波取消兩筆 0.4R 護本，共振 0.5R 縮減風險、0.7R 起保本、0.85R→0.3R、1.1R→0.6R、1.35R+ 留 0.45R 回撤，非共振 0.45R 起護本、0.7R→0.25R、0.95R→0.55R、1.25R+ 留 0.45R 回撤；IG5／IG4 與舊倉沿用發布版本。股票當沖 SD3～SD5 達 0.5R 減風險，逆勢或 12:30 後 0.5R、一般 0.55R、順勢放量 0.65R 嘗試保本、1R 保護至少 0.3R、1.3R 起跟隨高點保留 0.7R 回撤。SD7／SD6 與期貨 FD2 見上方說明。其他策略沿用均衡保利。SD7 與 IG6 缺口恢復後仍執行保護（維持缺口標記），其餘舊版恢復參考保價只供查看。
 - **調成本**　「費用設定」套用於新訊號。模型依成交證據估算滑價、手續費與稅費，不會送出券商委託。
         """)
     tracker = get_model_tracker(get_app_secret('gsheet_api_url') or '')
