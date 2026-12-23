@@ -1,5 +1,18 @@
 # 股期戰略室維護參考
 
+## 盤中參考錨定與股票戰略室錯誤日期防護（2026-12-23）
+
+- 盤中參考改採固定結構價位錨定（`stock_intraday_reference.py`、`app.py`）：
+  - 根因：先前 `render_stock_auction_prices` 以 `min(or_low, close)`／`max(or_high, close)` 餵給 `stock_gap_reference`，`reference_prices` 將完成分 K 高低與最新成交合併，`local_reference` 更無條件以 `move(price, sign)` 逐檔追價，造成如 `2464 盟立` 空方在 `180 → 179.5 → 179` 出現 `進 179.5 → 進 179 → 進 178.5` 漂移。
+  - 修正：`render_stock_auction_prices` 與 `reference_prices` 保持固定區間高低；`stock_gap_reference` 在價格越過區間邊界後依序錨定固定開盤區間（近邊界突破或邊界回測）、尚未觸及的完成分 K 邊界、或均價回測（`VWAP`／`mean`），不以最新成交加／減一跳追價（漲跌停鎖死與平盤仍直接回傳 `None`）；`local_reference` 優先取同日結構價位，否則退回固定日內波動等距價帶（`origin + k * ATR/4`）。參考點仍僅供顯示副本，不觸發提醒或成交。
+- 股票戰略室交易日優先與過期欄位防護（新增純函式模組 `stock_cache_guard.py`，並接線至 `app.py`）：
+  - `stock_data`、`strategy_ranking_snapshots`（`target_date`）與官方 `all_candidates`（`stock_source_date`）於雙方皆有效且交易日不同時，一律以較新交易日為準，避免舊分頁的較新系統時間覆寫新日資料或混用兩日列（明確清空 `stock_source_kind='none'`／`clear_stock_data=True` 仍保留原時間覆寫語意）。
+  - `save_data_cache` 本機鎖內補齊非空舊交易日防覆寫、排名快照合併與 `market_risk_data` 合併；`_merge_data_cache_payload` 不再丟失 `market_risk_data` 且跨交易日不混併；`build_postclose_job` 於 `market_risk_data.updated` 日期落後目標日亦重新更新。
+  - `load_data_cache` 還原時透過 `sanitize_restored_stock_rows` 清除前日殘留 `_daytrade_*` 與 `_quote_time`／`_quote_bid`／`_quote_ask`，並復原 `收盤價 = _strategy_close`（與 `_strategy_change_rate`），不影響當日或乾淨資料。
+  - 顯示保護：`render_stock_main_table` 偵測 `_strategy_data_as_of` 早於應有最新完成交易日時顯示警告並於顯示副本標記過期；`stock_close_display_rows` 於策略日與報價日不符時不混算 `5日線價差`；`render_strategy_ranking` 對 `當沖` 與 `波段` 皆顯示落後日期提示。
+  - 未更動 `google_apps_script.gs`、Google Sheet 結構或歷史交易資料；`stock_strategy` 既有殘留舊 `swing`／`market_risk_data` 會在部署後下次盤後或分析同步自動覆寫修復。
+- 測試：`tests/test_stock_sd5.py`、`tests/test_stock_auction_reference.py`、`tests/test_stock_date_restore.py`。
+
 ## 微台短波 IG5（2026-12-22）
 
 - 覆盤依據：唯讀查詢 2026-10-13～2026-12-23 Google Sheet 共 1,767 筆 `短波5分K` 紀錄（230 筆完整驗證已平倉，IG1～IG4 缺口率 0/106）。針對五大問題（貼齊 EMA5 反向觸發、5/15 分不同向硬做、同向失敗 30 秒快進、0.25R 追價過寬與發布即過價秒追、IG4 兩筆 0.40R 護本窒息共振單與 0.80R 回吐）升級至 `index_policy.json` `revision: 5`（標籤前綴 `IG5-`）。
