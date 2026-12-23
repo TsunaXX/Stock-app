@@ -12472,6 +12472,11 @@ def _newer_timestamped_state(first, second):
         return dict(second)
     if not second:
         return dict(first)
+    from stock_cache_guard import parse_trade_ymd
+    first_day = parse_trade_ymd(first.get('target_date'))
+    second_day = parse_trade_ymd(second.get('target_date'))
+    if first_day is not None and second_day is not None and first_day != second_day:
+        return dict(first if first_day > second_day else second)
     if first.get('target_date') and first.get('target_date') == second.get('target_date'):
         # Legacy futures entries cannot identify which delivery month was scored.
         if bool(first.get('contract_keys')) != bool(second.get('contract_keys')):
@@ -14384,6 +14389,7 @@ def merge_stock_preferences(remote, local):
                 'values': merged_values, 'updated_at': group_time,
                 'field_updated_at': merged_times,
             }
+    from stock_cache_guard import parse_trade_ymd
     sources = []
     versioned_source = remote.get('stock_source_updated_at') or local.get('stock_source_updated_at')
     for payload in (remote, local):
@@ -14394,7 +14400,16 @@ def merge_stock_preferences(remote, local):
             'candidates': payload.get('all_candidates', []),
         } if 'all_candidates' in payload and (payload.get('all_candidates')
               or payload.get('stock_source_kind') not in ('', 'legacy') or payload.get('stock_data')) else {})
-    source = _newer_timestamped_state(*sources)
+    source = None
+    if len(sources) == 2 and sources[0] and sources[1]:
+        if (sources[0].get('kind') == 'official' and sources[1].get('kind') == 'official'
+                and sources[0].get('candidates') and sources[1].get('candidates')):
+            d0 = parse_trade_ymd(sources[0].get('date'))
+            d1 = parse_trade_ymd(sources[1].get('date'))
+            if d0 is not None and d1 is not None and d0 != d1:
+                source = sources[0] if d0 > d1 else sources[1]
+    if source is None:
+        source = _newer_timestamped_state(*sources)
     return {'display_settings': settings, 'all_candidates': source.get('candidates', []),
             'stock_source_updated_at': source.get('updated_at', ''),
             'stock_source_kind': source.get('kind', 'legacy'), 'stock_source_date': source.get('date', '')}
@@ -15053,16 +15068,16 @@ def _cache_payload_timestamp(payload):
 
 
 def _prefer_newer_cache_payload(remote_payload, local_payload):
-    """Do not let a delayed Google Sheet response roll a newer local snapshot back."""
+    """Do not let a delayed Google Sheet response or older trading day roll a newer snapshot back."""
+    from stock_cache_guard import prefer_local_stock_payload
     remote_payload = remote_payload if isinstance(remote_payload, dict) else {}
     local_payload = local_payload if isinstance(local_payload, dict) else {}
     remote_time = _cache_payload_timestamp(remote_payload)
     local_time = _cache_payload_timestamp(local_payload)
-    if local_payload and (
-        not remote_payload or local_time is not None and (
-            remote_time is None or local_time > remote_time
-        )
-    ):
+    use_local, _ = prefer_local_stock_payload(
+        remote_payload, local_payload, remote_time, local_time, prefer_local_on_tie=False,
+    )
+    if use_local:
         return local_payload, 'local_newer'
     return remote_payload, 'google_sheet'
 
@@ -15093,15 +15108,15 @@ def _merge_data_cache_payload(
     remote, local, *, explicit_fibo_tag_save=False,
     clear_stock_data=False, replace_ignored=False, replace_stock_data=False,
 ):
+    from stock_cache_guard import (
+        merge_market_risk_payload, prefer_local_stock_payload, stock_payload_strategy_date,
+    )
     remote = remote if isinstance(remote, dict) else {}
     local = local if isinstance(local, dict) else {}
     remote_stock_time = _cache_payload_timestamp(remote)
     local_stock_time = _cache_payload_timestamp(local)
-    use_local_stock_snapshot = (
-        not remote
-        or local_stock_time is not None and (
-            remote_stock_time is None or local_stock_time >= remote_stock_time
-        )
+    use_local_stock_snapshot, _ = prefer_local_stock_payload(
+        remote, local, remote_stock_time, local_stock_time, prefer_local_on_tie=True,
     )
     if explicit_fibo_tag_save and remote:
         merged = dict(remote)
@@ -15142,9 +15157,11 @@ def _merge_data_cache_payload(
         remote_ignored = set(remote.get('ignored_stocks', []))
         local_ignored = set(local.get('ignored_stocks', []))
         ignored = local_ignored if replace_ignored else remote_ignored | local_ignored
-        if replace_stock_data:
+        remote_day = stock_payload_strategy_date(remote)
+        local_day = stock_payload_strategy_date(local)
+        if replace_stock_data or (remote_day is not None and local_day is not None and remote_day != local_day):
             # The visible stock table is a current snapshot. Prefer the newer
-            # snapshot, so an old browser session cannot overwrite new analysis.
+            # trading day or snapshot, so an old session cannot overwrite or mix dates.
             stock_rows = list((local if use_local_stock_snapshot else remote).get('stock_data', []))
         else:
             stock_rows = _merge_unique_records(
@@ -15221,6 +15238,12 @@ def _merge_data_cache_payload(
     merged['quick_search_state'] = _newer_timestamped_state(
         remote.get('quick_search_state'), local.get('quick_search_state'),
     )
+    merged_risk = merge_market_risk_payload(
+        remote.get('market_risk_data'), local.get('market_risk_data'),
+        _newer_timestamped_state, globals().get('merge_market_risk_refresh'),
+    )
+    if merged_risk:
+        merged['market_risk_data'] = merged_risk
     merged.update(merge_stock_preferences(remote, local))
     if clear_stock_data:
         merged.update(all_candidates=[], stock_source_kind='none',
@@ -15428,6 +15451,9 @@ def save_data_cache(
         })
 
         # Another session may have saved newer queries while this table stayed open.
+        from stock_cache_guard import (
+            cache_payload_timestamp, merge_market_risk_payload, prefer_local_stock_payload,
+        )
         with _RUNTIME_FILE_LOCK:
             existing = _read_json_cache_file(STOCK_STRATEGY_CACHE_FILE)
             if placeholder:
@@ -15438,6 +15464,34 @@ def save_data_cache(
                         local_payload[key] = existing[key]
                 if not existing.get('stock_data') and existing.get('stock_source_kind') != 'none':
                     local_payload.update(stock_source_kind='legacy', stock_source_updated_at='')
+            elif not clear_stock_data and isinstance(existing, dict) and existing:
+                use_local, _ = prefer_local_stock_payload(
+                    existing, local_payload,
+                    cache_payload_timestamp(existing), cache_payload_timestamp(local_payload),
+                    prefer_local_on_tie=True,
+                )
+                if not use_local:
+                    for key in ('stock_data', 'stock_data_updated_at', 'ignored_stocks', 'saved_notes', 'cached_notes'):
+                        if key in existing:
+                            local_payload[key] = existing[key]
+            if isinstance(existing, dict):
+                existing_rankings = existing.get('strategy_ranking_snapshots', {})
+                local_rankings = local_payload.get('strategy_ranking_snapshots', {})
+                if isinstance(existing_rankings, dict) or isinstance(local_rankings, dict):
+                    existing_rankings = existing_rankings if isinstance(existing_rankings, dict) else {}
+                    local_rankings = local_rankings if isinstance(local_rankings, dict) else {}
+                    ranking_keys = set(existing_rankings) | set(local_rankings)
+                    if ranking_keys:
+                        local_payload['strategy_ranking_snapshots'] = {
+                            key: _newer_timestamped_state(existing_rankings.get(key), local_rankings.get(key))
+                            for key in ranking_keys
+                        }
+                merged_risk = merge_market_risk_payload(
+                    existing.get('market_risk_data'), local_payload.get('market_risk_data'),
+                    _newer_timestamped_state, globals().get('merge_market_risk_refresh'),
+                )
+                if merged_risk:
+                    local_payload['market_risk_data'] = merged_risk
             local_payload['quick_search_state'] = normalize_stock_quick_search_state(
                 _newer_timestamped_state(existing.get('quick_search_state'), local_payload['quick_search_state'])
             )
@@ -15632,6 +15686,10 @@ def load_data_cache(remote_result=None):
 
     data = {}
 
+    from stock_cache_guard import (
+        merge_market_risk_payload, sanitize_restored_stock_rows, stock_payload_strategy_date,
+    )
+
     if (
         isinstance(
             remote_payload,
@@ -15651,7 +15709,20 @@ def load_data_cache(remote_result=None):
             )
         )
 
-        if (
+        local_day = stock_payload_strategy_date(local_payload)
+        remote_day = stock_payload_strategy_date(remote_payload)
+        if local_day is not None and remote_day is not None and local_day != remote_day:
+            if local_day > remote_day:
+                data = dict(local_payload)
+                st.session_state['_data_cache_remote_error'] = (
+                    'Google Sheet 為較舊交易日資料，已保留較新的股票本機資料。'
+                )
+                source = 'local_newer'
+            else:
+                data = dict(remote_payload)
+                st.session_state['_data_cache_remote_error'] = ''
+                source = 'google_sheet'
+        elif (
             not isinstance(remote_payload.get('stock_data'), list)
             and isinstance(local_payload.get('stock_data'), list)
         ) or (
@@ -15662,7 +15733,7 @@ def load_data_cache(remote_result=None):
                  or remote_timestamp is None and remote_payload.get('stock_source_kind') in ('', 'legacy')
                  and remote_payload.get('stock_data') == [] and local_payload.get('stock_data'))
         ):
-            data = local_payload
+            data = dict(local_payload)
 
             st.session_state[
                 '_data_cache_remote_error'
@@ -15674,7 +15745,7 @@ def load_data_cache(remote_result=None):
             source = 'local_newer'
 
         else:
-            data = remote_payload
+            data = dict(remote_payload)
 
             st.session_state[
                 '_data_cache_remote_error'
@@ -15683,7 +15754,7 @@ def load_data_cache(remote_result=None):
             source = 'google_sheet'
 
     elif local_payload:
-        data = local_payload
+        data = dict(local_payload)
 
         source = 'local'
 
@@ -15708,6 +15779,10 @@ def load_data_cache(remote_result=None):
             []
         )
     )
+    sanitized_df = sanitize_restored_stock_rows(df)
+    if sanitized_df is not df:
+        df = sanitized_df
+        data['stock_data'] = df.to_dict(orient='records')
 
     ignored = set(
         data.get(
@@ -15731,10 +15806,17 @@ def load_data_cache(remote_result=None):
         {}
     )
 
-    market_risk_data = data.get(
+    market_risk_data = merge_market_risk_payload(
+        remote_payload.get('market_risk_data') if isinstance(remote_payload, dict) else {},
+        local_payload.get('market_risk_data') if isinstance(local_payload, dict) else {},
+        _newer_timestamped_state,
+        globals().get('merge_market_risk_refresh'),
+    ) or data.get(
         'market_risk_data',
         {},
     )
+    if market_risk_data:
+        data['market_risk_data'] = market_risk_data
 
     ranking_keys = set(remote_payload.get('strategy_ranking_snapshots', {})) | set(
         local_payload.get('strategy_ranking_snapshots', {})
@@ -15769,6 +15851,15 @@ def load_data_cache(remote_result=None):
             with _RUNTIME_FILE_LOCK:
                 latest = _read_json_cache_file(STOCK_STRATEGY_CACHE_FILE)
                 data.update(merge_stock_preferences(latest, data))
+                latest_risk = merge_market_risk_payload(
+                    latest.get('market_risk_data') if isinstance(latest, dict) else {},
+                    data.get('market_risk_data'),
+                    _newer_timestamped_state,
+                    globals().get('merge_market_risk_refresh'),
+                )
+                if latest_risk:
+                    data['market_risk_data'] = latest_risk
+                    market_risk_data = latest_risk
                 quick_search_state = normalize_stock_quick_search_state(_newer_timestamped_state(
                     latest.get('quick_search_state'), quick_search_state,
                 ))
@@ -20540,7 +20631,7 @@ def render_strategy_ranking(rows, strategy_mode, room_label, allow_refresh=True,
         snapshot = {}  # Never label a legacy 55/35/10 score as the new 60/40 ranking.
     if snapshot.get('target_date'):
         saved_date = date.fromisoformat(snapshot['target_date'])
-        if asset_type == 'stock' and snapshot_key == 'daytrade' and saved_date < target_date:
+        if asset_type == 'stock' and saved_date < target_date:
             st.caption(f'目標盤後資料日 {target_date:%Y/%m/%d}，補齊前沿用 {saved_date:%Y/%m/%d} 排名。')
         target_date = saved_date
     code_column = '契約鍵' if asset_type == 'futures' else '代號'
@@ -26921,7 +27012,11 @@ def build_postclose_job(row_sets, target, need_turnover, need_risk, previous_ris
         except Exception as exc:
             result['errors']['週轉率'] = str(exc)
     risk = previous_risk
-    if need_risk or ('stock' in row_sets and (not risk.get('updated') or risk.get('errors'))):
+    from stock_cache_guard import parse_trade_ymd
+    risk_day = parse_trade_ymd(risk.get('updated')) if isinstance(risk, dict) else None
+    if need_risk or ('stock' in row_sets and (
+        not risk.get('updated') or risk.get('errors') or risk_day is None or risk_day < target
+    )):
         try:
             attention, disposition, tomorrow, markets, errors = fetch_market_risk_lists()
             risk = merge_market_risk_refresh(previous_risk, attention, disposition, tomorrow,
@@ -27237,6 +27332,7 @@ def check_stock_table_closes(now, codes=None, notify=None):
 
 def stock_close_display_rows(rows, quotes):
     """Overlay official prices on the rendered copy, after every strategy and model decision."""
+    from stock_cache_guard import parse_trade_ymd
     display = rows.copy()
     for index, row in rows.iterrows():
         quote = quotes.get(str(row['代號']))
@@ -27248,8 +27344,12 @@ def stock_close_display_rows(rows, quotes):
         reference = price - change if change is not None else None
         display.at[index, '漲跌幅'] = _signed_percent(change / reference * 100) if reference and reference > 0 else ''
         ma5 = _safe_number(row.get('_ma5'))
-        if ma5 is not None:
+        row_day = parse_trade_ymd(row.get('_strategy_data_as_of'))
+        quote_day = parse_trade_ymd(quote.get('date'))
+        if ma5 is not None and (not row_day or not quote_day or row_day == quote_day):
             display.at[index, '5日線價差'] = fmt_price(price - ma5)
+        elif row_day and quote_day and row_day != quote_day:
+            display.at[index, '5日線價差'] = ''
     return display
 
 
@@ -27263,24 +27363,74 @@ def stock_gap_reference(row, direction, now):
         return
     up = _safe_number(row.get('_交易日漲停價')) or _safe_number(row.get('當日漲停價'))
     down = _safe_number(row.get('_交易日跌停價')) or _safe_number(row.get('當日跌停價'))
-    if not up or not down or not 0 < down <= low <= price <= high <= up or not low <= mean <= high:
+    if (not up or not down
+            or not 0 < down <= price <= up
+            or not down <= low < high <= up
+            or not down <= mean <= up):
         return
     if direction not in ('多', '多頭', '空', '空頭'):
         direction = '多' if price > mean else '空' if price < mean else row.get('_系統方向')
     if direction not in ('多', '多頭', '空', '空頭'):
         return
     sign = 1 if direction.startswith('多') else -1
-    entry = move_tick(high if sign > 0 else low, sign)
-    stop = round_to_tick(mean)
-    if sign * (price - stop) < 0 or sign * (entry - stop) <= 0:
+    if (sign > 0 and price >= up) or (sign < 0 and price <= down):
         return
-    target = round_to_tick(max(down, min(up, entry + 1.5 * (entry - stop))))
-    if not down <= entry <= up or sign * (target - entry) <= 0:
+    mean_tick = round_to_tick(mean)
+    if sign * (price - mean_tick) < 0:
         return
-    activation = round_to_tick(2 * entry - stop)
-    protect = '≈' + fmt_price(activation) if min(entry, target) < activation < max(entry, target) else '—'
-    return (f'{direction[0]}·盤中參考｜進 {fmt_price(entry)}｜目 {fmt_price(target)}'
-            f'｜停 {fmt_price(stop)}｜保 {protect}')
+
+    def format_plan(entry, stop, *, strict_stop=False):
+        if not (down <= entry <= up and down <= stop <= up):
+            return None
+        if sign * (entry - stop) <= 0:
+            return None
+        if (sign * (price - stop) <= 0) if strict_stop else (sign * (price - stop) < 0):
+            return None
+        target = round_to_tick(max(down, min(up, entry + 1.5 * (entry - stop))))
+        if not (down <= target <= up) or sign * (target - entry) <= 0 or sign * (target - price) <= 0:
+            return None
+        activation = round_to_tick(2 * entry - stop)
+        protect = '≈' + fmt_price(activation) if min(entry, target) < activation < max(entry, target) else '—'
+        return (f'{direction[0]}·盤中參考｜進 {fmt_price(entry)}｜目 {fmt_price(target)}'
+                f'｜停 {fmt_price(stop)}｜保 {protect}')
+
+    edge = high if sign > 0 else low
+    # Case 1: un-reached edge breakout (preserve limit/range rejection without falling through).
+    if sign * (edge - price) > 0:
+        return format_plan(move_tick(edge, sign), mean_tick)
+
+    # Case 2: price already reached or passed edge — anchor to fixed structural levels, never price +/- 1 tick.
+    atr = _safe_number(row.get('_risk_atr14'))
+    # (2a) Fixed Opening Range anchor.
+    or_edge = _safe_number(row.get('_daytrade_or_high' if sign > 0 else '_daytrade_or_low'))
+    if or_edge and abs(or_edge - edge) <= 1e-9 and sign * (edge - mean) > 0:
+        or_entry = move_tick(edge, sign)
+        or_stop = mean_tick
+        or_risk = sign * (or_entry - or_stop)
+        if down <= or_entry <= up and or_risk > 0 and sign * (price - or_entry) <= 0.25 * or_risk + 1e-9:
+            plan = format_plan(or_entry, or_stop, strict_stop=True)
+            if plan:
+                return plan
+        retest_entry = round_to_tick(edge)
+        risk_pad = max(sign * (retest_entry - mean_tick), atr / 4 if atr and atr > 0 else 0)
+        retest_stop = round_to_tick(retest_entry - sign * risk_pad)
+        plan = format_plan(retest_entry, retest_stop, strict_stop=True)
+        if plan:
+            return plan
+    # (2b) Fixed completed-bar breakout ahead of price.
+    comp_edge = _safe_number(row.get('_daytrade_completed_high' if sign > 0 else '_daytrade_completed_low'))
+    if comp_edge and sign * (comp_edge - price) > 0 and sign * (comp_edge - mean) > 0:
+        plan = format_plan(move_tick(comp_edge, sign), mean_tick, strict_stop=True)
+        if plan:
+            return plan
+    # (2c) Fixed VWAP / mean pullback.
+    vwap_entry = mean_tick
+    risk_pad = (atr / 4) if (atr and atr > 0) else max(2 * get_tick_size(vwap_entry), (high - low) * 0.25)
+    vwap_stop = round_to_tick(vwap_entry - sign * risk_pad)
+    plan = format_plan(vwap_entry, vwap_stop, strict_stop=True)
+    if plan:
+        return plan
+    return None
 
 
 def render_stock_auction_prices(rows, room, mode=None, direction_choice='系統自動'):
@@ -27461,7 +27611,7 @@ def render_stock_auction_prices(rows, room, mode=None, direction_choice='系統�
                 prices = [_safe_number(row.get('_daytrade_' + key)) for key in ('close','or_high','or_low','vwap')]
                 if pd.notna(stamp) and all(prices):
                     close, high, low, mean = prices
-                    basis = (stamp.tz_localize(None), close, max(high, close), min(low, close), mean)
+                    basis = (stamp.tz_localize(None), close, high, low, mean)
             if (isinstance(basis, tuple) and len(basis) == 5 and basis[0].date() == now.date()
                     and basis[0] <= now.replace(tzinfo=None)):
                 notes.setdefault(index, f"參考 {fmt_price(basis[1])} {basis[0]:%H:%M:%S}")
@@ -28220,6 +28370,20 @@ if tab1.open and stock_strategy_tab.open:
 
                 if '_source_rank' in df_all.columns: df_all = df_all.sort_values(by=['_source_rank', '_order'])
                 df_display = df_all.reset_index(drop=True)
+                if not df_display.empty:
+                    from stock_cache_guard import find_outdated_stock_rows
+                    expected_strategy_day = latest_completed_stock_trading_date()
+                    stale_indices, stale_dates = find_outdated_stock_rows(df_display, expected_strategy_day)
+                    if stale_indices:
+                        if '_data_stale' not in df_display.columns:
+                            df_display['_data_stale'] = False
+                        for stale_idx in stale_indices:
+                            df_display.at[stale_idx, '_data_stale'] = True
+                        st.warning(
+                            f"偵測到股票策略資料日為 {'、'.join(stale_dates)}，早於應有最新完成交易日 "
+                            f"{expected_strategy_day:%Y/%m/%d}（{len(stale_indices)}/{len(df_display)} 檔）；"
+                            "過期日 K 已標示為資料過期，請按「官方週轉率排行＋執行分析」或「重抓日 K 並計算策略指標」更新。"
+                        )
 
                 for i, row in df_display.iterrows():
                     code = row['代號']

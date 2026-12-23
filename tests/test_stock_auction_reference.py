@@ -288,3 +288,114 @@ def test_limit_reference_bounds_and_manual_side(helpers):
     assert '進 ' not in preview(-1, 80)
     assert '停 100' in preview(1, None, mean=100)
     assert '停 100' in preview(-1, None, mean=100)
+
+
+@pytest.mark.parametrize('room', ['stock', 'stock_independent'])
+def test_short_2464_reference_stays_anchored_without_chasing(view, room):
+    now, _, _, render = view
+    base = dict(
+        _daytrade_data_time='2026/12/18 09:05:00',
+        _daytrade_or_high=191.5, _daytrade_or_low=182.0, _daytrade_vwap=183.0,
+        _risk_atr14=17.0, _交易日漲停價=210.0, _交易日跌停價=172.0,
+        _系統方向='空頭', _daytrade_health='', 訊號狀態='⛔ 暫停',
+        盤中觸發='不交易：風控測試', 風險='🚫 處置中',
+    )
+    plans = []
+    for price in (180.0, 179.5, 179.0):
+        row = render({**base, '收盤價': price, '_daytrade_close': price}, room)
+        assert row['進出場預判'].startswith('空·盤中參考｜進 182｜'), row['進出場預判']
+        assert not row['_提示狀態']
+        plans.append(row['進出場預判'])
+    assert len(set(plans)) == 1
+
+
+@pytest.mark.parametrize('room', ['stock', 'stock_independent'])
+def test_gap_mode_new_low_anchors_to_vwap_without_chasing(view, room):
+    now, _, _, render = view
+    stamp = now.tz_localize(None)
+    plans = []
+    for price in (180.0, 179.5, 179.0):
+        row = render({
+            '收盤價': price, '_risk_atr14': 17.0,
+            '_交易日漲停價': 210.0, '_交易日跌停價': 172.0,
+            '_daytrade_health': '缺資料',
+            '_quote_reference': (stamp, price, 191.5, price, 183.0),
+        }, room)
+        assert row['進出場預判'].startswith('空·盤中參考｜進 183｜'), row['進出場預判']
+        assert not row['_提示狀態']
+        plans.append(row['進出場預判'])
+    assert len(set(plans)) == 1
+
+
+def test_long_side_breakout_symmetry(view):
+    now, _, _, render = view
+    # Near OR high breakout (7767): 95.6 -> fixed entry 95.7 even at price 95.7.
+    near = render({
+        '收盤價': 95.7, '_daytrade_data_time': '2026/12/18 09:05:00',
+        '_daytrade_close': 95.7, '_daytrade_or_high': 95.6, '_daytrade_or_low': 92.0,
+        '_daytrade_vwap': 94.0, '_risk_atr14': 6.0,
+        '_交易日漲停價': 102.0, '_交易日跌停價': 83.8, '_系統方向': '多頭',
+        '_daytrade_health': '', '風險': '下個開盤日處置',
+    })
+    assert near['進出場預判'].startswith('多·盤中參考｜進 95.7｜'), near['進出場預判']
+    # Above OR high with higher completed bar high (7765): anchors to completed high 659 -> entry 660.
+    above = render({
+        '收盤價': 656.0, '_daytrade_data_time': '2026/12/18 09:05:00',
+        '_daytrade_close': 656.0, '_daytrade_or_high': 650.0, '_daytrade_or_low': 620.0,
+        '_daytrade_completed_high': 659.0, '_daytrade_vwap': 653.0, '_risk_atr14': 40.0,
+        '_交易日漲停價': 700.0, '_交易日跌停價': 570.0, '_系統方向': '多頭',
+        '_daytrade_health': '', '風險': '下個開盤日處置',
+    })
+    # Fixed OR retest (650) or completed breakout (660) — must NOT chase 657 (656 + 1 tick).
+    assert '進 657｜' not in above['進出場預判']
+    assert '多·盤中參考｜進 650｜' in above['進出場預判'] or '多·盤中參考｜進 660｜' in above['進出場預判']
+
+
+def test_reference_prices_does_not_expand_completed_bars_with_latest():
+    now = pd.Timestamp('2026-12-18 09:10:00')
+    bars = pd.DataFrame(
+        dict(High=102.0, Low=98.0, Close=100.0, Volume=10.0),
+        index=pd.date_range('2026-12-18 09:04:00', periods=5, freq='min'),
+    )
+    ref = reference_prices(bars, SimpleNamespace(updated_at=now, close=97.0), now)
+    assert ref is not None
+    _, latest, high, low, _ = ref
+    assert latest == 97.0 and high == 102.0 and low == 98.0
+
+
+def test_local_reference_anchors_to_structural_levels(helpers):
+    from stock_intraday_reference import local_reference
+    now = pd.Timestamp('2026-12-18 09:10:00')
+    plans = []
+    for price in (180.0, 179.5, 179.0):
+        row = {
+            '_quote_time': '2026/12/18 09:09:30', '收盤價': price,
+            '_交易日漲停價': 210.0, '_交易日跌停價': 172.0, '_risk_atr14': 17.0,
+            '_daytrade_or_low': 182.0, '_daytrade_vwap': 183.0,
+            '_points': [{'tag': '支', 'val': 175.0}],
+        }
+        result = local_reference(
+            row, None, now, '空', helpers['move_tick'], helpers['round_to_tick'], helpers['fmt_price'],
+        )
+        assert result is not None
+        text, _ = result
+        assert text.startswith('空·盤中參考｜進 182｜'), text
+        plans.append(text)
+    assert len(set(plans)) == 1
+
+
+def test_stock_close_display_rows_guards_mismatched_strategy_date(helpers):
+    rows = pd.DataFrame([
+        {'代號': '2330', '_ma5': 95.0, '_strategy_data_as_of': '2026/12/18', '5日線價差': 'OLD'},
+        {'代號': '2317', '_ma5': 100.0, '_strategy_data_as_of': '2026/12/22', '5日線價差': ''},
+        {'代號': '2454', '_ma5': 100.0, '_strategy_data_as_of': '', '5日線價差': ''},
+    ])
+    quotes = {
+        '2330': {'price': 102.0, 'change': 2.0, 'date': '2026-12-22'},
+        '2317': {'price': 105.0, 'change': 5.0, 'date': '2026-12-22'},
+        '2454': {'price': 103.0, 'change': 3.0, 'date': '2026-12-22'},
+    }
+    display = helpers['stock_close_display_rows'](rows, quotes)
+    assert display.loc[display['代號'] == '2330', '5日線價差'].iloc[0] == ''
+    assert display.loc[display['代號'] == '2317', '5日線價差'].iloc[0] == '5'
+    assert display.loc[display['代號'] == '2454', '5日線價差'].iloc[0] == '3'

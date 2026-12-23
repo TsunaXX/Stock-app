@@ -1,9 +1,9 @@
 """Display-only stock references, independent of the active history repair worker."""
-from math import isfinite
+from math import floor, isfinite
 
 import pandas as pd
 
-HELP = "盤中試撮另列，成交價保留末筆。缺棒時以當日成交區間與均價，或最新成交一跳、四分之一 ATR 估停。仍無點位時檢查日 K 參考，保 ≈ 為 1R 啟動估值。市價鎖單依末筆與五檔判讀，疑緩撮依盤中試撮推估。復撮回測參考須等恢復成交，漲停回落再站回、跌停反彈再跌破，仍須重驗量價與風控。"
+HELP = "盤中試撮另列，成交價保留末筆。缺棒時以當日成交區間與均價，或固定結構價位／等距價帶與四分之一 ATR 估停，不隨最新成交逐檔追價。仍無點位時檢查日 K 參考，保 ≈ 為 1R 啟動估值。市價鎖單依末筆與五檔判讀，疑緩撮依盤中試撮推估。復撮回測參考須等恢復成交，漲停回落再站回、跌停反彈再跌破，仍須重驗量價與風控。"
 
 
 def reference_prices(frame, quote, now):
@@ -37,11 +37,13 @@ def reference_prices(frame, quote, now):
         stamp, latest = bars.index[-1], float(bars.Close.iloc[-1])
     typical = (bars.High + bars.Low + bars.Close) / 3
     mean = float((typical * bars.Volume).sum() / bars.Volume.sum())
-    return stamp, latest, max(latest, float(bars.High.max())), min(latest, float(bars.Low.min())), mean
+    return stamp, latest, float(bars.High.max()), float(bars.Low.min()), mean
 
 
 def local_reference(row, basis, now, direction, move, rounded, fmt):
-    """Last observed trade, one tick trigger, quarter ATR stop. No execution state."""
+    """Fixed structural or grid anchor with quarter ATR stop. No execution state."""
+    del move  # Kept for caller compatibility; entries must not chase 1 tick ahead of live price.
+
     def positive(value):
         try:
             n = float(value)
@@ -79,13 +81,83 @@ def local_reference(row, basis, now, direction, move, rounded, fmt):
                 return
             direction = '多' if price > anchor else '空'
     sign = 1 if direction.startswith('多') else -1
-    entry = move(price, sign)
-    stop = rounded(price - sign * atr / 4)
-    if not bottom <= stop <= top or sign * (price - stop) <= 0:
+    if (sign > 0 and price >= top) or (sign < 0 and price <= bottom):
         return
-    target = rounded(min(top, max(bottom, entry + 1.5 * (entry - stop))))
-    if not bottom <= target <= top or sign * (target - entry) <= 0:
+    risk = atr / 4
+
+    def build_plan(entry_raw):
+        entry = rounded(entry_raw)
+        stop = rounded(entry - sign * risk)
+        if not (bottom <= entry <= top and bottom <= stop <= top):
+            return None
+        if sign * (entry - stop) <= 0 or sign * (price - stop) <= 0:
+            return None
+        target = rounded(min(top, max(bottom, entry + 1.5 * (entry - stop))))
+        if not (bottom <= target <= top) or sign * (target - entry) <= 0 or sign * (target - price) <= 0:
+            return None
+        return entry, target, stop
+
+    # Priority 1: fixed structural levels from same-day basis and row metadata.
+    raw_levels = []
+    if isinstance(basis, tuple) and len(basis) == 5:
+        b_stamp = pd.to_datetime(basis[0], errors='coerce')
+        if pd.notna(b_stamp):
+            if b_stamp.tzinfo:
+                b_stamp = b_stamp.tz_convert('Asia/Taipei').tz_localize(None)
+            if start <= b_stamp <= end:
+                raw_levels.append(positive(basis[4]))
+                edge = positive(basis[2] if sign > 0 else basis[3])
+                if edge and sign * (edge - price) > 0:
+                    raw_levels.append(edge)
+    row_keys = (
+        '_daytrade_or_high' if sign > 0 else '_daytrade_or_low',
+        '_daytrade_vwap',
+        '_daytrade_open',
+        '_strategy_close',
+        '_ma5',
+        '_plan_prev_high',
+        '_plan_prev_low',
+    )
+    for key in row_keys:
+        raw_levels.append(positive(row.get(key)))
+    points = row.get('_points')
+    if isinstance(points, list):
+        for item in points:
+            if isinstance(item, dict):
+                raw_levels.append(positive(item.get('val')))
+
+    seen_entries = set()
+    candidates = []
+    for lvl in raw_levels:
+        if not lvl or not (bottom < lvl < top):
+            continue
+        rounded_lvl = rounded(lvl)
+        if rounded_lvl in seen_entries:
+            continue
+        seen_entries.add(rounded_lvl)
+        plan = build_plan(rounded_lvl)
+        if not plan:
+            continue
+        entry, target, stop = plan
+        diff = sign * (price - entry)
+        if (0 <= diff <= 0.75 * atr + 1e-9) or (-0.50 * atr - 1e-9 <= diff < 0):
+            candidates.append((abs(entry - price), 0 if diff >= 0 else 1, -sign * entry, plan))
+
+    chosen = min(candidates, key=lambda item: item[:3])[3] if candidates else None
+
+    # Priority 2: fixed daily volatility grid fallback when no structural level qualifies.
+    if chosen is None:
+        origin = positive(row.get('_strategy_close')) or (top + bottom) / 2
+        step = risk
+        k = floor(sign * (price - origin) / step)
+        for idx in (k, k + 1):
+            plan = build_plan(origin + sign * idx * step)
+            if plan:
+                chosen = plan
+                break
+    if chosen is None:
         return
+    entry, target, stop = chosen
     activation = rounded(2 * entry - stop)
     protection = '≈' + fmt(activation) if min(entry, target) < activation < max(entry, target) else '—'
     return (f'{direction[0]}·盤中參考｜進 {fmt(entry)}｜目 {fmt(target)}｜停 {fmt(stop)}｜保 {protection}', stamp)

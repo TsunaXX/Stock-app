@@ -26,9 +26,9 @@ def test_reference_uses_new_print_only(view, room, health):
     now, _, _, render = view
     fields = dict(_daytrade_health=health, 風險="下個開盤日處置", _risk_atr14=4,
                   _系統方向="多頭", _quote_time=now, 進出場預判="觀望")
-    for price in (101, 102):
+    for price, expected_entry in ((101, 101), (101.5, 101), (102, 102)):
         result = render(dict(fields, 收盤價=price), room)
-        assert f"盤中參考｜進 {price+.5}" in result["進出場預判"]
+        assert f"盤中參考｜進 {expected_entry}｜" in result["進出場預判"]
         assert result["_預判階段"] == "reference" and not result["_提示狀態"]
     assert "盤中參考" not in render(dict(fields, _quote_time="2026/12/17 09:02:00"), room)["進出場預判"]
     assert "盤中參考" not in render(dict(fields, 收盤價=110), room)["進出場預判"]
