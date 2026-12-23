@@ -1,5 +1,17 @@
 # Stock-app 專案狀態
 
+## 2026-12-23 微台 IG6 進場死鎖修復與 15 分 K 可達區間對齊
+
+- 功能程式基準 `c7e533d`，基準 `main` `84306ef`；前次回退分支 `backup/pre-intraday-p0p1`（`20e3fcd`）保留不變。未更動 `google_apps_script.gs`、Google Sheet 結構／歷史交易資料或既有 `IG1`–`IG5`／`SD2`–`SD7`／`FD2` 行為，維持 `short_chase_r: 0.15` 不變。新策略標籤 **`IG6-33c6aca0`**（升級自動淘汰舊待進場並保留既有持倉）。
+- 針對 PR #194（`IG6-22a67e3c`）後夜盤 `16:01–18:26+` 唯讀查證確認的 6 項根因修復：
+  - **三連敗 60 分盤整死鎖**（`short_wave_v4.cooldown`）：`IG6` 在 `count >= 3` 且滿冷卻（同向 `360s`／反向 `30s`）與新完成 5 分 K 後，允許 `短波雙週期同向` 且 `60 分 K == '盤整'` 放行（逆向／缺資料仍阻擋；`IG5` 維持嚴格三週期共振）。
+  - **發布前追價過早阻擋**（`app.py:prepare_short_wave_spec`）：`IG6` 未發布候選改於偏離 `>= 0.50R` 才跳過發布，`2 跳 .. < 0.50R` 仍發布並標記 `發布已過價` 走回測守價驗證。
+  - **停損上限過緊**（`index_policy.json`、`app.py`）：`max_short_risk_points` 由 `35` 調升至 `45`（UI 說明文字預設值同步更新為 `45`）。
+  - **`已守價` 黏著、微幅晃動保留計時與 15 秒冷門窗格**（`index_policy.confirm`、`short_wave_v4.night_confirmation`）：`IG6` `published_past` 達 `已守價` 且 `delta >= tick` 不再逾時退回 `等守價`；`hold_window` 與 `IG6` `night_confirmation` 放寬至 `15s`（`IG1`–`IG5` 維持 `5s`）；2 秒停留內 `+2 → +1` 不重置 `proof['時間']`。
+  - **小風險追價下限**（`index_policy.short_chase_distance`、`model_tracking.py`）：`IG6` 短波追價距離取 `max(risk * 0.15, 3 * tick)`，同步套用於 `entry_quality_reason`、`executable_entry_band`、`advance` 與 `追價界線`，避免 `risk <= 13` 點與 `night_confirmation`（`>= 2*tick`）互鎖。
+  - **`日線／15分K` 可達區間對齊**（`app.py:index_operation_model_specs`）：`max_15m_gap` 由 `max(150.0, atr * 0.35)` 調至 `max(250.0, atr * 0.65)`，對齊 `evaluate_trade_entry_state` 積極模式 `0.60 * ATR` 進場區（仍過濾 `700+` 點不可達單）。詳見 `docs/MAINTENANCE_REFERENCE.md`。
+- 驗證：`python3 -m py_compile *.py` 與 `python3 -m ruff check *.py tests --select=E9,F63,F7,F82` 通過；更新 `tests/test_index_ig6.py`（`18 passed`），定向指數測試 `153/155` 後修正新測試目標距（`22 → 30` 點以滿足扣成本淨 RR ≥ 1）通過；本機全套 `python3 -m pytest -n auto -q` `1,163/1,166 passed`（3 筆平行負載 SQLite 時序逾時單獨重跑 `3 passed in 20.67s`）。[PR #195](https://github.com/TsunaXX/Stock-app/pull/195) 於 2026-12-23 18:50:36（Asia/Taipei）合併至 `main` `1c9af95`；[CI](https://github.com/TsunaXX/Stock-app/actions/runs/51312470326) Python 3.12（`322.65s`）、3.14（`351.87s`）各 `1,166 passed`。正式站重啟更新與夜盤實盤進場**待驗收**。
+
 ## 2026-12-23 微台 IG6、股期 SD7、15 分可達過濾與短暫缺口保利執行（P1）
 
 - 功能程式基準 `d65fa1a`，基準 `main` `1693dea`；前次回退分支 `backup/pre-intraday-p0p1`（`20e3fcd`）保留不變。依使用者指示，**不採用**「連 2 敗限制當日同向再進」；未更動 `google_apps_script.gs`、Google Sheet 結構或歷史交易資料，既有 `SD2`–`SD6`、`FD2` 與 `IG1`–`IG5` 行為隔離保留。
@@ -71,8 +83,8 @@
 | 專案識別 | stock-app |
 | 主要倉庫 | TsunaXX/Stock-app |
 | 備份倉庫 | XTsunaX/Stock-app；本檔不代表備份已完成最新同步 |
-| 開發分支 | `main`（回退基準 `1693dea`；前次回退分支 `backup/pre-intraday-p0p1` @ `20e3fcd`） |
-| 最近功能程式基準 | `d65fa1a`（PR #194 合併至 `main` `73e073c`） |
+| 開發分支 | `main`（回退基準 `84306ef`；前次回退分支 `backup/pre-intraday-p0p1` @ `20e3fcd`） |
+| 最近功能程式基準 | `c7e533d`（PR #195 合併至 `main` `1c9af95`；策略標籤 `IG6-33c6aca0`） |
 | 正式 Release | 本次未建立 Release |
 | 正式部署版本 | 未知／未核對。前次既有紀錄：[PR #185](https://github.com/TsunaXX/Stock-app/pull/185) 2026-12-20 12:13:02 合併，Apps Script 第 21 版 12:09 部署，Streamlit 12:13:06 更新。 |
 | 電腦本機版本／未提交修改 | 未知／未核對（此次已同步推送至 GitHub `main`） |
