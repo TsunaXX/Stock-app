@@ -5117,6 +5117,7 @@ def get_futures_intraday_state(api, direction, logged_in=None, product='TXF'):
         'confirmed': False, 'is_up_bar': False, 'is_down_bar': False,
         'bullish_break': False, 'bearish_break': False,
         'vwap': None, 'opening_high': None, 'opening_low': None, 'latest': None,
+        'ema_fast': None, 'ema_slow': None, 'trend_direction': None,
     }
     if api is None or not (st.session_state.get('sj_logged_in', False) if logged_in is None else logged_in):
         return empty_state
@@ -5150,7 +5151,7 @@ def get_futures_intraday_state(api, direction, logged_in=None, product='TXF'):
             if len(session) < 2:
                 return {**empty_state, 'confirmation_text': '等待本時段第二根 15 分 K，暫不跨盤確認。'}
             if (session.index[-1] - session.index[-2] != timedelta(minutes=15)
-                    or now_tw - session.index[-1] > timedelta(minutes=16)):
+                    or now_tw - session.index[-1] > timedelta(minutes=17)):
                 return {**empty_state, 'confirmation_text': '15 分 K 不連續，等待最新行情。'}
         elif len(session) < 2:
             session = intraday.tail(min(12, len(intraday))).copy()
@@ -5166,6 +5167,15 @@ def get_futures_intraday_state(api, direction, logged_in=None, product='TXF'):
         vwap = float((typical_price * volume).sum() / volume.sum()) if volume.sum() > 0 else float(session['Close'].mean())
         bullish_break = latest > vwap and latest > opening_high and is_up_bar
         bearish_break = latest < vwap and latest < opening_low and is_down_bar
+        close15 = session['Close'].astype(float)
+        ema15_fast = float(close15.ewm(span=5, adjust=False).mean().iloc[-1])
+        ema15_slow = float(close15.ewm(span=10, adjust=False).mean().iloc[-1])
+        if ema15_fast > ema15_slow and (latest >= ema15_fast or latest > vwap):
+            trend_direction = '偏多'
+        elif ema15_fast < ema15_slow and (latest <= ema15_fast or latest < vwap):
+            trend_direction = '偏空'
+        else:
+            trend_direction = None
         if direction == '偏多':
             confirmation_text = "15 分 K 已出現止跌上收確認。" if is_up_bar else "等待 15 分 K 止跌上收確認。"
             confirmed = is_up_bar
@@ -5181,6 +5191,7 @@ def get_futures_intraday_state(api, direction, logged_in=None, product='TXF'):
             'is_up_bar': is_up_bar, 'is_down_bar': is_down_bar,
             'bullish_break': bullish_break, 'bearish_break': bearish_break,
             'vwap': vwap, 'opening_high': opening_high, 'opening_low': opening_low, 'latest': latest,
+            'ema_fast': ema15_fast, 'ema_slow': ema15_slow, 'trend_direction': trend_direction,
         }
     except Exception:
         return empty_state
@@ -5622,7 +5633,8 @@ def calculate_short_wave_plan(api, direction, precise=False):
         recent = data.tail(6)
         range_low = float(recent['Low'].min())
         range_high = float(recent['High'].max())
-        ema_fast = float(data['Close'].ewm(span=5, adjust=False).mean().iloc[-1])
+        ema_fast_series = data['Close'].ewm(span=5, adjust=False).mean()
+        ema_fast = float(ema_fast_series.iloc[-1])
         ema_slow = float(data['Close'].ewm(span=10, adjust=False).mean().iloc[-1])
         previous_bar = data.iloc[-2]
         last_bar = data.iloc[-1]
@@ -5684,7 +5696,8 @@ def calculate_short_wave_plan(api, direction, precise=False):
             **({'completed_bar_end': (pd.Timestamp(data.index[-2]) + pd.Timedelta(minutes=5)).isoformat(),
                 'atr': atr, 'previous_high': float(previous_bar['High']),
                 'previous_low': float(previous_bar['Low']),
-                'previous_close': previous_close} if precise else {}),
+                'previous_close': previous_close,
+                'previous_ema_fast': float(ema_fast_series.iloc[-2])} if precise else {}),
         }
     except Exception:
         return None
@@ -8268,6 +8281,25 @@ def calculate_operation_snapshot(seed_data, api, entry_profile, state, backgroun
                 short_direction_note = '15 分 K 轉向，等 5 分 K 反向突破確認'
     short_wave = get_cached_short_wave_plan(api, short_wave_direction,
                                            max_age_seconds=2 if micro_plan else 0, precise=micro_plan)
+    if micro_plan and fresh and short_wave and short_wave_direction in ('偏多', '偏空'):
+        fast, slow = short_wave.get('ema_fast'), short_wave.get('ema_slow')
+        opposite = '偏空' if short_wave_direction == '偏多' else '偏多'
+        ema_opp = (fast is not None and slow is not None
+                   and (fast < slow if opposite == '偏空' else fast > slow))
+        cur_up = bool(intraday_state.get('bullish_break') or intraday_state.get('is_up_bar'))
+        cur_dn = bool(intraday_state.get('bearish_break') or intraday_state.get('is_down_bar'))
+        bar_dir = '偏多' if cur_up and not cur_dn else '偏空' if cur_dn and not cur_up else None
+        trend_dir = intraday_state.get('trend_direction')
+        cur_15m = (short_wave_direction == bar_dir) or (short_wave_direction == trend_dir)
+        opp_15m = (opposite == bar_dir) or (opposite == trend_dir)
+        perm = str(trade_state.get('permission', ''))
+        opp_blocked = perm == ('禁止追多' if opposite == '偏多' else '禁止追空')
+        if ema_opp and opp_15m and not cur_15m and not opp_blocked:
+            flipped = get_cached_short_wave_plan(api, opposite, max_age_seconds=2, precise=True)
+            if flipped:
+                short_wave_direction = opposite
+                short_direction_note = '5 分 EMA 與 15 分 K 同步轉向，短波順勢切換'
+                short_wave = flipped
     if micro_plan and (not futures_item or futures_item[4] is None or futures_item[2].empty):
         trade_state = {**trade_state, 'can_enter': False, 'permission': '等待微台日 K',
                        'reason': '目前為加權參考點位；微台日 K 就緒後才開放日線／15 分 K 進場。',
@@ -8435,7 +8467,16 @@ def prepare_short_wave_spec(specs, active, snapshot, cursors, enabled):
             prev_close = _safe_number(wave.get('previous_close'))
             if ema_fast is not None and atr is not None and atr > 0:
                 min_clear = max(2.0, atr * cfg['ema_clear_atr'])
-                if (prev_close is not None and sign * (prev_close - ema_fast) <= 0) or sign * (draft['進場價'] - ema_fast) < min_clear:
+                if cfg.get('revision', 0) >= 6:
+                    prev_ema = _safe_number(wave.get('previous_ema_fast'))
+                    ref_ema = prev_ema if prev_ema is not None else ema_fast
+                    clear_dist = max(sign * (draft['進場價'] - ema_fast),
+                                     sign * (draft['進場價'] - ref_ema),
+                                     sign * (price - ema_fast))
+                    if (prev_close is not None and sign * (prev_close - ref_ema) <= 0) or clear_dist < min_clear:
+                        snapshot['short_wave_permission'] = '等待前根 5 分 K 與點位站離 EMA5'
+                        return None
+                elif (prev_close is not None and sign * (prev_close - ema_fast) <= 0) or sign * (draft['進場價'] - ema_fast) < min_clear:
                     snapshot['short_wave_permission'] = '等待前根 5 分 K 與點位站離 EMA5'
                     return None
         if cfg.get('revision', 0) >= 6:

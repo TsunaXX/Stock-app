@@ -31,10 +31,14 @@ def context(snapshot, direction):
     hourly = (snapshot.get('hourly') or {}).get('direction')
     up = intraday.get('bullish_break') or intraday.get('is_up_bar')
     down = intraday.get('bearish_break') or intraday.get('is_down_bar')
-    middle = '偏多' if up and not down else '偏空' if down and not up else None
+    bar_dir = '偏多' if up and not down else '偏空' if down and not up else None
+    trend_dir = intraday.get('trend_direction')
+    middle_match = (direction in ('偏多', '偏空')
+                    and (direction == bar_dir or direction == trend_dir))
     fast, slow = wave.get('ema_fast'), wave.get('ema_slow')
-    aligned = (direction in ('偏多', '偏空') and direction == snapshot.get('short_wave_direction') == middle
-               and fast is not None and slow is not None and (fast >= slow if direction == '偏多' else fast <= slow))
+    aligned = (middle_match and direction == snapshot.get('short_wave_direction')
+               and fast is not None and slow is not None
+               and (fast >= slow if direction == '偏多' else fast <= slow))
     return {'短波共振': bool(aligned and hourly == direction),
             '短波雙週期同向': bool(aligned), '短波小時方向': hourly,
             '短波EMA5': fast, '短波完成K': wave.get('completed_bar_end')}

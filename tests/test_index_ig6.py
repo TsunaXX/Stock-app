@@ -379,3 +379,176 @@ def test_stream_health_index_room_stall_and_silent_benchmark_repair():
         assert st_sub['subscriptions']['2330']['status'] == 'active'
     finally:
         monitoring.time.monotonic = orig_mono
+
+
+@pytest.mark.parametrize('sign', [1, -1])
+def test_ig6_15m_ema_trend_unblocks_dual_tf_during_pullback_and_boundary(sign):
+    ns = load_app_symbols('get_futures_intraday_state', 'get_cached_index_minutes')
+    direction = '偏多' if sign > 0 else '偏空'
+    # Build 6 completed 15m bars (90 1m bars): 5 trending bars + 1 doji pause bar.
+    closes_15m = [37600 + sign * i * 25 for i in range(5)] + [37600 + sign * 100]
+    rows = []
+    times = []
+    start = pd.Timestamp('2026-12-23 15:01')
+    for bi, c_end in enumerate(closes_15m):
+        c_open = (closes_15m[bi - 1] if bi > 0 else 37600)
+        for m in range(15):
+            px = c_open + (c_end - c_open) * ((m + 1) / 15.0)
+            rows.append({'Open': px, 'High': px + 5, 'Low': px - 5, 'Close': px, 'Volume': 10.0})
+            times.append(start + pd.Timedelta(minutes=bi * 15 + m))
+    df = pd.DataFrame(rows, index=pd.DatetimeIndex(times))
+    now = [pd.Timestamp('2026-12-23 16:31').to_pydatetime()]
+    ns.update(
+        datetime=SimpleNamespace(now=lambda tz: now[0]),
+        get_near_futures_contract=lambda *a: object(),
+        ensure_market_stream_subscription=lambda *a: True,
+        get_strategy_intraday_history=lambda *a, **kw: df,
+    )
+    state = ns['get_futures_intraday_state'](object(), direction, logged_in=True, product='TMF')
+    assert state['available'] is True
+    assert state['is_up_bar'] is False and state['is_down_bar'] is False
+    assert state['trend_direction'] == direction
+    snap = {
+        'short_wave_direction': direction,
+        'intraday_state': state,
+        'hourly': {'direction': '盤整'},
+        'short_wave': {'ema_fast': 37690.0, 'ema_slow': 37690.0 - sign * 5.0,
+                       'completed_bar_end': '2026-12-23T16:30:00+08:00'},
+    }
+    ctx = wave4.context(snap, direction)
+    assert ctx['短波雙週期同向'] is True
+
+    # Boundary window: 16m30s past last 15m label stays available (<= 17m); 18m becomes unavailable.
+    now[0] = pd.Timestamp('2026-12-23 16:31:30').to_pydatetime()
+    assert ns['get_futures_intraday_state'](object(), direction, logged_in=True, product='TMF')['available'] is True
+    now[0] = pd.Timestamp('2026-12-23 16:33:00').to_pydatetime()
+    assert ns['get_futures_intraday_state'](object(), direction, logged_in=True, product='TMF')['available'] is False
+
+    # Flat 15m series must return trend_direction=None (no artificial directional bias).
+    flat = pd.DataFrame({'Open': 37600.0, 'High': 37605.0, 'Low': 37595.0, 'Close': 37600.0, 'Volume': 10.0},
+                        index=pd.DatetimeIndex(times))
+    now[0] = pd.Timestamp('2026-12-23 16:31').to_pydatetime()
+    ns['get_strategy_intraday_history'] = lambda *a, **kw: flat
+    flat_state = ns['get_futures_intraday_state'](object(), direction, logged_in=True, product='TMF')
+    assert flat_state['available'] is True and flat_state['trend_direction'] is None
+
+
+@pytest.mark.parametrize('sign', [1, -1])
+def test_ig6_snapshot_flips_short_wave_direction_when_5m_and_15m_agree(sign):
+    direction = '偏多' if sign > 0 else '偏空'
+    opposite = '偏空' if sign > 0 else '偏多'
+    ns = load_app_symbols('calculate_operation_snapshot')
+    calls = []
+    intraday = [{'is_up_bar': False, 'is_down_bar': False, 'bullish_break': False, 'bearish_break': False,
+                 'trend_direction': opposite, 'vwap': 37650.0}]
+    perm = ['允許小部位進場']
+
+    def fake_short(api, side, max_age_seconds=0, precise=False):
+        calls.append(side)
+        return {
+            'entry': 37650, 'stop': 37650 - (-sign) * 20, 'target': 37650 + (-sign) * 36,
+            'ema_fast': 37650 - sign * 8, 'ema_slow': 37650 - sign * 2,
+            'atr': 40.0, 'momentum_ready': True,
+        }
+
+    ns.update(
+        merge_market_temperature_snapshot=lambda data, *a, **kw: data,
+        calculate_market_temperature=lambda data: {'score': 50.0, 'change': 0.0},
+        get_stable_index_trade_plan=lambda *a, **kw: {'direction': direction, 'latest': 37650.0, 'atr': 400.0},
+        get_live_futures_snapshot=lambda *a, **kw: {'contract_code': 'TMFA7', 'price': 37650.0, 'change': 0.0},
+        get_cached_futures_intraday_state=lambda *a, **kw: dict(intraday[0]),
+        evaluate_trade_entry_state=lambda *a, **kw: {'can_enter': True, 'execution_direction': direction,
+                                                     'permission': perm[0], 'shock_ratio': 0.0},
+        resolve_short_wave_direction=lambda *a, **kw: (direction, '日線方向'),
+        get_cached_short_wave_plan=fake_short,
+        calculate_hourly_index_plan=lambda *a, **kw: None,
+        get_cached_index_minutes=lambda *a, **kw: pd.DataFrame(),
+    )
+    daily_df = pd.DataFrame({'Close': [37650.0]}, index=pd.to_datetime(['2026-12-23']))
+    seed = [('加權', '^TWII', daily_df, 'cache', {'score': 50.0}),
+            ('微台', 'TMF=F', daily_df, 'cache', {'score': 50.0})]
+    snap = ns['calculate_operation_snapshot'](seed, object(), '積極（提早確認）', {'include_hourly': True})
+    assert snap['short_wave_direction'] == opposite
+    assert calls == [direction, opposite]
+
+    # Do NOT flip when opposite side is explicitly prohibited.
+    calls.clear()
+    perm[0] = '禁止追空' if opposite == '偏空' else '禁止追多'
+    snap_blocked = ns['calculate_operation_snapshot'](seed, object(), '積極（提早確認）', {'include_hourly': True})
+    assert snap_blocked['short_wave_direction'] == direction
+    assert calls == [direction]
+
+    # Do NOT flip when 15m still agrees with original direction.
+    calls.clear()
+    perm[0] = '允許小部位進場'
+    intraday[0]['trend_direction'] = direction
+    snap_keep = ns['calculate_operation_snapshot'](seed, object(), '積極（提早確認）', {'include_hourly': True})
+    assert snap_keep['short_wave_direction'] == direction
+    assert calls == [direction]
+
+
+@pytest.mark.parametrize('sign', [1, -1])
+def test_ig6_ema_clear_uses_previous_ema_fast_and_live_price_breakout(sign):
+    direction = '偏多' if sign > 0 else '偏空'
+    # 1. Verify calculate_short_wave_plan(..., precise=True) exposes previous_ema_fast.
+    calc_ns = load_app_symbols('calculate_short_wave_plan')
+    idx = pd.date_range('2026-12-23 18:00:00', periods=20, freq='5min')
+    closes = [37600.0 + sign * i * 2 for i in range(20)]
+    df = pd.DataFrame({
+        'Open': closes, 'High': [c + 10 for c in closes],
+        'Low': [c - 10 for c in closes], 'Close': closes, 'Volume': 100.0,
+    }, index=idx)
+    calc_ns['get_cached_index_minutes'] = lambda *a, **k: df
+    wave_out = calc_ns['calculate_short_wave_plan'](object(), direction, precise=True)
+    expected_prev_ema = float(pd.Series(closes).ewm(span=5, adjust=False).mean().iloc[-2])
+    assert wave_out['previous_ema_fast'] == pytest.approx(expected_prev_ema)
+
+    # 2. Verify IG6 compares previous_close vs previous_ema_fast and accepts live_price clearance,
+    #    while IG5 stays isolated and rejects live ema_fast catch-up.
+    prep_ns = load_app_symbols('prepare_short_wave_spec', 'short_wave_reversal',
+                               'SHORT_WAVE_REVERSAL_ATR', '_safe_number')
+    prepare = prep_ns['prepare_short_wave_spec']
+    cfg6 = _ig6_settings()
+    cfg5 = dict(cfg6, revision=5, night_start_r=0.75, night_trail_r=0.55)
+    # Breakout pulled live ema_fast past previous_close, though previous_close cleared previous_ema_fast.
+    # atr=60 -> min_clear = max(2.0, 60 * 0.08) = 4.8.
+    base_snap = dict(
+        fresh=True, live_price=40000 + sign * 8, live_snapshot={'contract_code': 'TMFA7'},
+        decision_time='2026-12-23T19:05:00+08:00', short_wave_trading_day='2026-12-24',
+        short_wave_direction=direction, hourly={'direction': '盤整'},
+        intraday_state={'is_up_bar': sign > 0, 'is_down_bar': sign < 0},
+        short_wave={
+            'ema_fast': 40000 + sign * 2,
+            'previous_ema_fast': 40000 - sign * 5,
+            'ema_slow': 40000 - sign * 10,
+            'atr': 60.0,
+            'previous_close': 40000 - sign * 1,  # Right side of prev_ema (-5), wrong side of live ema (+2)
+            'completed_bar_end': '2026-12-23T19:05:00+08:00',
+        },
+    )
+    draft6 = dict(plan(policy.KINDS[0], sign, aligned=True, night=True, settings=cfg6),
+                  進場許可=True, 進場價=40000, 停損價=40000 - sign * 30, 目標價=40000 + sign * 54)
+    assert prepare([draft6], [], dict(base_snap), {}, True) is not None
+
+    # Live price clearing ema_fast by >= 4.8 unlocks entry even when entry is only 3 pts from ema_fast.
+    near_entry_snap = dict(base_snap, live_price=40000 + sign * 6, short_wave={
+        **base_snap['short_wave'], 'ema_fast': 40000 - sign * 3, 'previous_ema_fast': 40000 - sign * 4,
+        'previous_close': 40000 - sign * 1,
+    })
+    assert prepare([draft6], [], near_entry_snap, {}, True) is not None
+
+    # Still blocked when BOTH entry and live_price are inside min_clear of ema_fast.
+    too_close = dict(near_entry_snap, live_price=40000 + sign * 1)
+    assert prepare([draft6], [], too_close, {}, True) is None
+    assert 'EMA5' in too_close['short_wave_permission']
+
+    # Still blocked when previous_close closed on wrong side of previous_ema_fast.
+    wrong_prev = dict(base_snap, short_wave={**base_snap['short_wave'], 'previous_close': 40000 - sign * 6})
+    assert prepare([draft6], [], wrong_prev, {}, True) is None
+    assert 'EMA5' in wrong_prev['short_wave_permission']
+
+    # IG5 stays unchanged: compares previous_close vs live ema_fast (rejects base_snap).
+    draft5 = dict(plan(policy.KINDS[0], sign, aligned=True, night=True, settings=cfg5),
+                  進場許可=True, 進場價=40000, 停損價=40000 - sign * 30, 目標價=40000 + sign * 60)
+    assert prepare([draft5], [], dict(base_snap), {}, True) is None
+
