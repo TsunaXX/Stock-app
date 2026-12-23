@@ -8842,6 +8842,72 @@ def render_short_wave_status(summary, snapshot, current):
             } for row in summary['recent']]), hide_index=True, width='stretch')
 
 
+def resolve_main_index_plan_display(plan, trade_state, main_model, position_recommendation, position_color, confirmation_text):
+    """Keep the 15m section header, trigger text, cards, and status note aligned when a held model exists."""
+    live_direction = trade_state.get('execution_direction') or plan.get('direction')
+    live_entry, live_stop, live_target = (
+        _safe_number(trade_state.get('entry_level')),
+        _safe_number(trade_state.get('invalidation')),
+        _safe_number(trade_state.get('target')),
+    )
+    execution_direction = live_direction
+    if main_model and main_model.get('狀態') in ('等待進場', '模擬持倉', '監控中斷', '資料不足'):
+        recorded_direction = main_model.get('方向')
+        entry, stop, target = (_safe_number(main_model.get(key)) for key in ('進場價', '停損價', '目標價'))
+    else:
+        recorded_direction = entry = stop = target = None
+    using_recorded = (
+        None not in (entry, stop, target) and recorded_direction in ('偏多', '偏空')
+        and (main_model.get('模擬進場價') is not None or recorded_direction == execution_direction)
+    )
+    held_main = bool(using_recorded and main_model.get('模擬進場價') is not None)
+    display_state = dict(trade_state)
+    header_text, header_color = position_recommendation, position_color
+    trigger_text = plan['trigger']
+    status_kind, status_text = None, None
+    if using_recorded:
+        execution_direction = recorded_direction
+        risk, reward = abs(entry - stop), abs(target - entry)
+        display_state.update(entry_level=entry, invalidation=stop, target=target,
+                             risk_points=risk, reward_points=reward,
+                             rr_ratio=reward / risk if risk else None)
+    if held_main:
+        held_action = '做多' if execution_direction == '偏多' else '做空'
+        header_text = f'沿用已進場{held_action}｜模擬持倉中'
+        header_color = '#ff4b4b' if execution_direction == '偏多' else '#00c853'
+        fill_px = _safe_number(main_model.get('模擬進場價'))
+        fill_note = f'（模擬進場 {fill_px:,.0f}）' if fill_px is not None else ''
+        trigger_text = f'沿用已進場的{execution_direction}模擬計畫{fill_note}，下方點位為該筆持倉原訂停損與目標，依微台逐筆成交更新。'
+        if live_direction != execution_direction:
+            live_valid = (
+                None not in (live_entry, live_stop, live_target)
+                and ((live_direction == '偏多' and live_stop < live_entry < live_target)
+                     or (live_direction == '偏空' and live_target < live_entry < live_stop))
+            )
+            if live_valid:
+                lr_entry, lr_stop = ((math.floor, math.ceil) if live_direction == '偏空' else (math.ceil, math.floor))
+                ref_levels = f'（參考進場 {lr_entry(live_entry):,.0f}／停損 {lr_stop(live_stop):,.0f}／目標 {lr_entry(live_target):,.0f}）'
+            else:
+                ref_levels = ''
+            trigger_text += f' 目前最新日線／15 分 K 判讀已轉為「{position_recommendation}」{ref_levels}，須待原{execution_direction}部位結案後才會建立新計畫。'
+            status_kind = 'warning'
+            status_text = (f'15 分 K（最新背景）：{confirmation_text} 目前最新背景為「{position_recommendation}」，'
+                           f'與上方持倉中{execution_direction}部位反向；模型仍依原{execution_direction}部位停損與保利規則追蹤。')
+        else:
+            status_kind = 'info'
+            status_text = f'15 分 K：{confirmation_text} 原{execution_direction}部位模擬持倉中，依原停損與移動保利規則追蹤。'
+    return {
+        'execution_direction': execution_direction,
+        'trade_state': display_state,
+        'header_text': header_text,
+        'header_color': header_color,
+        'trigger_text': trigger_text,
+        'status_kind': status_kind,
+        'status_text': status_text,
+        'held_main': held_main,
+    }
+
+
 def render_index_entry_alert(snapshot, protection):
     if not snapshot.get('fresh') or not snapshot.get('live_snapshot'):
         return
@@ -9244,24 +9310,17 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
             st.info(f"**操作建議：** {basis_advice}")
 
         st.divider()
+        main_display = resolve_main_index_plan_display(
+            plan, trade_state, main_model, position_recommendation, position_color, confirmation_text,
+        )
+        execution_direction = main_display['execution_direction']
+        display_trade_state = main_display['trade_state']
         st.markdown(
-            f"#### 🎯 日線費波撐壓 × 15 分 K 確認 <span style='font-size:15px;color:{position_color};font-weight:700'>　{position_recommendation}</span>",
+            f"#### 🎯 日線費波撐壓 × 15 分 K 確認 <span style='font-size:15px;color:{main_display['header_color']};font-weight:700'>　{main_display['header_text']}</span>",
             unsafe_allow_html=True,
         )
         st.caption("以微台日線費波支撐／壓力與微台 15 分 K 確認；達 1R 後移動保護，保留 1R 回撤。防＝減損、本＝預估保本、保＝保護獲利。")
-        st.info(f"**進場確認：** {plan['trigger']}")
-        execution_direction = trade_state.get('execution_direction') or plan.get('direction')
-        if main_model and main_model.get('狀態') in ('等待進場', '模擬持倉', '監控中斷', '資料不足'):
-            recorded_direction = main_model.get('方向')
-            entry, stop, target = (_safe_number(main_model.get(key)) for key in ('進場價', '停損價', '目標價'))
-        else:
-            recorded_direction = entry = stop = target = None
-        if (None not in (entry, stop, target) and recorded_direction in ('偏多', '偏空')
-                and (main_model.get('模擬進場價') is not None or recorded_direction == execution_direction)):
-            execution_direction = recorded_direction
-            risk, reward = abs(entry - stop), abs(target - entry)
-            trade_state = {**trade_state, 'entry_level': entry, 'invalidation': stop, 'target': target,
-                           'risk_points': risk, 'reward_points': reward, 'rr_ratio': reward / risk if risk else None}
+        st.info(f"**進場確認：** {main_display['trigger_text']}")
         entry_round, stop_round = ((math.floor, math.ceil) if execution_direction == '偏空'
                                   else (math.ceil, math.floor))
         execution_color = (
@@ -9269,42 +9328,47 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
             else ('#00c853' if execution_direction == '偏空' else '#ffc107')
         )
         entry_rr_color = (
-            '#40c4ff' if (trade_state['rr_ratio'] or 0) >= 1.25 else '#ffc107'
+            '#40c4ff' if (display_trade_state['rr_ratio'] or 0) >= 1.25 else '#ffc107'
         )
         render_index_plan_metric_cards([
             {
                 'label': '觀察進場區', 'label_color': '#40c4ff',
-                'value': _format_compact_number(entry_round(trade_state['entry_level']), 0),
+                'value': _format_compact_number(entry_round(display_trade_state['entry_level']), 0),
                 'color': execution_color,
             },
             {
                 'label': '失效／停損', 'label_color': '#ffc107',
-                'value': _format_compact_number(stop_round(trade_state['invalidation']), 0),
+                'value': _format_compact_number(stop_round(display_trade_state['invalidation']), 0),
                 'color': '#ffc107',
             },
             {
                 'label': '第一目標', 'label_color': '#40c4ff',
-                'value': _format_compact_number(entry_round(trade_state['target']), 0),
+                'value': _format_compact_number(entry_round(display_trade_state['target']), 0),
                 'color': execution_color,
             },
             {
                 'label': '預估風報比', 'label_color': '#40c4ff',
                 'value': (
-                    f"1 : {_format_compact_number(trade_state['rr_ratio'], 2)}"
-                    if trade_state['rr_ratio'] is not None else "—"
+                    f"1 : {_format_compact_number(display_trade_state['rr_ratio'], 2)}"
+                    if display_trade_state['rr_ratio'] is not None else "—"
                 ),
                 'color': entry_rr_color,
             },
         ])
         entry_risk_ratio = render_index_plan_risk_cards(
-            trade_state['risk_points'], trade_state['reward_points'], plan['atr'], position_count,
+            display_trade_state['risk_points'], display_trade_state['reward_points'], plan['atr'], position_count,
             '計畫風險點數', '預估盈利點數', index_plan_protection_card(main_model),
         )
         st.caption(
             f"風險等級以停損距離相對日 ATR 判定：{_format_compact_number(entry_risk_ratio, 2)} ATR；"
             "微台每點 10 元。"
         )
-        if trade_state['can_enter']:
+        if main_display['status_text']:
+            if main_display['status_kind'] == 'warning':
+                st.warning(main_display['status_text'])
+            else:
+                st.info(main_display['status_text'])
+        elif trade_state['can_enter']:
             st.info(f"15 分 K：{confirmation_text} 目前符合「{trade_state['permission']}」條件，仍須依設定停損控制部位。")
         elif plan['direction'] in ('偏多', '偏空'):
             st.warning(f"15 分 K：{confirmation_text} 目前狀態為「{trade_state['permission']}」，不觸發進場。")

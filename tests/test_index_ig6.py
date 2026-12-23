@@ -552,3 +552,65 @@ def test_ig6_ema_clear_uses_previous_ema_fast_and_live_price_breakout(sign):
                   進場許可=True, 進場價=40000, 停損價=40000 - sign * 30, 目標價=40000 + sign * 60)
     assert prepare([draft5], [], dict(base_snap), {}, True) is None
 
+
+def test_main_15m_plan_display_aligns_header_and_targets_with_held_position():
+    ns = load_app_symbols('resolve_main_index_plan_display', '_safe_number')
+    resolve = ns['resolve_main_index_plan_display']
+
+    # Case 1: Reproduce user screenshot — live flipped 偏空 while held 偏多 position is still open.
+    plan_short = {'direction': '偏空', 'trigger': '價格反彈到 37,613 ± 256 點壓力區，且 15 分 K 受壓下收。'}
+    ts_short = {
+        'execution_direction': '偏空', 'entry_level': 37612.9, 'invalidation': 40030.5, 'target': 36779.7,
+        'risk_points': 2417.6, 'reward_points': 833.2, 'rr_ratio': 0.34,
+    }
+    held_long = {
+        '狀態': '模擬持倉', '方向': '偏多', '模擬進場價': 37614,
+        '進場價': 37612.924, '停損價': 36779.674, '目標價': 40030.538,
+    }
+    out = resolve(plan_short, ts_short, held_long, '建議做空｜可快進快出', '#00c853', '15 分 K 已出現受壓下收確認。')
+    assert out['execution_direction'] == '偏多'
+    assert out['held_main'] is True
+    assert out['header_text'] == '沿用已進場做多｜模擬持倉中'
+    assert out['header_color'] == '#ff4b4b'
+    assert out['trade_state']['invalidation'] == 36779.674
+    assert out['trade_state']['target'] == 40030.538
+    assert '建議做空｜可快進快出' in out['trigger_text']
+    assert '參考進場 37,612／停損 40,031／目標 36,779' in out['trigger_text']
+    assert out['status_kind'] == 'warning' and '反向' in out['status_text']
+
+    # Case 2: Mirror — live is 偏多 while held 偏空 position is still open.
+    plan_long = {'direction': '偏多', 'trigger': '價格回到 37,613 ± 256 點支撐區。'}
+    ts_long = {
+        'execution_direction': '偏多', 'entry_level': 37613.0, 'invalidation': 36780.0, 'target': 40030.0,
+        'risk_points': 833.0, 'reward_points': 2417.0, 'rr_ratio': 2.9,
+    }
+    held_short = {
+        '狀態': '模擬持倉', '方向': '偏空', '模擬進場價': 37612,
+        '進場價': 37613.0, '停損價': 40030.0, '目標價': 36780.0,
+    }
+    out_m = resolve(plan_long, ts_long, held_short, '建議做多｜可快進快出', '#ff4b4b', '15 分 K 已出現止跌上收確認。')
+    assert out_m['execution_direction'] == '偏空'
+    assert out_m['header_text'] == '沿用已進場做空｜模擬持倉中'
+    assert out_m['header_color'] == '#00c853'
+    assert out_m['status_kind'] == 'warning' and '反向' in out_m['status_text']
+
+    # Case 3: Same direction held — info banner, no reversal warning.
+    out_same = resolve(plan_short, ts_short, held_short, '建議做空｜可快進快出', '#00c853', '15 分 K 已出現受壓下收確認。')
+    assert out_same['execution_direction'] == '偏空'
+    assert out_same['header_text'] == '沿用已進場做空｜模擬持倉中'
+    assert out_same['status_kind'] == 'info'
+    assert '已轉為' not in out_same['trigger_text']
+
+    # Case 4: No held model or unfilled opposite 等待進場 model — keep live short recommendation & levels.
+    unfilled_long = {'狀態': '等待進場', '方向': '偏多', '模擬進場價': None,
+                     '進場價': 37612.924, '停損價': 36779.674, '目標價': 40030.538}
+    for model in (None, unfilled_long):
+        out_live = resolve(plan_short, ts_short, model, '建議做空｜可快進快出', '#00c853', '15 分 K 已出現受壓下收確認。')
+        assert out_live['execution_direction'] == '偏空'
+        assert out_live['held_main'] is False
+        assert out_live['header_text'] == '建議做空｜可快進快出'
+        assert out_live['trade_state']['target'] == 36779.7
+        assert out_live['trade_state']['invalidation'] == 40030.5
+        assert out_live['status_text'] is None
+
+
