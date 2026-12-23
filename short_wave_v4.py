@@ -98,7 +98,13 @@ def cooldown(history, now, ctx):
             if not (bar and end < local(bar) <= current):
                 return '連續失敗，等出場後新 5 分 K'
             if not ctx.get('短波共振'):
-                return '連續失敗，等三週期共振'
+                if cfg.get('revision', 0) < 6:
+                    return '連續失敗，等三週期共振'
+                if not ctx.get('短波雙週期同向'):
+                    return '等 5 分與 15 分 K 同向'
+                hourly = ctx.get('短波小時方向')
+                if hourly != '盤整':
+                    return '60 分 K 逆向，等轉向或盤整' if hourly else '等完整 60 分 K'
             return ''
         if same_dir and not (bar and end < local(bar) <= current):
             return '同向失敗，等出場後新 5 分 K'
@@ -143,9 +149,11 @@ def night_confirmation(row, quote, ts, delta, tick):
     previous = row.pop('夜盤突破證據', None)
     if delta < tick or not quote.get('進場許可'):
         return '等待突破'
+    cfg = (row.get('條件快照') or {}).get('指數規則') or {}
+    window = 15 if cfg.get('revision', 0) >= 6 else 5
     if previous and delta >= max(2*tick, previous['距離']) and previous['序號'] < quote['序號']:
         elapsed = (ts-local(previous['時間'])).total_seconds()
-        if 0 <= elapsed <= 5:
+        if 0 <= elapsed <= window:
             return ''
     row['夜盤突破證據'] = {'時間':ts.isoformat(), '距離':delta, '序號':quote['序號']}
     return '等續強'

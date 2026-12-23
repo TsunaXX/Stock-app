@@ -6,7 +6,7 @@
   "published_chase_ticks": 2,
   "short_reduce_r": 0.5,
   "short_min_confirm_seconds": 2,
-  "max_short_risk_points": 35,
+  "max_short_risk_points": 45,
   "short_max_target_r": 1.8,
   "early_cover_r": 0.4,
   "retry_seconds": 180,

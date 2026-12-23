@@ -163,19 +163,24 @@ def confirm(row, quote, ts, delta, tick):
         proof['階段'] = '等收復'
     elif stage in ('等收復', '等守價', '已守價'):
         elapsed = (ts - datetime.fromisoformat(proof['時間'])).total_seconds() if stage != '等收復' and proof.get('時間') else -1
+        ig6_past = bool(cfg['revision'] >= 6 and published_past)
+        hold_window = max(cfg['hold_seconds'], 15) if ig6_past else cfg['hold_seconds']
         if delta < tick:
             proof['階段'] = '等收復'
-        elif stage == '等收復' or not 0 <= elapsed <= cfg['hold_seconds']:
+        elif ig6_past and stage == '已守價':
+            return ''
+        elif stage == '等收復' or not 0 <= elapsed <= hold_window:
             proof.update(階段='等守價', 時間=ts.isoformat(), 收復距離=delta)
+        elif ig6_past and elapsed < cfg['short_min_confirm_seconds']:
+            proof['階段'] = '等守價'
+            proof['收復距離'] = min(proof.get('收復距離', delta), delta)
+            return '等守價'
         elif adaptive_guard and delta < proof.get('收復距離', tick) + (tick if reverse else 0):
             # A retreat is not follow-through. Require another advancing print against the prior trend.
             if stressed and delta <= row['連敗重驗'] and proof.get('新突破'):
                 proof.update(階段='等回測')
                 return '等回測'
             proof.update(時間=ts.isoformat(), 收復距離=delta)
-            return '等守價'
-        elif cfg['revision'] >= 6 and published_past and elapsed < cfg['short_min_confirm_seconds']:
-            proof['階段'] = '等守價'
             return '等守價'
         else:
             proof['階段'] = '已守價'
@@ -235,6 +240,14 @@ def short_v6(row):
 def short_chase_limit(row):
     cfg = short_v5(row)
     return cfg['short_chase_r'] if cfg else .25
+
+
+def short_chase_distance(row):
+    risk = abs(row['進場價'] - row['停損價'])
+    dist = risk * short_chase_limit(row)
+    if short_v6(row) and row.get('跳動點'):
+        dist = max(dist, 3 * float(row['跳動點']))
+    return dist
 
 
 def short_floor(row, peak, risk, cost, tick):
