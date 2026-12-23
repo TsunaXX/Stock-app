@@ -1,5 +1,12 @@
 # Stock-app 專案狀態
 
+## 2026-12-23 股票盤中參考錨定與 Google Sheet 錯誤日期防護
+
+- 功能程式基準 `62b7658`，基準 `main` `ba39cd2`；前次回退分支 `backup/pre-intraday-p0p1`（`20e3fcd`）保留不變。未更動 `google_apps_script.gs`、Google Sheet 結構或歷史交易資料。
+- 盤中參考固定錨定（`stock_intraday_reference.py`、`app.py`）：修正 `render_stock_auction_prices`（不再傳入 `min(or_low, close)`／`max(or_high, close)`）、`reference_prices`（完成分 K 高低不再被最新成交拖動）與 `local_reference`（不再無條件以 `move(price, sign)` 追價）；`stock_gap_reference` 於價格越過區間邊界後依序錨定固定開盤區間（近邊界突破或邊界回測）、尚未觸及的完成分 K 邊界或均價回測，`local_reference` 改採同日結構價位優先／固定 `ATR/4` 等距價帶後備。驗證 `2464 盟立` 空方在 `180 → 179.5 → 179` 皆固定於 `進 182`（`gap=True` 固定於 `進 183`），維持不觸發提醒與成交。
+- Google Sheet 唯讀稽核與錯誤日期防護（新增 `stock_cache_guard.py`，接線至 `app.py`）：唯讀核對確認 `2026-12-23 08:45:35`（手動重抓官方排行前）曾還原 `2026-12-18` 的 6 檔名單，且線上 `stock_strategy` 仍殘留舊版 `swing` 排名（`2026-12-18`）、`market_risk_data`（`2026/12/21`）、`independent_analysis['stock']`（`2026/12/08`）與可跨日殘留的 `_daytrade_*`／`_quote_time` 欄位（`工作表1` 為舊版未使用分頁，Apps Script 僅讀 `app_cache`）。已於程式端補齊 `stock_data`／`target_date`／官方 `stock_source_date` 交易日優先序與防跨日混併、`save_data_cache` 本機鎖保護與排名／風險合併、`_merge_data_cache_payload` 保留 `market_risk_data`、`build_postclose_job` 過期風險重抓、`load_data_cache` 清除前日殘留盤中暫態並復原 `_strategy_close`，以及主表過期警告、`5日線價差` 日期防護與 `swing` 落後日期提示。
+- 驗證：`python3 -m py_compile *.py` 與 `python3 -m ruff check *.py tests --select=E9,F63,F7,F82` 通過；定向測試（含新增 `tests/test_stock_date_restore.py`、`tests/test_stock_auction_reference.py` 與更新 `tests/test_stock_sd5.py`）`100 passed`；本機全套 `pytest -n auto -q` `1,130/1,132 passed`（2 筆失敗為既有紀錄的本機 VM SQLite 寫入耗時抖動 `test_slow_cloud_does_not_block_ordered_local_evidence_or_retry[False/True]`，單獨重跑 `test_model_tracking.py` 為 `54/55 passed`）。[PR #193](https://github.com/TsunaXX/Stock-app/pull/193) 於 2026-12-23 10:58:05（Asia/Taipei）合併至 `main` `19ebd0c`；[CI](https://github.com/TsunaXX/Stock-app/actions/runs/51231781200) Python 3.12（353.96s）、3.14（436.13s）各 `1,132 passed`。正式站執行版本、盤中實盤及下次盤後自動修復舊 `swing`／`market_risk_data` 待驗收。
+
 ## 2026-12-22 微台短波 5 分 K 覆盤與 IG5 升級
 
 - 功能程式基準 `9b015fa`，基準 `main` `7538c79`；前次回退分支 `backup/pre-intraday-p0p1`（`20e3fcd`）保留不變。未更動 Apps Script、Google Sheet 結構、歷史交易資料、`15/60 分 K` 或股期當沖規則；既有 `IG4` 持倉續用原快照，舊待進場隨升版退場。
@@ -49,15 +56,15 @@
 - 正式 HTTP 回應合計 156,472,461 bytes／73.48 秒 → 4,316,258 bytes／34.51 秒（含本機入庫 34.75 秒）。未異動僅索引 1,444 bytes。另查 11/11 仍約 21.52 MB／28.28 秒，保留舊有進場證據。正式 2,007 筆非事件欄位與備份一致，另抽驗 6 筆封存原始事件。
 - 舊常駐程序轉換首次對照歷史 460.8 秒，確認排隊與待同步歸零才重啟。正式站新程序首次 41.9 秒，例行 9.7 秒，待同步 0。Chrome 今天切至下個開盤日約 1.12 秒顯示 98 筆。單次樣本，無保證上限。待下次開盤新交易寫入、跨裝置併發與長時間負載確認。
 
-最後來源核對：2026-12-22（Asia/Taipei）。功能發布與執行版本各自以 GitHub 和 Streamlit 實際狀態為準。
+最後來源核對：2026-12-23（Asia/Taipei）。功能發布與執行版本各自以 GitHub 和 Streamlit 實際狀態為準。
 
 | 欄位 | 已核對內容 |
 | --- | --- |
 | 專案識別 | stock-app |
 | 主要倉庫 | TsunaXX/Stock-app |
 | 備份倉庫 | XTsunaX/Stock-app；本檔不代表備份已完成最新同步 |
-| 開發分支 | `main`（回退基準 `7538c79`；前次回退分支 `backup/pre-intraday-p0p1` @ `20e3fcd`） |
-| 最近功能程式基準 | `9b015fa`（PR #192 合併至 `main` `85ee948`，`IG5-aeff1e28`） |
+| 開發分支 | `main`（回退基準 `ba39cd2`；前次回退分支 `backup/pre-intraday-p0p1` @ `20e3fcd`） |
+| 最近功能程式基準 | `62b7658`（PR #193 合併至 `main` `19ebd0c`） |
 | 正式 Release | 本次未建立 Release |
 | 正式部署版本 | 未知／未核對。前次既有紀錄：[PR #185](https://github.com/TsunaXX/Stock-app/pull/185) 2026-12-20 12:13:02 合併，Apps Script 第 21 版 12:09 部署，Streamlit 12:13:06 更新。 |
 | 電腦本機版本／未提交修改 | 未知／未核對（此次已同步推送至 GitHub `main`） |
