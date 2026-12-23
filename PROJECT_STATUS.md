@@ -1,5 +1,14 @@
 # Stock-app 專案狀態
 
+## 2026-12-23 微台 IG6 雙週期 15 分趨勢與 EMA5 跨棒比較修復
+
+- 功能程式基準 `c77a578`，基準 `main` `1644510`；前次回退分支 `backup/pre-intraday-p0p1`（`20e3fcd`）保留不變。未更動 `index_policy.json`（維持策略標籤 **`IG6-33c6aca0`**）、`google_apps_script.gs`、Google Sheet 結構／歷史交易資料或既有 `IG1`–`IG5`／`SD2`–`SD7`／`FD2` 行為。
+- 針對截圖回報 `觀察中｜等待 5 分 EMA 與 15 分 K 同向`（同時線上雲端紀錄仍為舊版 `IG6-22a67e3c`，尚未載入 PR #195 之 `IG6-33c6aca0`）與後續 `等待前根 5 分 K 與點位站離 EMA5` 修復 3 項根因：
+  - **15 分 K EMA 趨勢與換棒邊界容忍**（`app.py:get_futures_intraday_state`、`short_wave_v4.context`）：新增同盤 `ema_fast`（5）／`ema_slow`（10）／`trend_direction`（`偏多`／`偏空`／平盤 `None`），並將 `TMF` 15 分 K 過期檢查由 `16` 分放寬至 `17` 分避開左標記換棒誤 blackout；`short_wave_v4.context` 同時接受單根 `is_up_bar`/`is_down_bar` 或 `trend_direction`，避免趨勢中整理／十字 15 分 K 誤擋發布。
+  - **5/15 分同步轉向自動切換**（`app.py:calculate_operation_snapshot`）：`micro_plan=True` 且即時資料新鮮時，若 5 分 EMA 與 15 分方向一致轉向對側且未被「禁止追多／禁止追空」阻擋，自動切換 `short_wave_direction` 並重算短波點位。
+  - **EMA5 同棒基準比較與即時突破站離**（`app.py:calculate_short_wave_plan`、`app.py:prepare_short_wave_spec`）：`precise=True` 輸出 `previous_ema_fast`；`IG6` 將 `previous_close` 改與 `previous_ema_fast` 比較（避免當根急拉拖高即時 `ema_fast` 誤擋前根收盤），且 `entry` 或即時價任一側達 `min_clear` 即放行。`IG5` 維持原行為。詳見 `docs/MAINTENANCE_REFERENCE.md`。
+- 驗證：`python3 -m py_compile *.py` 與 `python3 -m ruff check *.py tests --select=E9,F63,F7,F82` 通過；10 支定向測試通過（`tests/test_index_ig6.py` 含 6 項新增案例 `24 passed in 20.31s`）；本機全套 `python3 -m pytest -n auto -q` `1,170/1,172 passed`（2 筆為既有本機 VM SQLite `release.wait(10)` 抖動 `test_slow_cloud_does_not_block_ordered_local_evidence_or_retry[False/True]`）。[PR #196](https://github.com/TsunaXX/Stock-app/pull/196) 於 2026-12-23 20:10:30（Asia/Taipei）合併至 `main` `bec4e49`；[CI](https://github.com/TsunaXX/Stock-app/actions/runs/51327473776) Python 3.12（`339.49s`）、3.14（`330.71s`）各 `1,172 passed`。正式站重啟更新至最新 `main`（顯示 `IG6-33c6aca0`）與夜盤實盤進場**待驗收**。
+
 ## 2026-12-23 微台 IG6 進場死鎖修復與 15 分 K 可達區間對齊
 
 - 功能程式基準 `c7e533d`，基準 `main` `84306ef`；前次回退分支 `backup/pre-intraday-p0p1`（`20e3fcd`）保留不變。未更動 `google_apps_script.gs`、Google Sheet 結構／歷史交易資料或既有 `IG1`–`IG5`／`SD2`–`SD7`／`FD2` 行為，維持 `short_chase_r: 0.15` 不變。新策略標籤 **`IG6-33c6aca0`**（升級自動淘汰舊待進場並保留既有持倉）。
@@ -83,8 +92,8 @@
 | 專案識別 | stock-app |
 | 主要倉庫 | TsunaXX/Stock-app |
 | 備份倉庫 | XTsunaX/Stock-app；本檔不代表備份已完成最新同步 |
-| 開發分支 | `main`（回退基準 `84306ef`；前次回退分支 `backup/pre-intraday-p0p1` @ `20e3fcd`） |
-| 最近功能程式基準 | `c7e533d`（PR #195 合併至 `main` `1c9af95`；策略標籤 `IG6-33c6aca0`） |
+| 開發分支 | `main`（回退基準 `1644510`；前次回退分支 `backup/pre-intraday-p0p1` @ `20e3fcd`） |
+| 最近功能程式基準 | `c77a578`（PR #196 合併至 `main` `bec4e49`；策略標籤 `IG6-33c6aca0`） |
 | 正式 Release | 本次未建立 Release |
 | 正式部署版本 | 未知／未核對。前次既有紀錄：[PR #185](https://github.com/TsunaXX/Stock-app/pull/185) 2026-12-20 12:13:02 合併，Apps Script 第 21 版 12:09 部署，Streamlit 12:13:06 更新。 |
 | 電腦本機版本／未提交修改 | 未知／未核對（此次已同步推送至 GitHub `main`） |
