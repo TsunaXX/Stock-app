@@ -11,6 +11,14 @@
   - **`日線／15分K` 可達區間對齊**（`app.py:index_operation_model_specs`）：`max_15m_gap` 由 `max(150.0, atr * 0.35)` 調至 `max(250.0, atr * 0.65)`，對齊 `evaluate_trade_entry_state` 積極模式 `0.60 * ATR` 進場區，仍過濾 `700+` 點不可達幽靈單。
 - 測試：`tests/test_index_ig6.py`。
 
+### 補充修復：雙週期 15 分趨勢與 EMA5 跨棒比較（2026-12-23）
+
+- 針對截圖回報 `觀察中｜等待 5 分 EMA 與 15 分 K 同向` 與後續 `等待前根 5 分 K 與點位站離 EMA5`：
+  - **15 分 K EMA 趨勢與邊界容忍**（`app.py:get_futures_intraday_state`、`short_wave_v4.context`）：新增同盤 `ema_fast`／`ema_slow`／`trend_direction`（`ema5 > ema10` 且 `latest >= ema5 or latest > vwap` 偏多，反之偏空，平盤維持 `None`），`short_wave_v4.context` 同時接受單根 `is_up_bar`/`is_down_bar` 或 `trend_direction`，避免趨勢中整理／十字 15 分 K 誤鎖發布；`TMF` 15 分 K 過期檢查由 `16` 分放寬至 `17` 分避開左標記換棒誤 blackout。
+  - **5/15 分同步轉向自動切換**（`app.py:calculate_operation_snapshot`）：`micro_plan=True` 且即時資料新鮮時，若 5 分 EMA 與 15 分方向一致轉向對側且未被「禁止追多／禁止追空」擋下，即自動切換 `short_wave_direction` 並重算短波點位，不再遭落後之日線方向卡死。
+  - **EMA5 同棒基準比較與即時突破站離**（`app.py:calculate_short_wave_plan`、`app.py:prepare_short_wave_spec`）：`precise=True` 輸出 `previous_ema_fast`；`IG6`（`revision >= 6`）將 `previous_close` 改與 `previous_ema_fast` 比較，避免當根急拉拖高即時 `ema_fast` 誤擋前根有效收盤，且 `entry` 或即時價任一側達 `min_clear` 即放行。`IG5`（`revision == 5`）與 `index_policy.json`（`IG6-33c6aca0`）維持不變。
+- 測試：`tests/test_index_ig6.py`。
+
 ## 盤中參考錨定與股票戰略室錯誤日期防護（2026-12-23）
 
 - 盤中參考改採固定結構價位錨定（`stock_intraday_reference.py`、`app.py`）：
