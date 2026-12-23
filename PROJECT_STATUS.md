@@ -1,5 +1,13 @@
 # Stock-app 專案狀態
 
+## 2026-12-23 微台 IG6、股期 SD7、15 分可達過濾與短暫缺口保利執行（P1）
+
+- 功能程式基準 `d65fa1a`，基準 `main` `1693dea`；前次回退分支 `backup/pre-intraday-p0p1`（`20e3fcd`）保留不變。依使用者指示，**不採用**「連 2 敗限制當日同向再進」；未更動 `google_apps_script.gs`、Google Sheet 結構或歷史交易資料，既有 `SD2`–`SD6`、`FD2` 與 `IG1`–`IG5` 行為隔離保留。
+- **第一批 — 指數操盤室 `IG6`（`index_policy.json` `revision: 6`／新策略標籤 `IG6-22a67e3c`）**：修復 `short_wave_v4.cooldown` 在 `count >= 3` 跳過冷卻秒數的錯誤（IG6 同向 `180/300/360s`、IG5 同向 `180/300/300s`、反向 `30s`，保留新 5 分 K 與三週期共振條件）；`index_policy.confirm` 對 `發布已過價` 新增 `short_min_confirm_seconds: 2` 守價停留秒數；`calculate_short_wave_plan(precise=True)` 改讀前根完整 5 分 K（`iloc[-2]`）計算 `volume_ratio` 並將目標距離上限設為 `1.8R`（維持 `get_cached_short_wave_plan` 回測時目標價不變）；`prepare_short_wave_spec` 阻擋停損逾 `35` 點或已逾 `0.15R` 追價上限的未發布候選；`short_floor` 更新為共振 `0.50R→-0.45R`（縮減風險）／`0.70R→保本+1跳`／`0.85R→0.30R`／`1.10R→0.60R`／`1.35R+→peak-0.45R`，非共振 `0.45R→保本+1跳`／`0.70R→0.25R`／`0.95R→0.55R`／`1.25R+→peak-0.45R`；`add_simulation` 對 IG6 短波停用 `攤平` 且 `加碼` 須 `MFE >= 1.0R` 與保本以上保護價。
+- **第一批 — 股期戰略室 `SD7`（`-sd7-rr12`）**：`stock_day.pullback_setup` 收緊均價距離上限至 `max(3*tick, min(0.25*atr, 0.015*vwap))`，`pullback_setup`／`orb_failure_setup` 皆阻擋逆日 `MA5` 延伸逾 `5%` 之反向單；`stock_day.retry_reason` 將 `停損`、`突破未守穩`、`假突破快砍`、`動能反轉` 皆納入冷卻（首敗 `180s`、連敗 `300s` 並重驗結構，**不設當日同向次數上限**），`model_tracking.py` 同步累計 `連續停損`；`SD7` 回測／反轉型 `weakness` 要求逆走達 `0.35R` 或失守 VWAP 才觸發 `突破未守穩`；`floor_distance(..., staged_v7=True)` 新增 `0.70R→max(cost, 0.20R)` 中階鎖利。
+- **第二批與項目 4（P1）**：`index_operation_model_specs` 過濾現價距進場價逾 `max(150.0, 0.35*atr)` 的 `日線／15分K` 候選；`model_tracking.event` 原地合併尾段連續 `等待進場` 且無缺口證據之交替原因；`shioaji_auto_stream_stalled` 納入指數操盤室活躍判定（維持 `120s`）；`monitoring.repair_subscriptions` 對靜默逾 `60s` 的活躍指數基準契約（`TXF/MXF/TMF/IX0001`）執行節流重訂；`held_model_quotes`／`model_tracking_samples` 於連線健康、訂閱活躍且今日無新成交（`age > 30` 或 `cursor == after` 且 `age >= 15s`）送出 `等待新成交` 心跳維持 `index_monitors` 租約；`SD7` 與 `IG6` 持倉於短暫缺口恢復後依連續成交更新之 `恢復參考保價` 實際執行保護出場（標記 `恢復保利出場=True`、保留 `資料缺口=True` 排除正式績效，虧損側 `縮減風險` 記停損、獲利側記保利）。詳見 `docs/MAINTENANCE_REFERENCE.md`。
+- 驗證：`python3 -m py_compile *.py` 與 `python3 -m ruff check *.py tests --select=E9,F63,F7,F82` 通過；新增 `tests/test_index_ig6.py` 與 `tests/test_stock_sd7_and_recovery.py`，並鎖定舊版 fixture（`test_index_ig5.py`、`test_index_policy.py`、`test_short_wave_night.py`）；定向驗證 `69 passed`（另 `test_slow_cloud_does_not_block_ordered_local_evidence_or_retry` 單獨重跑 `2 passed`）；本機全套 `pytest -n auto -q` `1,162/1,164 passed`（2 筆失敗為既有本機 VM SQLite 寫入逾時抖動 `test_slow_cloud_does_not_block_ordered_local_evidence_or_retry[False/True]`）。[PR #194](https://github.com/TsunaXX/Stock-app/pull/194) 於 2026-12-23 15:52:33（Asia/Taipei）合併至 `main` `73e073c`；[CI](https://github.com/TsunaXX/Stock-app/actions/runs/51278721354) Python 3.12（`488.38s`）、3.14（`319.56s`）各 `1,164 passed`。正式站執行版本及盤中／夜盤實盤待驗收。
+
 ## 2026-12-23 股票盤中參考錨定與 Google Sheet 錯誤日期防護
 
 - 功能程式基準 `62b7658`，基準 `main` `ba39cd2`；前次回退分支 `backup/pre-intraday-p0p1`（`20e3fcd`）保留不變。未更動 `google_apps_script.gs`、Google Sheet 結構或歷史交易資料。
@@ -63,8 +71,8 @@
 | 專案識別 | stock-app |
 | 主要倉庫 | TsunaXX/Stock-app |
 | 備份倉庫 | XTsunaX/Stock-app；本檔不代表備份已完成最新同步 |
-| 開發分支 | `main`（回退基準 `ba39cd2`；前次回退分支 `backup/pre-intraday-p0p1` @ `20e3fcd`） |
-| 最近功能程式基準 | `62b7658`（PR #193 合併至 `main` `19ebd0c`） |
+| 開發分支 | `main`（回退基準 `1693dea`；前次回退分支 `backup/pre-intraday-p0p1` @ `20e3fcd`） |
+| 最近功能程式基準 | `d65fa1a`（PR #194 合併至 `main` `73e073c`） |
 | 正式 Release | 本次未建立 Release |
 | 正式部署版本 | 未知／未核對。前次既有紀錄：[PR #185](https://github.com/TsunaXX/Stock-app/pull/185) 2026-12-20 12:13:02 合併，Apps Script 第 21 版 12:09 部署，Streamlit 12:13:06 更新。 |
 | 電腦本機版本／未提交修改 | 未知／未核對（此次已同步推送至 GitHub `main`） |
