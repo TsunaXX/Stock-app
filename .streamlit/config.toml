@@ -9,3 +9,5 @@ magicEnabled = false
 # consumes inotify handles and can trigger noisy rerun errors.
 fileWatcherType = "none"
 runOnSave = false
+enableWebsocketCompression = true
+websocketPingInterval = 30
