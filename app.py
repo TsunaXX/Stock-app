@@ -1,6 +1,5 @@
 import streamlit as st
 import pandas as pd
-import yfinance as yf
 import requests
 import certifi
 import ssl
@@ -13,6 +12,8 @@ import time
 import threading
 import weakref
 import os
+import csv
+import importlib
 import itertools
 import inspect
 from collections import deque
@@ -27,7 +28,6 @@ from datetime import datetime, time as dt_time, timedelta, date
 import pytz
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 import io
-import twstock
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import calendar
 import gc
@@ -36,8 +36,6 @@ import tempfile
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import numpy as np
-import pdfplumber
-import fitz  # PyMuPDF 用於將 PDF 轉為圖片
 from sec_financials import facts_revenue, release_revenue, sec_get
 from stock_preopen import preopen_profile, preopen_risk_labels, preopen_report
 from dividend_calendar import codes as dividend_codes, etf_events, finmind_events, merge_events as merge_dividend_events, selected_events as selected_dividend_events, events as make_dividend_events, snapshot as normalize_dividend_snapshot
@@ -52,20 +50,56 @@ from model_tracking import ModelTracker, plan_id as model_plan_id, DEFAULT_COSTS
 logger = logging.getLogger(__name__)
 
 
-def _configure_yfinance_runtime_cache():
+class _LazyModule:
+    """Thread-safe lazy module proxy to avoid paying heavy import RSS until first use."""
+
+    def __init__(self, module_name, on_load=None):
+        object.__setattr__(self, '_module_name', module_name)
+        object.__setattr__(self, '_on_load', on_load)
+        object.__setattr__(self, '_module', None)
+        object.__setattr__(self, '_lock', threading.Lock())
+
+    def _load(self):
+        module = object.__getattribute__(self, '_module')
+        if module is not None:
+            return module
+        lock = object.__getattribute__(self, '_lock')
+        with lock:
+            module = object.__getattribute__(self, '_module')
+            if module is None:
+                module = importlib.import_module(object.__getattribute__(self, '_module_name'))
+                on_load = object.__getattribute__(self, '_on_load')
+                if callable(on_load):
+                    on_load(module)
+                object.__setattr__(self, '_module', module)
+        return module
+
+    def __getattr__(self, name):
+        return getattr(self._load(), name)
+
+    def __dir__(self):
+        return dir(self._load())
+
+
+def _configure_yfinance_runtime_cache(yf_module=None):
     """Keep yfinance's SQLite caches writable and isolated per app process."""
     try:
         cache_dir = os.path.join(
             tempfile.gettempdir(), f"stock_app_yfinance_{os.getpid()}"
         )
         os.makedirs(cache_dir, exist_ok=True)
-        yf.set_tz_cache_location(cache_dir)
+        if yf_module is not None:
+            yf_module.set_tz_cache_location(cache_dir)
         return cache_dir
     except (AttributeError, OSError):
         return ""
 
 
-_YFINANCE_CACHE_DIR = _configure_yfinance_runtime_cache()
+_YFINANCE_CACHE_DIR = os.path.join(tempfile.gettempdir(), 'stock_app_yfinance_cache')
+yf = _LazyModule('yfinance', on_load=_configure_yfinance_runtime_cache)
+twstock = _LazyModule('twstock')
+pdfplumber = _LazyModule('pdfplumber')
+fitz = _LazyModule('fitz')  # PyMuPDF 用於將 PDF 轉為圖片
 
 # 引入 yahoo_fin 與 shioaji
 try:
@@ -389,7 +423,10 @@ def _install_stream_callbacks(api):
             return
 
         def callback(*args):
-            _stream_payload(api, args[-1] if args else None, security_type)
+            try:
+                _stream_payload(api, args[-1] if args else None, security_type)
+            except Exception as exc:
+                _remember_stream_error(state, f'{name}: {type(exc).__name__}')
 
         try:
             setter(callback)
@@ -408,27 +445,30 @@ def _install_stream_callbacks(api):
     if callable(event_setter):
         def connection_event(resp_code, event_code, info, event):
             # Workers retain their scopes and restore subscriptions after SDK recovery.
-            with state['lock']:
-                if state.get('retired'):
-                    return
-                if event_code in (0, 1, 2, 12, 13):
-                    state['connection_events'] = (state.get('connection_events', []) + [
-                        {'code':event_code, 'time':datetime.now(pytz.timezone('Asia/Taipei')).isoformat()}])[-8:]
-                    log = globals().get('logger')
-                    if log and event_code != state.get('connection_event_code'):
-                        log.info('Shioaji connection event=%s', event_code)
-                    state['connection_event_code'] = event_code
+            try:
+                with state['lock']:
+                    if state.get('retired'):
+                        return
+                    if event_code in (0, 1, 2, 12, 13):
+                        state['connection_events'] = (state.get('connection_events', []) + [
+                            {'code':event_code, 'time':datetime.now(pytz.timezone('Asia/Taipei')).isoformat()}])[-8:]
+                        log = globals().get('logger')
+                        if log and event_code != state.get('connection_event_code'):
+                            log.info('Shioaji connection event=%s', event_code)
+                        state['connection_event_code'] = event_code
 
-                if event_code in (1, 2, 12):
-                    mark_shioaji_transport_down(state)
-                elif event_code in (0, 13):
-                    state['connection_down'] = False
-                    state.pop('connection_down_since', None)
-                    for subscription in state['subscriptions'].values():
-                        subscription.update(status='reconnect', retry_after=0)
-                    for entry in state.get('strategy_histories', {}).values():
-                        if entry['future'].done():
-                            entry.update(failed=True, retry_after=0)
+                    if event_code in (1, 2, 12):
+                        mark_shioaji_transport_down(state)
+                    elif event_code in (0, 13):
+                        state['connection_down'] = False
+                        state.pop('connection_down_since', None)
+                        for subscription in state['subscriptions'].values():
+                            subscription.update(status='reconnect', retry_after=0)
+                        for entry in state.get('strategy_histories', {}).values():
+                            if entry['future'].done():
+                                entry.update(failed=True, retry_after=0)
+            except Exception as exc:
+                _remember_stream_error(state, f'connection_event: {type(exc).__name__}')
         try:
             event_setter(connection_event)
         except Exception as exc:
@@ -819,7 +859,7 @@ def clear_market_stream(api):
             'callbacks_installed':True, 'errors':[], 'retired':True, 'connection_down':True,
             'auth_error':'RetiredConnection'}
         retired = [key for key,value in registry.items() if value.get('retired')]
-        for key in retired[:-32]:
+        for key in retired[:-8]:
             registry.pop(key, None)
     for worker in workers:
         worker.close()
@@ -2466,7 +2506,7 @@ def _parse_mops_company_monthly_revenue_response(response_text, code, roc_year, 
     }
 
 
-@st.cache_data(ttl=60 * 15, max_entries=128, show_spinner=False)
+@st.cache_data(ttl=60 * 15, max_entries=64, show_spinner=False)
 def fetch_mops_company_monthly_revenue(code, roc_year, month, market_type="all"):
     """優先由 MOPS+ 補查最新公告；舊鏡像僅在主站不可用時備援。"""
     payload = {
@@ -2536,7 +2576,7 @@ def _parse_mops_ezsearch_monthly_revenue(rows, code, roc_year, month):
     return min(matched, default=None)
 
 
-@st.cache_data(ttl=60 * 15, max_entries=128, show_spinner=False)
+@st.cache_data(ttl=60 * 15, max_entries=64, show_spinner=False)
 def fetch_mops_monthly_revenue_announcement(code, roc_year, month):
     """從 MOPS 公告快易查取得指定營收月份的實際公告日期時間。"""
     revenue_year = int(roc_year) + 1911
@@ -2713,7 +2753,7 @@ def select_latest_monthly_revenue_rows(rows):
     return latest_rows
 
 
-@st.cache_data(ttl=900, max_entries=100, show_spinner=False)
+@st.cache_data(ttl=900, max_entries=64, show_spinner=False)
 def fetch_finmind_monthly_revenue_rows(code, start_year):
     """Fetch one company's monthly revenue from FinMind as a secondary public source."""
     try:
@@ -3073,20 +3113,34 @@ def fetch_sec_tickers():
                    get_app_secret('SEC_USER_AGENT', 'Stock-app github.com/TsunaXX/Stock-app')).json()
 
 
-@st.cache_data(ttl=600, max_entries=24, show_spinner=False)
+@st.cache_data(ttl=600, max_entries=8, show_spinner=False)
 def fetch_sec_submissions(cik):
-    return sec_get(f'https://data.sec.gov/submissions/CIK{cik:010d}.json',
-                   get_app_secret('SEC_USER_AGENT', 'Stock-app github.com/TsunaXX/Stock-app')).json()
+    payload = sec_get(f'https://data.sec.gov/submissions/CIK{cik:010d}.json',
+                      get_app_secret('SEC_USER_AGENT', 'Stock-app github.com/TsunaXX/Stock-app')).json()
+    recent = payload.get('filings', {}).get('recent', {}) if isinstance(payload, dict) else {}
+    keep = ('form', 'items', 'filingDate', 'accessionNumber', 'primaryDocument')
+    return {'filings': {'recent': {k: recent[k] for k in keep if k in recent}}}
 
 
-@st.cache_data(ttl=21600, max_entries=24, show_spinner=False)
+@st.cache_data(ttl=7200, max_entries=8, show_spinner=False)
 def fetch_sec_facts(cik, filing_version):
     # A new filing bypasses the old facts cache; unchanged filings reuse it.
-    return sec_get(f'https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json',
-                   get_app_secret('SEC_USER_AGENT', 'Stock-app github.com/TsunaXX/Stock-app')).json()
+    # Retain only the five us-gaap concepts consumed by facts_revenue to avoid
+    # pinning multi-tens-of-MB XBRL trees in memory on Streamlit Cloud.
+    payload = sec_get(f'https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json',
+                      get_app_secret('SEC_USER_AGENT', 'Stock-app github.com/TsunaXX/Stock-app')).json()
+    gaap = payload.get('facts', {}).get('us-gaap', {}) if isinstance(payload, dict) else {}
+    keep = (
+        'RevenueFromContractWithCustomerExcludingAssessedTax',
+        'RevenueFromContractWithCustomerIncludingAssessedTax',
+        'Revenues',
+        'SalesRevenueNet',
+        'EarningsPerShareDiluted',
+    )
+    return {'facts': {'us-gaap': {k: gaap[k] for k in keep if k in gaap}}}
 
 
-@st.cache_data(ttl=86400, max_entries=64, show_spinner=False)
+@st.cache_data(ttl=1800, max_entries=8, show_spinner=False)
 def fetch_sec_document(url):
     return sec_get(url, get_app_secret('SEC_USER_AGENT', 'Stock-app github.com/TsunaXX/Stock-app')).content
 
@@ -3598,7 +3652,7 @@ DIVIDEND_SCOPE = 'dividend_calendar'
 DIVIDEND_FILE = 'dividend_calendar_cache.json'
 
 
-@st.cache_data(ttl=21600, max_entries=128, show_spinner=False)
+@st.cache_data(ttl=21600, max_entries=64, show_spinner=False)
 def fetch_dividend_feed(code, year):
     response = requests.get('https://api.finmindtrade.com/api/v4/data',
         params={'dataset':'TaiwanStockDividend','data_id':code,'start_date':f'{year-1}-01-01'}, timeout=(4,12))
@@ -4123,7 +4177,7 @@ def fetch_selected_calendar_sources(year, selected_event_types, taiwan_closed_da
         return {}, []
     results = {}
     errors_by_label = {}
-    with ThreadPoolExecutor(max_workers=min(6, len(jobs))) as executor:
+    with ThreadPoolExecutor(max_workers=min(3, len(jobs))) as executor:
         future_map = {executor.submit(fetcher): label for label, fetcher in jobs}
         for future in as_completed(future_map):
             label = future_map[future]
@@ -4580,7 +4634,7 @@ def fetch_shioaji_data(api, code, interval='1d', lookback_days=10, background=Fa
 
             if interval == '1d': df = df.resample('D').agg(agg_dict).dropna()
             elif interval == '1wk': df = df.resample('W-FRI').agg(agg_dict).dropna()
-            else: df = df.resample('M').agg(agg_dict).dropna()
+            else: df = df.resample('ME').agg(agg_dict).dropna()
             
             if is_future:
                 df.index = df.index.normalize()
@@ -4655,7 +4709,7 @@ def get_cached_fibonacci_kbars(api, code, interval='1d', lookback_days=10):
     if not data.empty:
         with cache_lock:
             cache[cache_key] = {'saved_at': now_mono, 'data': data.copy()}
-            if len(cache) > 12:
+            if len(cache) > 8:
                 oldest_key = min(cache, key=lambda key: cache[key]['saved_at'])
                 cache.pop(oldest_key, None)
     return data.copy()
@@ -4864,6 +4918,9 @@ def get_cached_market_temperature_data(code, lookback_days=180, max_age_seconds=
                 'attrs': dict(df.attrs),
                 'source': source,
             }
+            while len(cache) > 8:
+                oldest_key = min(cache, key=lambda k: cache[k]['saved_at'])
+                cache.pop(oldest_key, None)
         return df, source
     # A transient upstream failure must not replace the last complete history
     # with an empty dataframe. Stale data stays explicitly labelled.
@@ -7470,6 +7527,11 @@ def append_txo_pressure_history(history_key, result, min_interval_seconds=5, max
     with shared_lock:
         histories = shared.setdefault('option_pressure', {})
         history = histories.setdefault(str(history_key), [])
+        while len(histories) > 6:
+            stale_key = next((k for k in histories if k != str(history_key)), None)
+            if stale_key is None:
+                break
+            histories.pop(stale_key, None)
         history[:] = [
             row for row in history
             if (now - row['time']).total_seconds() <= 7200
@@ -8547,8 +8609,12 @@ def refresh_index_background_history(api, seed_data):
                 data = data.loc[~data.index.duplicated(keep='last')].sort_index().tail(180)
                 data.attrs.update(attrs)
             with lock:
-                shared['temperature'][key] = {'df': data.copy(deep=True), 'source': source,
+                temp_cache = shared['temperature']
+                temp_cache[key] = {'df': data.copy(deep=True), 'source': source,
                     'attrs': dict(data.attrs), 'saved_at': time.monotonic()}
+                while len(temp_cache) > 8:
+                    oldest_key = min(temp_cache, key=lambda k: temp_cache[k]['saved_at'])
+                    temp_cache.pop(oldest_key, None)
         result.append((label, code, data, source, calculate_market_temperature(data)))
     return result
 
@@ -12347,14 +12413,25 @@ CATHAY_FEE_DEFAULTS = {
 }
 
 
-@st.cache_data(max_entries=1)
+def _prune_session_keys_with_prefix(prefix, keep_key):
+    for existing_key in list(st.session_state.keys()):
+        if isinstance(existing_key, str) and existing_key.startswith(prefix) and existing_key != keep_key:
+            st.session_state.pop(existing_key, None)
+
+
+@st.cache_resource(max_entries=1, show_spinner=False)
 def load_local_stock_names():
     stock_name_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stock_names.csv")
     if os.path.exists(stock_name_path):
         try:
-            df = pd.read_csv(stock_name_path, header=None, names=["code", "name"], dtype=str)
-            codes = df['code'].astype(str).str.strip()
-            names = df['name'].astype(str).str.strip()
+            codes = []
+            names = []
+            with open(stock_name_path, 'r', encoding='utf-8-sig', newline='') as fh:
+                for row in csv.reader(fh):
+                    if len(row) < 2:
+                        continue
+                    codes.append(row[0].strip())
+                    names.append(row[1].strip())
             code_map = dict(zip(codes, names))
             # Prefer four-digit listed/OTC stocks when duplicate display names
             # also appear in warrants or other instruments.
@@ -16544,17 +16621,20 @@ def render_shioaji_recovery():
     if st.session_state.get('sj_connection_error'):
         st.caption('連線恢復待重試；使用既有登入資料，最長五分鐘退避。')
     if api is not None and st.session_state.get('sj_logged_in'):
-        if _stream_state(api).get('connection_down'):
-            st.warning('永豐 API 已登入，行情中斷')
-        else:
-            st.success('✅ 永豐 API 已登入')
-        sample = get_cached_shioaji_usage(api)
-        if sample:
-            remaining, checked_at = sample
-            st.caption(f'📊 API 今日剩餘流量：{_format_compact_number(remaining / (1024 * 1024), 2)} MB'
-                       f'（{checked_at:%H:%M:%S} 查詢）')
-        else:
-            st.caption('📊 API 今日剩餘流量：等待永豐回傳，將自動重試。')
+        try:
+            if _stream_state(api).get('connection_down'):
+                st.warning('永豐 API 已登入，行情中斷')
+            else:
+                st.success('✅ 永豐 API 已登入')
+            sample = get_cached_shioaji_usage(api)
+            if sample:
+                remaining, checked_at = sample
+                st.caption(f'📊 API 今日剩餘流量：{_format_compact_number(remaining / (1024 * 1024), 2)} MB'
+                           f'（{checked_at:%H:%M:%S} 查詢）')
+            else:
+                st.caption('📊 API 今日剩餘流量：等待永豐回傳，將自動重試。')
+        except (AttributeError, TypeError, ValueError, KeyError, RuntimeError, OSError):
+            st.caption('永豐狀態暫時無法讀取，將自動重試。')
     from monitoring import enabled, repair_subscriptions, snapshot
     if enabled('health'):
         stream = _stream_state(api) if api is not None and st.session_state.get('sj_logged_in') else None
@@ -16580,14 +16660,14 @@ def render_shioaji_recovery():
                 st.caption('監控狀態待重新確認')
 
 
-@st.cache_data(ttl=300, max_entries=512)
+@st.cache_data(ttl=300, max_entries=256)
 def get_stock_name_online(code):
     code = str(code).strip()
     code_map, _ = load_local_stock_names()
     if code in code_map: return code_map[code]
     return code
 
-@st.cache_data(ttl=86400, max_entries=512)
+@st.cache_data(ttl=86400, max_entries=256)
 def search_code_online(query):
     query = query.strip()
     if query.isdigit(): return query
@@ -16815,10 +16895,12 @@ def render_stock_strategy_controls():
             labels = ignored_stock_labels(
                 ignored_list, local_names, st.session_state.all_candidates, st.session_state.stock_data,
             )
+            ignored_widget_key = f"stock_ignored_codes_{abs(hash(tuple(ignored_list)))}"
+            _prune_session_keys_with_prefix("stock_ignored_codes_", ignored_widget_key)
             selected = st.multiselect(
                 "忽略名單（取消勾選以復原）", ignored_list,
                 default=ignored_list, format_func=labels.__getitem__,
-                key=f"stock_ignored_codes_{abs(hash(tuple(ignored_list)))}"
+                key=ignored_widget_key
             )
             selected_codes = set(selected)
             if selected_codes != st.session_state.ignored_stocks:
@@ -17018,12 +17100,38 @@ def current_stock_source_candidates(hide_non_stock=False):
     return [tuple(c) for c in st.session_state.all_candidates if len(c) >= 4 and c[2] == 'upload'
             and (not hide_non_stock or not str(c[0]).startswith('00') and len(str(c[0])) == 4)]
 
+def _build_stock_search_options_tuple(allow_warrants, code_map):
+    stock_options = []
+    for code, name in sorted(code_map.items()):
+        if not allow_warrants and is_warrant(code):
+            continue
+        stock_options.append(f"{code} {name}")
+    return tuple(stock_options)
+
+
+@st.cache_resource(max_entries=4, show_spinner=False)
+def _cached_stock_search_options(allow_warrants, map_id, map_len, _code_map):
+    return _build_stock_search_options_tuple(allow_warrants, _code_map)
+
+
+@st.cache_resource(max_entries=4, show_spinner=False)
+def _cached_fibo_search_options(allow_warrants, map_id, map_len, _code_map):
+    fibo_stock_options = []
+    for code, name in sorted(_code_map.items()):
+        if not allow_warrants and is_warrant(code):
+            continue
+        fibo_stock_options.append(f"{name}({code})")
+    return tuple(["加權股價指數(TAIEX)", "臺股期貨(TX)", "微型臺指期貨(TMF)"] + fibo_stock_options)
+
+
 def build_stock_search_options(allow_warrants=None):
     """Build one shared stock selector list for the main and independent rooms."""
     code_map, _ = load_local_stock_names()
-    stock_options = []
     if allow_warrants is None:
         allow_warrants = bool(st.session_state.get('allow_warrant_search', False))
+    if callable(getattr(st, 'cache_resource', None)):
+        return list(_cached_stock_search_options(bool(allow_warrants), id(code_map), len(code_map), code_map))
+    stock_options = []
     for code, name in sorted(code_map.items()):
         if not allow_warrants and is_warrant(code):
             continue
@@ -19404,7 +19512,7 @@ def fetch_market_risk_lists():
     fetched = {}
     failed_jobs = {}
 
-    with ThreadPoolExecutor(max_workers=len(fetch_jobs)) as executor:
+    with ThreadPoolExecutor(max_workers=min(4, len(fetch_jobs))) as executor:
         future_map = {
             executor.submit(fetch_json, name, url, expected_type, params): name
             for name, url, expected_type, params in fetch_jobs
@@ -19420,7 +19528,7 @@ def fetch_market_risk_lists():
     # Give transient gateway failures a fresh connection after the first batch.
     # Retry failed sources only; the entire operation remains at most 3 attempts/source.
     if failed_jobs:
-        with ThreadPoolExecutor(max_workers=len(failed_jobs)) as executor:
+        with ThreadPoolExecutor(max_workers=min(4, len(failed_jobs))) as executor:
             recovery = {
                 executor.submit(fetch_json, name, url, expected_type, params, 1): name
                 for name, url, expected_type, params in fetch_jobs if name in failed_jobs
@@ -19801,7 +19909,7 @@ def _post_close_target_date(now_value=None):
     return current, target
 
 
-@st.cache_data(ttl=86400, max_entries=64, show_spinner=False)
+@st.cache_data(ttl=7200, max_entries=16, show_spinner=False)
 def fetch_ranking_source(name, url, params, target_date_text):
     """Cache successful source versions separately; failures remain retryable."""
     headers = {'User-Agent': 'Mozilla/5.0', 'Accept': 'application/json'}
@@ -19928,7 +20036,7 @@ def fetch_post_close_stock_ranking_context(target_date_text, asset_type='combine
 
     payloads = {}
     errors = []
-    with ThreadPoolExecutor(max_workers=min(8, len(jobs))) as executor:
+    with ThreadPoolExecutor(max_workers=min(4, len(jobs))) as executor:
         future_map = {executor.submit(fetch_one, item): item[0] for item in jobs.items()}
         for future in as_completed(future_map):
             name = future_map[future]
@@ -23415,10 +23523,11 @@ def sync_strategy_stream_scope(api, contracts, room, retained_codes=()):
         for code in list(state.get('stock_minute_bars', {})):
             if code not in all_retained:
                 state['stock_minute_bars'].pop(code, None)
-        for key, entry in list(state.get('strategy_histories', {}).items()):
+        histories = state.get('strategy_histories', {})
+        for key, entry in list(histories.items()):
             if key[1] == asset and key[0] not in retained:
-                if entry['future'].cancel():
-                    state['strategy_histories'].pop(key, None)
+                if entry['future'].cancel() or (len(histories) > 32 and entry['future'].done()):
+                    histories.pop(key, None)
                 repair = entry.get('repair')
                 if repair is not None and repair.cancel():
                     entry.pop('repair', None)
@@ -23857,11 +23966,17 @@ def background_intraday_rows(room, rows, visible_codes=None, strategy_mode='當�
     merged = rows.copy().astype(object)
     for _, row in refreshed.iterrows():
         indexes = merged.index[merged[key].astype(str) == str(row[key])]
-        for column, value in row.items():
-            if stock and column not in ('收盤價', '漲跌幅', '成交價價差', '當日漲停價', '當日跌停價', '_交易日漲停價', '_交易日跌停價') and not column.startswith(('_daytrade_', '_quote_')):
-                continue
+        if not len(indexes):
+            continue
+        updates = {
+            column: value for column, value in row.items()
+            if not stock
+            or column in ('收盤價', '漲跌幅', '成交價價差', '當日漲停價', '當日跌停價', '_交易日漲停價', '_交易日跌停價')
+            or column.startswith(('_daytrade_', '_quote_'))
+        }
+        if updates:
             for index in indexes:
-                set_futures_row_values(merged, index, {column: value})
+                set_futures_row_values(merged, index, updates)
     return merged
 
 
@@ -25767,12 +25882,12 @@ def render_model_tracking_room():
     render_model_report()
 
 
-@st.cache_resource(max_entries=4)
+@st.cache_resource(max_entries=2)
 def model_performance_state(view_key):
     return {}, threading.Lock()
 
 
-@st.cache_data(max_entries=4, show_spinner=False)
+@st.cache_data(ttl=300, max_entries=2, show_spinner=False)
 def cached_model_performance(payload, view_key='default'):
     state, lock = model_performance_state(view_key)
     with lock:
@@ -25900,7 +26015,19 @@ def get_strategy_intraday_history(api, contract, asset='stock', wait=False, copy
                         and (old[1] == asset or old[2] < now_tw.date() - timedelta(days=1))
                         and histories[old]['future'].done()):
                     histories.pop(old)
-            if len(histories) >= 180:
+            if len(histories) >= 64:
+                active_codes = set().union(*state.get('strategy_stream_scopes', {}).values()) if state.get('strategy_stream_scopes') else set()
+                done_entries = [
+                    (item.get('last_used', 0.0), item_key[0] in active_codes, item_key)
+                    for item_key, item in histories.items()
+                    if item['future'].done()
+                ]
+                done_entries.sort(key=lambda item: (item[1], item[0]))
+                for _, _, evict_key in done_entries:
+                    if len(histories) < 64:
+                        break
+                    histories.pop(evict_key, None)
+            if len(histories) >= 64:
                 return pd.DataFrame()
             carry_from = None
             carry_quiet_days = frozenset()
@@ -25923,12 +26050,13 @@ def get_strategy_intraday_history(api, contract, asset='stock', wait=False, copy
             entry = histories[key] = {
                 'future': pool.submit(seed_fn), 'data': None,
                 'mutex': threading.Lock(), 'epoch': state.get('model_stream_epoch', 0),
-                'pool_key': pool_key,
+                'pool_key': pool_key, 'last_used': time.monotonic(),
             }
             if carry_quiet_days:
                 entry['confirmed_quiet_days'] = carry_quiet_days
             if carry_quiet:
                 entry['confirmed_quiet'] = carry_quiet
+        entry['last_used'] = time.monotonic()
         future = entry['future']
         if asset == 'stock' and phase == 'formed' and not wait and not future.done():
             # The fixed-window refresh is asynchronous. Re-audit the same
@@ -25945,6 +26073,12 @@ def get_strategy_intraday_history(api, contract, asset='stock', wait=False, copy
             with entry['mutex']:
                 if entry['data'] is None:
                     entry['data'] = seeded
+            if asset == 'stock' and phase == 'formed' and seeded is not None and not seeded.empty:
+                with state['lock']:
+                    warm_key = (key[0], asset, key[2], 'opening')
+                    warm_entry = histories.get(warm_key)
+                    if warm_entry is not None and warm_entry['future'].done():
+                        histories.pop(warm_key, None)
         except BaseException as exc:
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
@@ -27032,6 +27166,7 @@ def render_futures_strategy_room():
             futures_editor_key = (
                 f"futures_strategy_editor_{st.session_state.futures_strategy_editor_revision}_{table_signature}"
             )
+            _prune_session_keys_with_prefix("futures_strategy_editor_", futures_editor_key)
             editor_display = display_rows[futures_display_columns].copy()
             editor_display['收盤價'] = editor_display['收盤價'].apply(fmt_price)
             editor_display['漲跌幅'] = editor_display['漲跌幅'].apply(_signed_percent)
@@ -27082,10 +27217,12 @@ def render_futures_strategy_room():
                 f"{row['期貨代碼']} {row['契約月份']}｜{row['名稱']}": str(row['契約鍵'])
                 for _, row in universe[universe['契約鍵'].isin(st.session_state.futures_strategy_ignored)].iterrows()
             }
+            futures_ignored_key = f"manage_futures_ignored_{abs(hash(tuple(sorted(st.session_state.futures_strategy_ignored))))}"
+            _prune_session_keys_with_prefix("manage_futures_ignored_", futures_ignored_key)
             selected_ignored = st.multiselect(
                 "取消勾選即可恢復原成交量排序位置", list(ignored_options),
                 default=list(ignored_options),
-                key=f"manage_futures_ignored_{abs(hash(tuple(sorted(st.session_state.futures_strategy_ignored))))}"
+                key=futures_ignored_key
             )
             current_ignored = {ignored_options[label] for label in selected_ignored}
             if current_ignored != st.session_state.futures_strategy_ignored:
@@ -27295,7 +27432,7 @@ def postclose_futures_seed_rows(saved):
     return rows[~rows['契約鍵'].astype(str).isin(saved.get('ignored', []))].copy()
 
 
-@st.cache_data(ttl=86400, max_entries=256, show_spinner=False)
+@st.cache_data(ttl=14400, max_entries=128, show_spinner=False)
 def fetch_postclose_stock_row(code, name, target_text):
     # No login, snapshots or intraday subscription is needed for daily analysis.
     row = fetch_stock_data_raw(code, name, include_live_quote=False, strategy_target_date=target_text)
@@ -29260,6 +29397,7 @@ if tab1.open and stock_strategy_tab.open:
                 stock_editor_key = (
                     f"main_editor_{st.session_state.stock_strategy_editor_revision}_{stock_table_signature}"
                 )
+                _prune_session_keys_with_prefix("main_editor_", stock_editor_key)
                 st.session_state.stock_main_visible_codes = df_display['代號'].astype(str).tolist()
                 if stock_auto_enabled and st.session_state.stock_main_visible_codes != codes:
                     background_intraday_rows('stock', st.session_state.stock_data,
@@ -29972,1134 +30110,1137 @@ with tab2:
             render_trading_cost_settings()
 
     with tab2_1:
-        c1, c2, c5 = st.columns(3)
-        with c1:
-            calc_price = st.number_input("基準價格", min_value=0.01, value=max(0.01, float(st.session_state.calc_base_price)), step=0.01, format="%.12g", key="input_base_price")
-            if calc_price != st.session_state.calc_base_price:
-                st.session_state.calc_base_price = calc_price
-                st.session_state.calc_view_price = apply_tick_rules(calc_price)
-        with c2: shares = st.number_input("股數", min_value=1, value=trading_costs['stock_shares'], step=1000, key='daytrade_shares')
-        discount = trading_costs['stock_discount']
-        min_fee = trading_costs['stock_min_fee']
-        with c5: tick_count = st.number_input("顯示檔數 (檔)", value=10, min_value=1, max_value=50, step=1)
-        direction = st.radio("交易方向", ["當沖多 (先買後賣)", "當沖空 (先賣後買)"], horizontal=True)
+        if tab2.open and tab2_1.open:
+            c1, c2, c5 = st.columns(3)
+            with c1:
+                calc_price = st.number_input("基準價格", min_value=0.01, value=max(0.01, float(st.session_state.calc_base_price)), step=0.01, format="%.12g", key="input_base_price")
+                if calc_price != st.session_state.calc_base_price:
+                    st.session_state.calc_base_price = calc_price
+                    st.session_state.calc_view_price = apply_tick_rules(calc_price)
+            with c2: shares = st.number_input("股數", min_value=1, value=trading_costs['stock_shares'], step=1000, key='daytrade_shares')
+            discount = trading_costs['stock_discount']
+            min_fee = trading_costs['stock_min_fee']
+            with c5: tick_count = st.number_input("顯示檔數 (檔)", value=10, min_value=1, max_value=50, step=1)
+            direction = st.radio("交易方向", ["當沖多 (先買後賣)", "當沖空 (先賣後買)"], horizontal=True)
 
-        stop_col1, stop_col2, _ = st.columns([1, 1, 3])
-        with stop_col1:
-            day_stop_loss_percent = st.number_input(
-                "停損幅度 (%)", value=5.0, min_value=0.0, max_value=100.0,
-                step=0.5, format="%.12g", key="day_stop_loss_percent"
-            )
-        with stop_col2:
-            day_is_long = direction.startswith("當沖多")
-            day_stop_price = calculate_stop_loss_price(calc_price, day_stop_loss_percent, day_is_long)
-            day_stop_delta = -day_stop_loss_percent if day_is_long else day_stop_loss_percent
-            st.metric(
-                "停損價", fmt_price(day_stop_price), f"{day_stop_delta:+g}%",
-                delta_color="inverse",
-            )
-        
-        # --- 新增：目標價快速試算區 ---
-        st.markdown("##### 🎯 目標價快速試算")
-        col_t1, col_t2 = st.columns([1, 4])
-        with col_t1:
-            # 將 value 設為 None 並加入 placeholder，實現預設為空值
-            target_p = st.number_input("輸入目標價", min_value=0.01, value=None, step=0.5, format="%.12g", key="input_target_price", placeholder="請輸入...")
-        with col_t2:
-            fee_rate = 0.001425; tax_rate = 0.0015
-            base_p = st.session_state.calc_base_price
-            is_long = "多" in direction
-            
-            # 加入防呆判斷：只有當使用者輸入數字時才進行計算
-            if target_p is not None:
-                if is_long:
-                    t_buy = base_p; t_sell = target_p
-                    t_buy_fee = max(min_fee, math.floor(t_buy * shares * fee_rate * (discount/10)))
-                    t_sell_fee = max(min_fee, math.floor(t_sell * shares * fee_rate * (discount/10)))
-                    t_tax = math.floor(t_sell * shares * tax_rate)
-                    t_cost = (t_buy * shares) + t_buy_fee
-                    t_income = (t_sell * shares) - t_sell_fee - t_tax
-                    t_profit = t_income - t_cost
-                    t_total_fee = t_buy_fee + t_sell_fee
-                else:
-                    t_sell = base_p; t_buy = target_p
-                    t_sell_fee = max(min_fee, math.floor(t_sell * shares * fee_rate * (discount/10)))
-                    t_buy_fee = max(min_fee, math.floor(t_buy * shares * fee_rate * (discount/10)))
-                    t_tax = math.floor(t_sell * shares * tax_rate)
-                    t_income = (t_sell * shares) - t_sell_fee - t_tax
-                    t_cost = (t_buy * shares) + t_buy_fee
-                    t_profit = t_income - t_cost
-                    t_total_fee = t_buy_fee + t_sell_fee
-                
-                t_roi = (t_profit / (base_p * shares) * 100) if (base_p * shares) != 0 else 0
-                
-                t_color = "#ff4b4b" if t_profit > 0 else ("#00e676" if t_profit < 0 else "white")
-                diff_val = target_p - base_p
-                diff_color = "#ff4b4b" if diff_val > 0 else ("#00e676" if diff_val < 0 else "white")
-                
-                html_str = f"""
-                <div style="font-size: 16px; display: flex; flex-wrap: wrap; gap: 15px; padding: 10px; background-color: rgba(255,255,255,0.05); border-radius: 8px; margin-top: 28px;">
-                    <div>預估損益: <span style="color: {t_color}; font-weight: bold;">{int(t_profit):,} ({_format_compact_number(t_roi, 2, signed=True)}%)</span></div>
-                    <div>手續費總和: <span style="color: #cccccc;">{int(t_total_fee):,}</span></div>
-                    <div>交易稅: <span style="color: #cccccc;">{int(t_tax):,}</span></div>
-                    <div>價差: <span style="color: {diff_color}; font-weight: bold;">{_format_compact_number(diff_val, 2, signed=True)}</span></div>
-                </div>
-                """
-            else:
-                # 空值時的預設顯示狀態
-                html_str = f"""
-                <div style="font-size: 16px; display: flex; flex-wrap: wrap; gap: 15px; padding: 10px; background-color: rgba(255,255,255,0.05); border-radius: 8px; margin-top: 28px;">
-                    <div>預估損益: <span style="color: white; font-weight: bold;">0 (+0.00%)</span></div>
-                    <div>手續費總和: <span style="color: #cccccc;">0</span></div>
-                    <div>交易稅: <span style="color: #cccccc;">0</span></div>
-                    <div>價差: <span style="color: white; font-weight: bold;">+0.00</span></div>
-                </div>
-                """
-                
-            st.markdown(html_str, unsafe_allow_html=True)
-        st.markdown("---")
-        target_tick_price = apply_tick_rules(target_p) if target_p is not None else None
-        previous_target = st.session_state.get('_daytrade_table_target')
-        if target_tick_price is not None and (
-            previous_target is None
-            or not math.isclose(float(previous_target), float(target_tick_price))
-        ):
-            st.session_state.calc_view_price = target_tick_price
-        st.session_state['_daytrade_table_target'] = target_tick_price
-        
-        limit_up, limit_down = calculate_limits(st.session_state.calc_base_price)
-        b1, b2, _ = st.columns([1, 1, 6])
-        with b1:
-            if st.button("🔽 向下", width='stretch'):
-                if 'calc_view_price' not in st.session_state: st.session_state.calc_view_price = st.session_state.calc_base_price
-                st.session_state.calc_view_price = move_tick(st.session_state.calc_view_price, -tick_count)
-                st.rerun()
-        with b2:
-            if st.button("🔼 向上", width='stretch'):
-                if 'calc_view_price' not in st.session_state: st.session_state.calc_view_price = st.session_state.calc_base_price
-                st.session_state.calc_view_price = move_tick(st.session_state.calc_view_price, tick_count)
-                st.rerun()
-        
-        ticks_range = range(tick_count, -(tick_count + 1), -1)
-        calc_data = []
-        base_p = st.session_state.calc_base_price
-        if 'calc_view_price' not in st.session_state: st.session_state.calc_view_price = base_p
-        view_p = st.session_state.calc_view_price
-        is_long = "多" in direction
-        fee_rate = 0.001425; tax_rate = 0.0015 
-        
-        for i in ticks_range:
-            p = move_tick(view_p, i)
-            
-            if is_long:
-                buy_price = base_p; sell_price = p
-                buy_fee = max(min_fee, math.floor(buy_price * shares * fee_rate * (discount/10)))
-                sell_fee = max(min_fee, math.floor(sell_price * shares * fee_rate * (discount/10)))
-                tax = math.floor(sell_price * shares * tax_rate)
-                cost = (buy_price * shares) + buy_fee
-                income = (sell_price * shares) - sell_fee - tax
-                profit = income - cost
-                total_fee = buy_fee + sell_fee
-            else: 
-                sell_price = base_p; buy_price = p
-                sell_fee = max(min_fee, math.floor(sell_price * shares * fee_rate * (discount/10)))
-                buy_fee = max(min_fee, math.floor(buy_price * shares * fee_rate * (discount/10)))
-                tax = math.floor(sell_price * shares * tax_rate)
-                income = (sell_price * shares) - sell_fee - tax
-                cost = (buy_price * shares) + buy_fee
-                profit = income - cost
-                total_fee = buy_fee + sell_fee
-            roi = 0
-            if (base_p * shares) != 0: roi = (profit / (base_p * shares)) * 100
-            diff = p - base_p
-            diff_str = f"{diff:+.2f}".rstrip('0').rstrip('.') if diff != 0 else "0"
-            if diff > 0 and not diff_str.startswith('+'): diff_str = "+" + diff_str
-            
-            note_type = ""
-            if abs(p - limit_up) < 0.001: note_type = "up"
-            elif abs(p - limit_down) < 0.001: note_type = "down"
-            is_base = (abs(p - base_p) < 0.001)
-            is_target = target_tick_price is not None and abs(p - target_tick_price) < 0.001
-            
-            calc_data.append({
-                "成交價": fmt_price(p), "漲跌": diff_str, "預估損益": int(profit), "報酬率%": f"{_format_compact_number(roi, 2, signed=True)}%",
-                "手續費": int(total_fee), "交易稅": int(tax), "_profit": profit, "_note_type": note_type,
-                "_is_base": is_base, "_is_target": is_target
-            })
-            
-        df_calc = pd.DataFrame(calc_data)
-        
-        def style_calc_row(row):
-            is_base = row['_is_base']
-            is_target = row['_is_target']
-            prof = row['_profit']
-            
-            if is_base: return ['background-color: #ffffcc; color: black; font-weight: bold; border: 2px solid #ffd700;'] * len(row)
-            if is_target: return ['background-color: #123b52; color: #40c4ff; font-weight: bold; border: 2px solid #40c4ff;'] * len(row)
-            if prof > 0: return ['color: #ff4b4b; font-weight: bold'] * len(row) 
-            if prof < 0: return ['color: #00cc00; font-weight: bold'] * len(row) 
-            return ['color: gray'] * len(row)
-
-        if not df_calc.empty:
-            table_height = (len(df_calc) + 1) * 35
-            st.dataframe(
-                df_calc.style.apply(style_calc_row, axis=1), 
-                width=425, 
-                hide_index=True, 
-                height=table_height,
-                column_config={"_profit": None, "_note_type": None, "_is_base": None, "_is_target": None}
-            )
-
-    with tab2_2:
-        c2_1, c2_2, c2_5 = st.columns(3)
-        with c2_1:
-            swing_calc_price = st.number_input("基準價格", min_value=0.01, value=None, step=0.5, format="%.12g", key="input_swing_base_price", placeholder="請輸入...")
-        with c2_2: swing_shares = st.number_input("股數", min_value=1, value=trading_costs['stock_shares'], step=1000, key="swing_shares")
-        swing_discount = trading_costs['stock_discount']
-        swing_min_fee = trading_costs['stock_min_fee']
-        with c2_5: swing_tick_count = st.number_input("顯示檔數 (檔)", value=10, min_value=1, max_value=50, step=1, key="swing_tick_count")
-        
-        def sync_swing_credit_defaults():
-            selected_type = st.session_state.get('swing_type', '個股')
-            if selected_type == '融資(多)':
-                st.session_state.margin_ratio = 60.0
-                st.session_state.annual_rate = 6.25
-                st.session_state.short_fee_rate = 0.0
-            elif selected_type == '融券(空)':
-                st.session_state.margin_ratio = 90.0
-                st.session_state.annual_rate = 0.2
-                st.session_state.short_fee_rate = 8.0
-            else:
-                st.session_state.margin_ratio = 0.0
-                st.session_state.annual_rate = 0.0
-                st.session_state.short_fee_rate = 0.0
-
-        c2_type, c2_margin, c2_rate, c2_days, c2_fee_rate = st.columns(5)
-        with c2_type:
-            swing_type = st.selectbox(
-                "交易選項", ["個股", "融資(多)", "融券(空)"], key="swing_type",
-                on_change=sync_swing_credit_defaults,
-            )
-        if any(key not in st.session_state for key in ('margin_ratio', 'annual_rate', 'short_fee_rate')):
-            saved_credit_values = {key: st.session_state[key] for key in ('margin_ratio', 'annual_rate', 'short_fee_rate')
-                                   if key in st.session_state}
-            sync_swing_credit_defaults()
-            st.session_state.update(saved_credit_values)
-        with c2_margin:
-            margin_ratio = st.number_input("融資/券成數(%)", min_value=0.0, max_value=100.0, step=10.0, key="margin_ratio")
-        with c2_rate:
-            annual_rate = st.number_input("年利率(%)", min_value=0.0, step=0.1, key="annual_rate")
-        with c2_days:
-            swing_date_range = st.date_input("選擇區間", value=(datetime.now(tz_tw).date(), datetime.now(tz_tw).date() + timedelta(days=1)), key="swing_date_range")
-            if isinstance(swing_date_range, tuple) and len(swing_date_range) == 2:
-                swing_days = (swing_date_range[1] - swing_date_range[0]).days
-                if swing_days < 1: swing_days = 1
-            else:
-                swing_days = 1
-            st.caption(f"總天數: {swing_days} 天")
-        with c2_fee_rate:
-            short_fee_rate = st.number_input("借券費率(‱)", min_value=0.0, step=1.0, key="short_fee_rate")
-
-        swing_stop_col1, swing_stop_col2, _ = st.columns([1, 1, 3])
-        with swing_stop_col1:
-            swing_stop_loss_percent = st.number_input(
-                "停損幅度 (%)", value=5.0, min_value=0.0, max_value=100.0,
-                step=0.5, format="%.12g", key="swing_stop_loss_percent"
-            )
-        with swing_stop_col2:
-            swing_is_long = swing_type != "融券(空)"
-            swing_stop_price = (
-                calculate_stop_loss_price(swing_calc_price, swing_stop_loss_percent, swing_is_long)
-                if swing_calc_price is not None else 0.0
-            )
-            swing_stop_delta = -swing_stop_loss_percent if swing_is_long else swing_stop_loss_percent
-            st.metric(
-                "停損價", fmt_price(swing_stop_price) if swing_calc_price is not None else "—",
-                f"{swing_stop_delta:+g}%", delta_color="inverse"
-            )
-
-        # --- 目標價快速試算區 ---
-        st.markdown("##### 🎯 目標價快速試算")
-        col_st1, col_st2 = st.columns([1, 4])
-        with col_st1:
-            swing_target_p = st.number_input("輸入目標價", min_value=0.01, value=None, step=0.5, format="%.12g", key="swing_target_price", placeholder="請輸入...")
-        with col_st2:
-            if swing_calc_price is not None and swing_target_p is not None:
-                s_base_p = swing_calc_price
-                s_fee_rate = 0.001425; s_tax_rate = 0.003
-                
-                t_buy_price = s_base_p if swing_type in ["個股", "融資(多)"] else swing_target_p
-                t_sell_price = swing_target_p if swing_type in ["個股", "融資(多)"] else s_base_p
-                
-                t_buy_fee = max(swing_min_fee, math.floor(t_buy_price * swing_shares * s_fee_rate * (swing_discount/10)))
-                t_sell_fee = max(swing_min_fee, math.floor(t_sell_price * swing_shares * s_fee_rate * (swing_discount/10)))
-                t_tax = math.floor(t_sell_price * swing_shares * s_tax_rate)
-                t_total_fee = t_buy_fee + t_sell_fee
-                
-                t_stock_value_buy = t_buy_price * swing_shares
-                t_stock_value_sell = t_sell_price * swing_shares
-                
-                t_profit = 0
-                t_interest = 0
-                t_borrow_fee = 0
-                t_roi = 0
-                t_maintenance_ratio = 0.0
-                t_call_price = 0.0
-                
-                if swing_type == "個股":
-                    t_cost = t_stock_value_buy + t_buy_fee
-                    t_income = t_stock_value_sell - t_sell_fee - t_tax
-                    t_profit = t_income - t_cost
-                    t_roi = (t_profit / t_cost * 100) if t_cost > 0 else 0
-                elif swing_type == "融資(多)":
-                    t_margin_loan = math.floor(t_stock_value_buy * (margin_ratio/100) / 1000) * 1000
-                    t_self_prepare = t_stock_value_buy - t_margin_loan + t_buy_fee
-                    t_interest = round(t_margin_loan * (annual_rate/100) * (swing_days/365))
-                    t_net_sell = t_stock_value_sell - t_sell_fee - t_tax - t_margin_loan - t_interest
-                    t_profit = t_net_sell - t_self_prepare
-                    t_maintenance_ratio = (t_stock_value_sell / t_margin_loan) * 100 if t_margin_loan > 0 else 0
-                    t_call_price = (t_margin_loan * 1.3) / swing_shares if t_margin_loan > 0 else 0
-                    t_roi = (t_profit / t_self_prepare * 100) if t_self_prepare > 0 else 0
-                elif swing_type == "融券(空)":
-                    t_margin_deposit = math.ceil(t_stock_value_sell * (margin_ratio/100) / 100) * 100
-                    t_borrow_fee = math.floor(t_stock_value_sell * (short_fee_rate/10000))
-                    t_sell_guaranty = t_stock_value_sell - t_sell_fee - t_tax - t_borrow_fee
-                    t_interest = round((t_margin_deposit + t_sell_guaranty) * (annual_rate/100) * (swing_days/365))
-                    t_buy_cost = t_stock_value_buy + t_buy_fee
-                    t_refund = t_margin_deposit + t_sell_guaranty + t_interest - t_buy_cost
-                    t_profit = t_refund - t_margin_deposit
-                    t_maintenance_ratio = ((t_margin_deposit + t_sell_guaranty) / t_stock_value_buy) * 100 if t_stock_value_buy > 0 else 0
-                    t_call_price = (t_margin_deposit + t_sell_guaranty) / (1.3 * swing_shares) if swing_shares > 0 else 0
-                    t_roi = (t_profit / t_margin_deposit * 100) if t_margin_deposit > 0 else 0
-
-                t_color = "#ff4b4b" if t_profit > 0 else ("#00e676" if t_profit < 0 else "white")
-                t_diff_val = swing_target_p - s_base_p
-                t_diff_color = "#ff4b4b" if t_diff_val > 0 else ("#00e676" if t_diff_val < 0 else "white")
-                
-                swing_html_str = (
-                    f"<div style='font-size: 16px; display: flex; flex-wrap: wrap; gap: 15px; padding: 10px; background-color: rgba(255,255,255,0.05); border-radius: 8px; margin-top: 28px;'>"
-                    f"<div>預估損益: <span style='color: {t_color}; font-weight: bold;'>{int(t_profit):,} ({_format_compact_number(t_roi, 2, signed=True)}%)</span></div>"
-                    f"<div>手續費總和: <span style='color: #cccccc;'>{int(t_total_fee):,}</span></div>"
-                    f"<div>交易稅: <span style='color: #cccccc;'>{int(t_tax):,}</span></div>"
+            stop_col1, stop_col2, _ = st.columns([1, 1, 3])
+            with stop_col1:
+                day_stop_loss_percent = st.number_input(
+                    "停損幅度 (%)", value=5.0, min_value=0.0, max_value=100.0,
+                    step=0.5, format="%.12g", key="day_stop_loss_percent"
                 )
-                if swing_type in ["融資(多)", "融券(空)"]:
-                    swing_html_str += f"<div>利息: <span style='color: #cccccc;'>{int(t_interest):,}</span></div>"
-                    maintenance_color = '#ff4b4b' if t_maintenance_ratio >= 166 else ('#ffd166' if t_maintenance_ratio >= 130 else '#00e676')
-                    swing_html_str += (
-                        f"<div>維持率: <span style='color: {maintenance_color}; font-weight: bold;'>"
-                        f"{_format_compact_number(t_maintenance_ratio, 1)}%</span></div>"
-                        f"<div>強制回補價: <span style='color: #ffd166; font-weight: bold;'>"
-                        f"{_format_compact_number(t_call_price, 2)}</span></div>"
-                    )
-                    if swing_type == "融券(空)":
-                        swing_html_str += f"<div>借券費: <span style='color: #cccccc;'>{int(t_borrow_fee):,}</span></div>"
-                swing_html_str += f"<div>價差: <span style='color: {t_diff_color}; font-weight: bold;'>{_format_compact_number(t_diff_val, 2, signed=True)}</span></div></div>"
-                st.markdown(swing_html_str, unsafe_allow_html=True)
-            else:
-                st.markdown(f"""
-                <div style="font-size: 16px; display: flex; flex-wrap: wrap; gap: 15px; padding: 10px; background-color: rgba(255,255,255,0.05); border-radius: 8px; margin-top: 28px;">
-                    <div>預估損益: <span style="color: white; font-weight: bold;">0 (+0.00%)</span></div>
-                    <div>手續費總和: <span style="color: #cccccc;">0</span></div>
-                    <div>交易稅: <span style="color: #cccccc;">0</span></div>
-                    <div>價差: <span style="color: white; font-weight: bold;">+0.00</span></div>
-                </div>
-                """, unsafe_allow_html=True)
-        st.markdown("---")
-        swing_target_tick_price = apply_tick_rules(swing_target_p) if swing_target_p is not None else None
-        previous_swing_target = st.session_state.get('_swing_table_target')
-        if swing_target_tick_price is not None and (
-            previous_swing_target is None
-            or not math.isclose(float(previous_swing_target), float(swing_target_tick_price))
-        ):
-            st.session_state.swing_view_price = swing_target_tick_price
-        st.session_state['_swing_table_target'] = swing_target_tick_price
-
-        if swing_calc_price is not None:
-            if swing_calc_price != st.session_state.get('swing_base_price', 0):
-                st.session_state.swing_base_price = swing_calc_price
-                st.session_state.swing_view_price = apply_tick_rules(swing_calc_price)
-
-            swing_limit_up, swing_limit_down = calculate_limits(st.session_state.swing_base_price)
-            sb1, sb2, _ = st.columns([1, 1, 6])
-            with sb1:
-                if st.button("🔽 向下", key="swing_btn_down", width='stretch'):
-                    if 'swing_view_price' not in st.session_state: st.session_state.swing_view_price = st.session_state.swing_base_price
-                    st.session_state.swing_view_price = move_tick(st.session_state.swing_view_price, -swing_tick_count)
-                    st.rerun()
-            with sb2:
-                if st.button("🔼 向上", key="swing_btn_up", width='stretch'):
-                    if 'swing_view_price' not in st.session_state: st.session_state.swing_view_price = st.session_state.swing_base_price
-                    st.session_state.swing_view_price = move_tick(st.session_state.swing_view_price, swing_tick_count)
-                    st.rerun()
-
-            swing_ticks_range = range(swing_tick_count, -(swing_tick_count + 1), -1)
-            swing_calc_data = []
-            s_base_p = st.session_state.swing_base_price
-            if 'swing_view_price' not in st.session_state: st.session_state.swing_view_price = s_base_p
-            s_view_p = st.session_state.swing_view_price
-            s_fee_rate = 0.001425; s_tax_rate = 0.003
+            with stop_col2:
+                day_is_long = direction.startswith("當沖多")
+                day_stop_price = calculate_stop_loss_price(calc_price, day_stop_loss_percent, day_is_long)
+                day_stop_delta = -day_stop_loss_percent if day_is_long else day_stop_loss_percent
+                st.metric(
+                    "停損價", fmt_price(day_stop_price), f"{day_stop_delta:+g}%",
+                    delta_color="inverse",
+                )
+        
+            # --- 新增：目標價快速試算區 ---
+            st.markdown("##### 🎯 目標價快速試算")
+            col_t1, col_t2 = st.columns([1, 4])
+            with col_t1:
+                # 將 value 設為 None 並加入 placeholder，實現預設為空值
+                target_p = st.number_input("輸入目標價", min_value=0.01, value=None, step=0.5, format="%.12g", key="input_target_price", placeholder="請輸入...")
+            with col_t2:
+                fee_rate = 0.001425; tax_rate = 0.0015
+                base_p = st.session_state.calc_base_price
+                is_long = "多" in direction
             
-            for i in swing_ticks_range:
-                p = move_tick(s_view_p, i)
+                # 加入防呆判斷：只有當使用者輸入數字時才進行計算
+                if target_p is not None:
+                    if is_long:
+                        t_buy = base_p; t_sell = target_p
+                        t_buy_fee = max(min_fee, math.floor(t_buy * shares * fee_rate * (discount/10)))
+                        t_sell_fee = max(min_fee, math.floor(t_sell * shares * fee_rate * (discount/10)))
+                        t_tax = math.floor(t_sell * shares * tax_rate)
+                        t_cost = (t_buy * shares) + t_buy_fee
+                        t_income = (t_sell * shares) - t_sell_fee - t_tax
+                        t_profit = t_income - t_cost
+                        t_total_fee = t_buy_fee + t_sell_fee
+                    else:
+                        t_sell = base_p; t_buy = target_p
+                        t_sell_fee = max(min_fee, math.floor(t_sell * shares * fee_rate * (discount/10)))
+                        t_buy_fee = max(min_fee, math.floor(t_buy * shares * fee_rate * (discount/10)))
+                        t_tax = math.floor(t_sell * shares * tax_rate)
+                        t_income = (t_sell * shares) - t_sell_fee - t_tax
+                        t_cost = (t_buy * shares) + t_buy_fee
+                        t_profit = t_income - t_cost
+                        t_total_fee = t_buy_fee + t_sell_fee
                 
-                buy_price = s_base_p if swing_type in ["個股", "融資(多)"] else p
-                sell_price = p if swing_type in ["個股", "融資(多)"] else s_base_p
+                    t_roi = (t_profit / (base_p * shares) * 100) if (base_p * shares) != 0 else 0
                 
-                buy_fee = max(swing_min_fee, math.floor(buy_price * swing_shares * s_fee_rate * (swing_discount/10)))
-                sell_fee = max(swing_min_fee, math.floor(sell_price * swing_shares * s_fee_rate * (swing_discount/10)))
-                tax = math.floor(sell_price * swing_shares * s_tax_rate)
-                total_fee = buy_fee + sell_fee
+                    t_color = "#ff4b4b" if t_profit > 0 else ("#00e676" if t_profit < 0 else "white")
+                    diff_val = target_p - base_p
+                    diff_color = "#ff4b4b" if diff_val > 0 else ("#00e676" if diff_val < 0 else "white")
                 
-                stock_value_buy = buy_price * swing_shares
-                stock_value_sell = sell_price * swing_shares
+                    html_str = f"""
+                    <div style="font-size: 16px; display: flex; flex-wrap: wrap; gap: 15px; padding: 10px; background-color: rgba(255,255,255,0.05); border-radius: 8px; margin-top: 28px;">
+                        <div>預估損益: <span style="color: {t_color}; font-weight: bold;">{int(t_profit):,} ({_format_compact_number(t_roi, 2, signed=True)}%)</span></div>
+                        <div>手續費總和: <span style="color: #cccccc;">{int(t_total_fee):,}</span></div>
+                        <div>交易稅: <span style="color: #cccccc;">{int(t_tax):,}</span></div>
+                        <div>價差: <span style="color: {diff_color}; font-weight: bold;">{_format_compact_number(diff_val, 2, signed=True)}</span></div>
+                    </div>
+                    """
+                else:
+                    # 空值時的預設顯示狀態
+                    html_str = f"""
+                    <div style="font-size: 16px; display: flex; flex-wrap: wrap; gap: 15px; padding: 10px; background-color: rgba(255,255,255,0.05); border-radius: 8px; margin-top: 28px;">
+                        <div>預估損益: <span style="color: white; font-weight: bold;">0 (+0.00%)</span></div>
+                        <div>手續費總和: <span style="color: #cccccc;">0</span></div>
+                        <div>交易稅: <span style="color: #cccccc;">0</span></div>
+                        <div>價差: <span style="color: white; font-weight: bold;">+0.00</span></div>
+                    </div>
+                    """
                 
-                profit = 0
-                interest = 0
-                borrow_fee = 0
-                maintenance_ratio = 0.0
-                call_price = 0.0
-                
-                if swing_type == "個股":
-                    cost = stock_value_buy + buy_fee
-                    income = stock_value_sell - sell_fee - tax
+                st.markdown(html_str, unsafe_allow_html=True)
+            st.markdown("---")
+            target_tick_price = apply_tick_rules(target_p) if target_p is not None else None
+            previous_target = st.session_state.get('_daytrade_table_target')
+            if target_tick_price is not None and (
+                previous_target is None
+                or not math.isclose(float(previous_target), float(target_tick_price))
+            ):
+                st.session_state.calc_view_price = target_tick_price
+            st.session_state['_daytrade_table_target'] = target_tick_price
+        
+            limit_up, limit_down = calculate_limits(st.session_state.calc_base_price)
+            b1, b2, _ = st.columns([1, 1, 6])
+            with b1:
+                if st.button("🔽 向下", width='stretch'):
+                    if 'calc_view_price' not in st.session_state: st.session_state.calc_view_price = st.session_state.calc_base_price
+                    st.session_state.calc_view_price = move_tick(st.session_state.calc_view_price, -tick_count)
+                    st.rerun()
+            with b2:
+                if st.button("🔼 向上", width='stretch'):
+                    if 'calc_view_price' not in st.session_state: st.session_state.calc_view_price = st.session_state.calc_base_price
+                    st.session_state.calc_view_price = move_tick(st.session_state.calc_view_price, tick_count)
+                    st.rerun()
+        
+            ticks_range = range(tick_count, -(tick_count + 1), -1)
+            calc_data = []
+            base_p = st.session_state.calc_base_price
+            if 'calc_view_price' not in st.session_state: st.session_state.calc_view_price = base_p
+            view_p = st.session_state.calc_view_price
+            is_long = "多" in direction
+            fee_rate = 0.001425; tax_rate = 0.0015 
+        
+            for i in ticks_range:
+                p = move_tick(view_p, i)
+            
+                if is_long:
+                    buy_price = base_p; sell_price = p
+                    buy_fee = max(min_fee, math.floor(buy_price * shares * fee_rate * (discount/10)))
+                    sell_fee = max(min_fee, math.floor(sell_price * shares * fee_rate * (discount/10)))
+                    tax = math.floor(sell_price * shares * tax_rate)
+                    cost = (buy_price * shares) + buy_fee
+                    income = (sell_price * shares) - sell_fee - tax
                     profit = income - cost
-                    roi = (profit / cost * 100) if cost > 0 else 0
-                elif swing_type == "融資(多)":
-                    margin_loan = math.floor(stock_value_buy * (margin_ratio/100) / 1000) * 1000
-                    self_prepare = stock_value_buy - margin_loan + buy_fee
-                    interest = round(margin_loan * (annual_rate/100) * (swing_days/365))
-                    net_sell = stock_value_sell - sell_fee - tax - margin_loan - interest
-                    profit = net_sell - self_prepare
-                    maintenance_ratio = (stock_value_sell / margin_loan) * 100 if margin_loan > 0 else 0
-                    call_price = (margin_loan * 1.3) / swing_shares if margin_loan > 0 else 0
-                    roi = (profit / self_prepare * 100) if self_prepare > 0 else 0
-                elif swing_type == "融券(空)":
-                    margin_deposit = math.ceil(stock_value_sell * (margin_ratio/100) / 100) * 100
-                    borrow_fee = math.floor(stock_value_sell * (short_fee_rate/10000))
-                    sell_guaranty = stock_value_sell - sell_fee - tax - borrow_fee
-                    interest = round((margin_deposit + sell_guaranty) * (annual_rate/100) * (swing_days/365))
-                    buy_cost = stock_value_buy + buy_fee
-                    refund = margin_deposit + sell_guaranty + interest - buy_cost
-                    profit = refund - margin_deposit
-                    maintenance_ratio = ((margin_deposit + sell_guaranty) / stock_value_buy) * 100 if stock_value_buy > 0 else 0
-                    call_price = (margin_deposit + sell_guaranty) / (1.3 * swing_shares) if swing_shares > 0 else 0
-                    roi = (profit / margin_deposit * 100) if margin_deposit > 0 else 0
-
-                diff = p - s_base_p
+                    total_fee = buy_fee + sell_fee
+                else: 
+                    sell_price = base_p; buy_price = p
+                    sell_fee = max(min_fee, math.floor(sell_price * shares * fee_rate * (discount/10)))
+                    buy_fee = max(min_fee, math.floor(buy_price * shares * fee_rate * (discount/10)))
+                    tax = math.floor(sell_price * shares * tax_rate)
+                    income = (sell_price * shares) - sell_fee - tax
+                    cost = (buy_price * shares) + buy_fee
+                    profit = income - cost
+                    total_fee = buy_fee + sell_fee
+                roi = 0
+                if (base_p * shares) != 0: roi = (profit / (base_p * shares)) * 100
+                diff = p - base_p
                 diff_str = f"{diff:+.2f}".rstrip('0').rstrip('.') if diff != 0 else "0"
                 if diff > 0 and not diff_str.startswith('+'): diff_str = "+" + diff_str
-                
-                is_base = (abs(p - s_base_p) < 0.001)
-                is_target = swing_target_tick_price is not None and abs(p - swing_target_tick_price) < 0.001
-                
-                row_data = {
-                    "成交價": fmt_price(p), "漲跌": diff_str, "預估損益": int(profit), "報酬率%": f"{_format_compact_number(roi, 2, signed=True)}%",
-                    "手續費": int(total_fee), "交易稅": int(tax)
-                }
-                if swing_type in ["融資(多)", "融券(空)"]:
-                    if swing_type == "融券(空)":
-                        row_data["借券費"] = int(borrow_fee)
-                    row_data["利息"] = int(interest)
-                    row_data["維持率%"] = f"{_format_compact_number(maintenance_ratio, 1)}%" if maintenance_ratio > 0 else "-"
-                    row_data["強制回補價"] = _format_compact_number(call_price, 2) if call_price > 0 else "-"
-                    
-                row_data["_profit"] = profit
-                row_data["_is_base"] = is_base
-                row_data["_is_target"] = is_target
-                if swing_type in ["融資(多)", "融券(空)"]:
-                    row_data["_call"] = True if maintenance_ratio > 0 and maintenance_ratio < 130 else False
-                else:
-                    row_data["_call"] = False
-
-                swing_calc_data.append(row_data)
-
-            df_swing_calc = pd.DataFrame(swing_calc_data)
             
-            def style_swing_row(row):
+                note_type = ""
+                if abs(p - limit_up) < 0.001: note_type = "up"
+                elif abs(p - limit_down) < 0.001: note_type = "down"
+                is_base = (abs(p - base_p) < 0.001)
+                is_target = target_tick_price is not None and abs(p - target_tick_price) < 0.001
+            
+                calc_data.append({
+                    "成交價": fmt_price(p), "漲跌": diff_str, "預估損益": int(profit), "報酬率%": f"{_format_compact_number(roi, 2, signed=True)}%",
+                    "手續費": int(total_fee), "交易稅": int(tax), "_profit": profit, "_note_type": note_type,
+                    "_is_base": is_base, "_is_target": is_target
+                })
+            
+            df_calc = pd.DataFrame(calc_data)
+        
+            def style_calc_row(row):
                 is_base = row['_is_base']
                 is_target = row['_is_target']
                 prof = row['_profit']
-                is_call = row['_call']
-                
+            
                 if is_base: return ['background-color: #ffffcc; color: black; font-weight: bold; border: 2px solid #ffd700;'] * len(row)
                 if is_target: return ['background-color: #123b52; color: #40c4ff; font-weight: bold; border: 2px solid #40c4ff;'] * len(row)
-                if is_call: return ['background-color: #ffcccc; color: #ff0000; font-weight: bold'] * len(row)
                 if prof > 0: return ['color: #ff4b4b; font-weight: bold'] * len(row) 
                 if prof < 0: return ['color: #00cc00; font-weight: bold'] * len(row) 
                 return ['color: gray'] * len(row)
 
-            if not df_swing_calc.empty:
-                swing_column_widths = {
-                    "成交價": 78, "漲跌": 66, "預估損益": 94, "報酬率%": 84,
-                    "手續費": 72, "交易稅": 72, "借券費": 72, "利息": 68,
-                    "維持率%": 84, "強制回補價": 104,
-                }
-                visible_swing_columns = [
-                    column for column in df_swing_calc.columns if not column.startswith('_')
-                ]
-                swing_table_width = sum(
-                    swing_column_widths.get(column, 84) for column in visible_swing_columns
-                ) + 6
+            if not df_calc.empty:
+                table_height = (len(df_calc) + 1) * 35
                 st.dataframe(
-                    df_swing_calc.style.apply(style_swing_row, axis=1), 
-                    width=swing_table_width,
+                    df_calc.style.apply(style_calc_row, axis=1), 
+                    width=425, 
                     hide_index=True, 
-                    height=(len(df_swing_calc) + 1) * 35,
-                    column_config={
-                        "成交價": st.column_config.TextColumn(width=78),
-                        "漲跌": st.column_config.TextColumn(width=66),
-                        "預估損益": st.column_config.NumberColumn(width=94),
-                        "報酬率%": st.column_config.TextColumn(width=84),
-                        "手續費": st.column_config.NumberColumn(width=72),
-                        "交易稅": st.column_config.NumberColumn(width=72),
-                        "借券費": st.column_config.NumberColumn(width=72),
-                        "利息": st.column_config.NumberColumn(width=68),
-                        "維持率%": st.column_config.TextColumn(width=84),
-                        "強制回補價": st.column_config.TextColumn(width=104),
-                        "_profit": None, "_is_base": None, "_is_target": None, "_call": None
-                    }
+                    height=table_height,
+                    column_config={"_profit": None, "_note_type": None, "_is_base": None, "_is_target": None}
                 )
+
+    with tab2_2:
+        if tab2.open and tab2_2.open:
+            c2_1, c2_2, c2_5 = st.columns(3)
+            with c2_1:
+                swing_calc_price = st.number_input("基準價格", min_value=0.01, value=None, step=0.5, format="%.12g", key="input_swing_base_price", placeholder="請輸入...")
+            with c2_2: swing_shares = st.number_input("股數", min_value=1, value=trading_costs['stock_shares'], step=1000, key="swing_shares")
+            swing_discount = trading_costs['stock_discount']
+            swing_min_fee = trading_costs['stock_min_fee']
+            with c2_5: swing_tick_count = st.number_input("顯示檔數 (檔)", value=10, min_value=1, max_value=50, step=1, key="swing_tick_count")
+        
+            def sync_swing_credit_defaults():
+                selected_type = st.session_state.get('swing_type', '個股')
+                if selected_type == '融資(多)':
+                    st.session_state.margin_ratio = 60.0
+                    st.session_state.annual_rate = 6.25
+                    st.session_state.short_fee_rate = 0.0
+                elif selected_type == '融券(空)':
+                    st.session_state.margin_ratio = 90.0
+                    st.session_state.annual_rate = 0.2
+                    st.session_state.short_fee_rate = 8.0
+                else:
+                    st.session_state.margin_ratio = 0.0
+                    st.session_state.annual_rate = 0.0
+                    st.session_state.short_fee_rate = 0.0
+
+            c2_type, c2_margin, c2_rate, c2_days, c2_fee_rate = st.columns(5)
+            with c2_type:
+                swing_type = st.selectbox(
+                    "交易選項", ["個股", "融資(多)", "融券(空)"], key="swing_type",
+                    on_change=sync_swing_credit_defaults,
+                )
+            if any(key not in st.session_state for key in ('margin_ratio', 'annual_rate', 'short_fee_rate')):
+                saved_credit_values = {key: st.session_state[key] for key in ('margin_ratio', 'annual_rate', 'short_fee_rate')
+                                       if key in st.session_state}
+                sync_swing_credit_defaults()
+                st.session_state.update(saved_credit_values)
+            with c2_margin:
+                margin_ratio = st.number_input("融資/券成數(%)", min_value=0.0, max_value=100.0, step=10.0, key="margin_ratio")
+            with c2_rate:
+                annual_rate = st.number_input("年利率(%)", min_value=0.0, step=0.1, key="annual_rate")
+            with c2_days:
+                swing_date_range = st.date_input("選擇區間", value=(datetime.now(tz_tw).date(), datetime.now(tz_tw).date() + timedelta(days=1)), key="swing_date_range")
+                if isinstance(swing_date_range, tuple) and len(swing_date_range) == 2:
+                    swing_days = (swing_date_range[1] - swing_date_range[0]).days
+                    if swing_days < 1: swing_days = 1
+                else:
+                    swing_days = 1
+                st.caption(f"總天數: {swing_days} 天")
+            with c2_fee_rate:
+                short_fee_rate = st.number_input("借券費率(‱)", min_value=0.0, step=1.0, key="short_fee_rate")
+
+            swing_stop_col1, swing_stop_col2, _ = st.columns([1, 1, 3])
+            with swing_stop_col1:
+                swing_stop_loss_percent = st.number_input(
+                    "停損幅度 (%)", value=5.0, min_value=0.0, max_value=100.0,
+                    step=0.5, format="%.12g", key="swing_stop_loss_percent"
+                )
+            with swing_stop_col2:
+                swing_is_long = swing_type != "融券(空)"
+                swing_stop_price = (
+                    calculate_stop_loss_price(swing_calc_price, swing_stop_loss_percent, swing_is_long)
+                    if swing_calc_price is not None else 0.0
+                )
+                swing_stop_delta = -swing_stop_loss_percent if swing_is_long else swing_stop_loss_percent
+                st.metric(
+                    "停損價", fmt_price(swing_stop_price) if swing_calc_price is not None else "—",
+                    f"{swing_stop_delta:+g}%", delta_color="inverse"
+                )
+
+            # --- 目標價快速試算區 ---
+            st.markdown("##### 🎯 目標價快速試算")
+            col_st1, col_st2 = st.columns([1, 4])
+            with col_st1:
+                swing_target_p = st.number_input("輸入目標價", min_value=0.01, value=None, step=0.5, format="%.12g", key="swing_target_price", placeholder="請輸入...")
+            with col_st2:
+                if swing_calc_price is not None and swing_target_p is not None:
+                    s_base_p = swing_calc_price
+                    s_fee_rate = 0.001425; s_tax_rate = 0.003
+                
+                    t_buy_price = s_base_p if swing_type in ["個股", "融資(多)"] else swing_target_p
+                    t_sell_price = swing_target_p if swing_type in ["個股", "融資(多)"] else s_base_p
+                
+                    t_buy_fee = max(swing_min_fee, math.floor(t_buy_price * swing_shares * s_fee_rate * (swing_discount/10)))
+                    t_sell_fee = max(swing_min_fee, math.floor(t_sell_price * swing_shares * s_fee_rate * (swing_discount/10)))
+                    t_tax = math.floor(t_sell_price * swing_shares * s_tax_rate)
+                    t_total_fee = t_buy_fee + t_sell_fee
+                
+                    t_stock_value_buy = t_buy_price * swing_shares
+                    t_stock_value_sell = t_sell_price * swing_shares
+                
+                    t_profit = 0
+                    t_interest = 0
+                    t_borrow_fee = 0
+                    t_roi = 0
+                    t_maintenance_ratio = 0.0
+                    t_call_price = 0.0
+                
+                    if swing_type == "個股":
+                        t_cost = t_stock_value_buy + t_buy_fee
+                        t_income = t_stock_value_sell - t_sell_fee - t_tax
+                        t_profit = t_income - t_cost
+                        t_roi = (t_profit / t_cost * 100) if t_cost > 0 else 0
+                    elif swing_type == "融資(多)":
+                        t_margin_loan = math.floor(t_stock_value_buy * (margin_ratio/100) / 1000) * 1000
+                        t_self_prepare = t_stock_value_buy - t_margin_loan + t_buy_fee
+                        t_interest = round(t_margin_loan * (annual_rate/100) * (swing_days/365))
+                        t_net_sell = t_stock_value_sell - t_sell_fee - t_tax - t_margin_loan - t_interest
+                        t_profit = t_net_sell - t_self_prepare
+                        t_maintenance_ratio = (t_stock_value_sell / t_margin_loan) * 100 if t_margin_loan > 0 else 0
+                        t_call_price = (t_margin_loan * 1.3) / swing_shares if t_margin_loan > 0 else 0
+                        t_roi = (t_profit / t_self_prepare * 100) if t_self_prepare > 0 else 0
+                    elif swing_type == "融券(空)":
+                        t_margin_deposit = math.ceil(t_stock_value_sell * (margin_ratio/100) / 100) * 100
+                        t_borrow_fee = math.floor(t_stock_value_sell * (short_fee_rate/10000))
+                        t_sell_guaranty = t_stock_value_sell - t_sell_fee - t_tax - t_borrow_fee
+                        t_interest = round((t_margin_deposit + t_sell_guaranty) * (annual_rate/100) * (swing_days/365))
+                        t_buy_cost = t_stock_value_buy + t_buy_fee
+                        t_refund = t_margin_deposit + t_sell_guaranty + t_interest - t_buy_cost
+                        t_profit = t_refund - t_margin_deposit
+                        t_maintenance_ratio = ((t_margin_deposit + t_sell_guaranty) / t_stock_value_buy) * 100 if t_stock_value_buy > 0 else 0
+                        t_call_price = (t_margin_deposit + t_sell_guaranty) / (1.3 * swing_shares) if swing_shares > 0 else 0
+                        t_roi = (t_profit / t_margin_deposit * 100) if t_margin_deposit > 0 else 0
+
+                    t_color = "#ff4b4b" if t_profit > 0 else ("#00e676" if t_profit < 0 else "white")
+                    t_diff_val = swing_target_p - s_base_p
+                    t_diff_color = "#ff4b4b" if t_diff_val > 0 else ("#00e676" if t_diff_val < 0 else "white")
+                
+                    swing_html_str = (
+                        f"<div style='font-size: 16px; display: flex; flex-wrap: wrap; gap: 15px; padding: 10px; background-color: rgba(255,255,255,0.05); border-radius: 8px; margin-top: 28px;'>"
+                        f"<div>預估損益: <span style='color: {t_color}; font-weight: bold;'>{int(t_profit):,} ({_format_compact_number(t_roi, 2, signed=True)}%)</span></div>"
+                        f"<div>手續費總和: <span style='color: #cccccc;'>{int(t_total_fee):,}</span></div>"
+                        f"<div>交易稅: <span style='color: #cccccc;'>{int(t_tax):,}</span></div>"
+                    )
+                    if swing_type in ["融資(多)", "融券(空)"]:
+                        swing_html_str += f"<div>利息: <span style='color: #cccccc;'>{int(t_interest):,}</span></div>"
+                        maintenance_color = '#ff4b4b' if t_maintenance_ratio >= 166 else ('#ffd166' if t_maintenance_ratio >= 130 else '#00e676')
+                        swing_html_str += (
+                            f"<div>維持率: <span style='color: {maintenance_color}; font-weight: bold;'>"
+                            f"{_format_compact_number(t_maintenance_ratio, 1)}%</span></div>"
+                            f"<div>強制回補價: <span style='color: #ffd166; font-weight: bold;'>"
+                            f"{_format_compact_number(t_call_price, 2)}</span></div>"
+                        )
+                        if swing_type == "融券(空)":
+                            swing_html_str += f"<div>借券費: <span style='color: #cccccc;'>{int(t_borrow_fee):,}</span></div>"
+                    swing_html_str += f"<div>價差: <span style='color: {t_diff_color}; font-weight: bold;'>{_format_compact_number(t_diff_val, 2, signed=True)}</span></div></div>"
+                    st.markdown(swing_html_str, unsafe_allow_html=True)
+                else:
+                    st.markdown(f"""
+                    <div style="font-size: 16px; display: flex; flex-wrap: wrap; gap: 15px; padding: 10px; background-color: rgba(255,255,255,0.05); border-radius: 8px; margin-top: 28px;">
+                        <div>預估損益: <span style="color: white; font-weight: bold;">0 (+0.00%)</span></div>
+                        <div>手續費總和: <span style="color: #cccccc;">0</span></div>
+                        <div>交易稅: <span style="color: #cccccc;">0</span></div>
+                        <div>價差: <span style="color: white; font-weight: bold;">+0.00</span></div>
+                    </div>
+                    """, unsafe_allow_html=True)
+            st.markdown("---")
+            swing_target_tick_price = apply_tick_rules(swing_target_p) if swing_target_p is not None else None
+            previous_swing_target = st.session_state.get('_swing_table_target')
+            if swing_target_tick_price is not None and (
+                previous_swing_target is None
+                or not math.isclose(float(previous_swing_target), float(swing_target_tick_price))
+            ):
+                st.session_state.swing_view_price = swing_target_tick_price
+            st.session_state['_swing_table_target'] = swing_target_tick_price
+
+            if swing_calc_price is not None:
+                if swing_calc_price != st.session_state.get('swing_base_price', 0):
+                    st.session_state.swing_base_price = swing_calc_price
+                    st.session_state.swing_view_price = apply_tick_rules(swing_calc_price)
+
+                swing_limit_up, swing_limit_down = calculate_limits(st.session_state.swing_base_price)
+                sb1, sb2, _ = st.columns([1, 1, 6])
+                with sb1:
+                    if st.button("🔽 向下", key="swing_btn_down", width='stretch'):
+                        if 'swing_view_price' not in st.session_state: st.session_state.swing_view_price = st.session_state.swing_base_price
+                        st.session_state.swing_view_price = move_tick(st.session_state.swing_view_price, -swing_tick_count)
+                        st.rerun()
+                with sb2:
+                    if st.button("🔼 向上", key="swing_btn_up", width='stretch'):
+                        if 'swing_view_price' not in st.session_state: st.session_state.swing_view_price = st.session_state.swing_base_price
+                        st.session_state.swing_view_price = move_tick(st.session_state.swing_view_price, swing_tick_count)
+                        st.rerun()
+
+                swing_ticks_range = range(swing_tick_count, -(swing_tick_count + 1), -1)
+                swing_calc_data = []
+                s_base_p = st.session_state.swing_base_price
+                if 'swing_view_price' not in st.session_state: st.session_state.swing_view_price = s_base_p
+                s_view_p = st.session_state.swing_view_price
+                s_fee_rate = 0.001425; s_tax_rate = 0.003
+            
+                for i in swing_ticks_range:
+                    p = move_tick(s_view_p, i)
+                
+                    buy_price = s_base_p if swing_type in ["個股", "融資(多)"] else p
+                    sell_price = p if swing_type in ["個股", "融資(多)"] else s_base_p
+                
+                    buy_fee = max(swing_min_fee, math.floor(buy_price * swing_shares * s_fee_rate * (swing_discount/10)))
+                    sell_fee = max(swing_min_fee, math.floor(sell_price * swing_shares * s_fee_rate * (swing_discount/10)))
+                    tax = math.floor(sell_price * swing_shares * s_tax_rate)
+                    total_fee = buy_fee + sell_fee
+                
+                    stock_value_buy = buy_price * swing_shares
+                    stock_value_sell = sell_price * swing_shares
+                
+                    profit = 0
+                    interest = 0
+                    borrow_fee = 0
+                    maintenance_ratio = 0.0
+                    call_price = 0.0
+                
+                    if swing_type == "個股":
+                        cost = stock_value_buy + buy_fee
+                        income = stock_value_sell - sell_fee - tax
+                        profit = income - cost
+                        roi = (profit / cost * 100) if cost > 0 else 0
+                    elif swing_type == "融資(多)":
+                        margin_loan = math.floor(stock_value_buy * (margin_ratio/100) / 1000) * 1000
+                        self_prepare = stock_value_buy - margin_loan + buy_fee
+                        interest = round(margin_loan * (annual_rate/100) * (swing_days/365))
+                        net_sell = stock_value_sell - sell_fee - tax - margin_loan - interest
+                        profit = net_sell - self_prepare
+                        maintenance_ratio = (stock_value_sell / margin_loan) * 100 if margin_loan > 0 else 0
+                        call_price = (margin_loan * 1.3) / swing_shares if margin_loan > 0 else 0
+                        roi = (profit / self_prepare * 100) if self_prepare > 0 else 0
+                    elif swing_type == "融券(空)":
+                        margin_deposit = math.ceil(stock_value_sell * (margin_ratio/100) / 100) * 100
+                        borrow_fee = math.floor(stock_value_sell * (short_fee_rate/10000))
+                        sell_guaranty = stock_value_sell - sell_fee - tax - borrow_fee
+                        interest = round((margin_deposit + sell_guaranty) * (annual_rate/100) * (swing_days/365))
+                        buy_cost = stock_value_buy + buy_fee
+                        refund = margin_deposit + sell_guaranty + interest - buy_cost
+                        profit = refund - margin_deposit
+                        maintenance_ratio = ((margin_deposit + sell_guaranty) / stock_value_buy) * 100 if stock_value_buy > 0 else 0
+                        call_price = (margin_deposit + sell_guaranty) / (1.3 * swing_shares) if swing_shares > 0 else 0
+                        roi = (profit / margin_deposit * 100) if margin_deposit > 0 else 0
+
+                    diff = p - s_base_p
+                    diff_str = f"{diff:+.2f}".rstrip('0').rstrip('.') if diff != 0 else "0"
+                    if diff > 0 and not diff_str.startswith('+'): diff_str = "+" + diff_str
+                
+                    is_base = (abs(p - s_base_p) < 0.001)
+                    is_target = swing_target_tick_price is not None and abs(p - swing_target_tick_price) < 0.001
+                
+                    row_data = {
+                        "成交價": fmt_price(p), "漲跌": diff_str, "預估損益": int(profit), "報酬率%": f"{_format_compact_number(roi, 2, signed=True)}%",
+                        "手續費": int(total_fee), "交易稅": int(tax)
+                    }
+                    if swing_type in ["融資(多)", "融券(空)"]:
+                        if swing_type == "融券(空)":
+                            row_data["借券費"] = int(borrow_fee)
+                        row_data["利息"] = int(interest)
+                        row_data["維持率%"] = f"{_format_compact_number(maintenance_ratio, 1)}%" if maintenance_ratio > 0 else "-"
+                        row_data["強制回補價"] = _format_compact_number(call_price, 2) if call_price > 0 else "-"
+                    
+                    row_data["_profit"] = profit
+                    row_data["_is_base"] = is_base
+                    row_data["_is_target"] = is_target
+                    if swing_type in ["融資(多)", "融券(空)"]:
+                        row_data["_call"] = True if maintenance_ratio > 0 and maintenance_ratio < 130 else False
+                    else:
+                        row_data["_call"] = False
+
+                    swing_calc_data.append(row_data)
+
+                df_swing_calc = pd.DataFrame(swing_calc_data)
+            
+                def style_swing_row(row):
+                    is_base = row['_is_base']
+                    is_target = row['_is_target']
+                    prof = row['_profit']
+                    is_call = row['_call']
+                
+                    if is_base: return ['background-color: #ffffcc; color: black; font-weight: bold; border: 2px solid #ffd700;'] * len(row)
+                    if is_target: return ['background-color: #123b52; color: #40c4ff; font-weight: bold; border: 2px solid #40c4ff;'] * len(row)
+                    if is_call: return ['background-color: #ffcccc; color: #ff0000; font-weight: bold'] * len(row)
+                    if prof > 0: return ['color: #ff4b4b; font-weight: bold'] * len(row) 
+                    if prof < 0: return ['color: #00cc00; font-weight: bold'] * len(row) 
+                    return ['color: gray'] * len(row)
+
+                if not df_swing_calc.empty:
+                    swing_column_widths = {
+                        "成交價": 78, "漲跌": 66, "預估損益": 94, "報酬率%": 84,
+                        "手續費": 72, "交易稅": 72, "借券費": 72, "利息": 68,
+                        "維持率%": 84, "強制回補價": 104,
+                    }
+                    visible_swing_columns = [
+                        column for column in df_swing_calc.columns if not column.startswith('_')
+                    ]
+                    swing_table_width = sum(
+                        swing_column_widths.get(column, 84) for column in visible_swing_columns
+                    ) + 6
+                    st.dataframe(
+                        df_swing_calc.style.apply(style_swing_row, axis=1), 
+                        width=swing_table_width,
+                        hide_index=True, 
+                        height=(len(df_swing_calc) + 1) * 35,
+                        column_config={
+                            "成交價": st.column_config.TextColumn(width=78),
+                            "漲跌": st.column_config.TextColumn(width=66),
+                            "預估損益": st.column_config.NumberColumn(width=94),
+                            "報酬率%": st.column_config.TextColumn(width=84),
+                            "手續費": st.column_config.NumberColumn(width=72),
+                            "交易稅": st.column_config.NumberColumn(width=72),
+                            "借券費": st.column_config.NumberColumn(width=72),
+                            "利息": st.column_config.NumberColumn(width=68),
+                            "維持率%": st.column_config.TextColumn(width=84),
+                            "強制回補價": st.column_config.TextColumn(width=104),
+                            "_profit": None, "_is_base": None, "_is_target": None, "_call": None
+                        }
+                    )
 
     with tab2_3:
         options_profit_active = bool(tab2.open and tab2_3.open)
-        st.markdown("""
-        <style>
-        .opt-card {
-            background-color: rgba(255, 255, 255, 0.05);
-            border-radius: 8px;
-            padding: 15px;
-            margin-bottom: 10px;
-            border: 1px solid rgba(255, 255, 255, 0.1);
-        }
-        .opt-label {
-            font-size: 13px;
-            color: #aaa;
-            margin-bottom: 5px;
-        }
-        .opt-value {
-            font-size: 18px;
-            font-weight: bold;
-        }
-        /* 做多與做空選擇文字的動態變色 */
-        div[role="radiogroup"] label:has(input[value="🔴 做多 ▲"]:checked) p {
-            color: #ff4b4b !important;
-            font-weight: bold !important;
-        }
-        div[role="radiogroup"] label:has(input[value="🟢 做空 ▼"]:checked) p {
-            color: #00e676 !important;
-            font-weight: bold !important;
-        }
-        .futures-expiry-reminder {
-            display: flex;
-            align-items: baseline;
-            flex-wrap: wrap;
-            gap: 10px;
-            padding: 8px 12px;
-            margin: 2px 0 12px;
-            background: rgba(255, 255, 255, 0.05);
-            border: 1px solid rgba(255, 255, 255, 0.12);
-            border-radius: 8px;
-        }
-        .futures-expiry-contract { font-size: 16px; font-weight: 700; color: #f5f5f5; }
-        .futures-expiry-date { font-size: 18px; font-weight: 600; color: #e6e6e6; }
-        .futures-expiry-countdown { font-size: 16px; color: #ffcc80; font-weight: 600; }
-        .futures-expiry-days { font-size: 22px; font-weight: 800; color: #ff9800; line-height: 1; }
-        </style>
-        """, unsafe_allow_html=True)
-
-        near_settlement_date = get_near_month_futures_settlement()
-        days_to_settlement = (near_settlement_date - datetime.now(pytz.timezone('Asia/Taipei')).date()).days
-        st.markdown(
-            f"<div class='futures-expiry-reminder'>"
-            f"<span class='futures-expiry-contract'>台指期近月結算</span>"
-            f"<span class='futures-expiry-date'>{near_settlement_date:%m/%d} 結算</span>"
-            f"<span class='futures-expiry-countdown'>⏱ 倒數 <span class='futures-expiry-days'>{days_to_settlement}</span> 日</span>"
-            f"</div>",
-            unsafe_allow_html=True
-        )
-
-        # ---------------- 回呼函數定義 ----------------
-        def sync_taifex_margin():
-            try:
-                url = 'https://openapi.taifex.com.tw/v1/IndexFuturesAndOptionsMargining'
-                headers = {
-                    'accept': 'application/json',
-                    'If-Modified-Since': 'Mon, 26 Jul 1997 05:00:00 GMT',
-                    'Cache-Control': 'no-cache',
-                    'Pragma': 'no-cache'
-                }
-                r = requests.get(url, headers=headers, timeout=5)
-                if r.status_code == 200:
-                    data = r.json()
-                    res = {}
-                    sync_date = ""
-                    for item in data:
-                        sym_api = item.get("Contract", "").strip()
-                        margin_api = item.get("InitialMargin", 0)
-                        if isinstance(margin_api, str): margin_api = float(margin_api.replace(',', ''))
-                        res[sym_api] = margin_api
-                        # 正規化: 無論 API 回傳中文名稱或英文代碼，統一存為英文代碼
-                        sym_clean = sym_api.replace(' ', '')
-                        if sym_clean in ["MXF", "TMF"] or "微型臺" in sym_clean or "微型台" in sym_clean:
-                            res["MXF"] = margin_api
-                            res["TMF"] = margin_api
-                        elif sym_clean == "MTX" or "小型臺指" in sym_clean or "小型台指" in sym_clean:
-                            res["MTX"] = margin_api
-                        elif sym_clean == "TX" or sym_clean in ["臺股期貨", "台股期貨", "臺指期貨", "台指期貨"]:
-                            res["TX"] = margin_api
-                        if not sync_date and "Date" in item:
-                            d_str = str(item["Date"])
-                            if len(d_str) == 8:
-                                sync_date = f"{d_str[:4]}/{d_str[4:6]}/{d_str[6:]}"
-                    
-                    st.session_state.taifex_margin_data = res
-                    if sync_date:
-                        st.session_state.taifex_sync_date = sync_date
-                    
-                    # 立即更新當前選擇的合約保證金數值
-                    opt_tx_type = st.session_state.get('opt_tx_type', '大台 (TX)')
-                    # 修正期交所 API 的合約代號 (大台 TX, 小台 MTX, 微台 TMF)
-                    sym = "TX" if "大台" in opt_tx_type else ("MTX" if "小台" in opt_tx_type else "MXF")
-                    if sym in res:
-                        st.session_state["margin_display_tx"] = f"{res[sym]:,.0f}"
-                    
-                    st.toast("已同步期交所最新保證金", icon="✅")
-            except Exception as e:
-                st.toast(f"取得期交所保證金失敗: {e}", icon="⚠️")
-
-        @st.cache_data(ttl=300, show_spinner=False)
-        def fetch_ssf_margin_info():
-            """透過期交所 OpenAPI 獲取個股期貨保證金比例與小型合約資訊"""
-            margin_map = {}
-            has_small_set = set()
-            sync_date = ""
-            group_level_map = {}   # 新增
-            maint_map = {}         # 新增
-            try:
-                url_pct = "https://openapi.taifex.com.tw/v1/SingleStockFuturesMargining"
-                r_pct = requests.get(url_pct, headers={'accept': 'application/json', 'If-Modified-Since': 'Mon, 26 Jul 1997 05:00:00 GMT'}, timeout=5)
-                if r_pct.status_code == 200:
-                    data = r_pct.json()
-                    stock_contracts = {}
-                    for item in data:
-                        code = str(item.get("UnderlyingSecurityCode", "")).strip()
-                        contract = str(item.get("Contract", "")).strip()
-                        m_val = str(item.get("InitialMarginRate", "0")).replace('%', '').strip()
-                        
-                        if code:
-                            if code not in stock_contracts:
-                                stock_contracts[code] = set()
-                            if contract:
-                                stock_contracts[code].add(contract)
-                            
-                            try: margin_map[code] = float(m_val)
-                            except Exception: pass
-                            maint_val = str(item.get("MaintenanceMarginRate", "0")).replace('%', '').strip()
-                            try: maint_map[code] = float(maint_val)
-                            except Exception: pass
-                            g_val = str(item.get("GroupLevel", "")).strip()
-                            if g_val: group_level_map[code] = g_val
-                        # 擷取更新日期
-                        if not sync_date and "Date" in item:
-                            d_str = str(item["Date"])
-                            if len(d_str) == 8:
-                                sync_date = f"{d_str[:4]}/{d_str[4:6]}/{d_str[6:]}"
-
-                    # 判斷是否含有小型股期 (若同一股號有多個合約代號，即代表有小型股期)
-                    for code, contracts in stock_contracts.items():
-                        if len(contracts) > 1:
-                            has_small_set.add(code)
-            except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
-                logger.warning("個股期貨保證金暫時無法取得：%s", type(exc).__name__)
-            return margin_map, maint_map, group_level_map, has_small_set, sync_date
-
-        def do_clear_opt():
-            for k in ['opt_entry_p', 'opt_exit_p', 'opt_sl_p', 'opt_manual_margin_tx', 'opt_manual_margin_opt', 'opt_rt_price', 'opt_ref_price']:
-                if k in st.session_state:
-                    st.session_state[k] = None
-            st.session_state['opt_sf_search'] = None
-            if 'opt_custom_margin' in st.session_state:
-                del st.session_state['opt_custom_margin']
-            st.session_state['opt_lots'] = trading_costs['futures_contracts']
-            st.session_state['opt_dir'] = "🔴 做多 ▲"
-            st.session_state['opt_margin_level'] = "級距一 | 13.5% (一般股票)"
-
-        def on_opt_tab_change():
-            do_clear_opt()
-            # 新增此行：確保切換商品類別(例如切換至台指期)時，自動觸發抓取預設合約的最新價格
-            st.session_state.opt_rt_trigger = True
-        
-        def on_f_contract_change():
-            st.session_state.opt_rt_trigger = True
-        # --------------------------------------------
-
-        if 'taifex_margin_data' not in st.session_state:
-            st.session_state.taifex_margin_data = {}
-            if options_profit_active:
-                sync_taifex_margin()
-        
-        # 確保期貨清單有被載入 (穩定來源)
-        if options_profit_active and (
-            'futures_list' not in st.session_state or not st.session_state.futures_list
-        ):
-            st.session_state.futures_list = fetch_futures_list()
-
-        # 取得 API 保證金與小型股期資料
         if options_profit_active:
-            ssf_margin_map, ssf_maint_map, ssf_group_level_map, has_small_set, ssf_sync_date = fetch_ssf_margin_info()
-        else:
-            ssf_margin_map, ssf_maint_map = {}, {}
-            ssf_group_level_map, has_small_set, ssf_sync_date = {}, set(), ''
+            st.markdown("""
+            <style>
+            .opt-card {
+                background-color: rgba(255, 255, 255, 0.05);
+                border-radius: 8px;
+                padding: 15px;
+                margin-bottom: 10px;
+                border: 1px solid rgba(255, 255, 255, 0.1);
+            }
+            .opt-label {
+                font-size: 13px;
+                color: #aaa;
+                margin-bottom: 5px;
+            }
+            .opt-value {
+                font-size: 18px;
+                font-weight: bold;
+            }
+            /* 做多與做空選擇文字的動態變色 */
+            div[role="radiogroup"] label:has(input[value="🔴 做多 ▲"]:checked) p {
+                color: #ff4b4b !important;
+                font-weight: bold !important;
+            }
+            div[role="radiogroup"] label:has(input[value="🟢 做空 ▼"]:checked) p {
+                color: #00e676 !important;
+                font-weight: bold !important;
+            }
+            .futures-expiry-reminder {
+                display: flex;
+                align-items: baseline;
+                flex-wrap: wrap;
+                gap: 10px;
+                padding: 8px 12px;
+                margin: 2px 0 12px;
+                background: rgba(255, 255, 255, 0.05);
+                border: 1px solid rgba(255, 255, 255, 0.12);
+                border-radius: 8px;
+            }
+            .futures-expiry-contract { font-size: 16px; font-weight: 700; color: #f5f5f5; }
+            .futures-expiry-date { font-size: 18px; font-weight: 600; color: #e6e6e6; }
+            .futures-expiry-countdown { font-size: 16px; color: #ffcc80; font-weight: 600; }
+            .futures-expiry-days { font-size: 22px; font-weight: 800; color: #ff9800; line-height: 1; }
+            </style>
+            """, unsafe_allow_html=True)
 
-        c_map_opt, _ = load_local_stock_names()
-        sf_opts = []
-        # 改回使用穩定的 futures_list 產生選單，避免 API 異常時選單空白
-        for code, status in st.session_state.futures_list.items():
-            name = c_map_opt.get(code, code)
-            sf_opts.append(f"{code} {name}期貨 (一般 x2000)")
-            # 結合網頁抓取的 "(小)" 標記與 API 回傳的 has_small_set 雙重確認
-            if "(小)" in status or code in has_small_set:
-                sf_opts.append(f"{code} 小型{name}期貨 (小型 x100)")
-        sf_opts = sorted(sf_opts)
-
-        col_left, col_right = st.columns([1.1, 1], gap="large")
-
-        with col_left:
-            st.markdown("###### ① 合約設定")
-            opt_main_tab = st.selectbox(
-                "合約類別", 
-                ["台指期", "個股期貨", "選擇權"], 
-                key="opt_main_tab",
-                on_change=on_opt_tab_change
+            near_settlement_date = get_near_month_futures_settlement()
+            days_to_settlement = (near_settlement_date - datetime.now(pytz.timezone('Asia/Taipei')).date()).days
+            st.markdown(
+                f"<div class='futures-expiry-reminder'>"
+                f"<span class='futures-expiry-contract'>台指期近月結算</span>"
+                f"<span class='futures-expiry-date'>{near_settlement_date:%m/%d} 結算</span>"
+                f"<span class='futures-expiry-countdown'>⏱ 倒數 <span class='futures-expiry-days'>{days_to_settlement}</span> 日</span>"
+                f"</div>",
+                unsafe_allow_html=True
             )
 
-            if opt_main_tab == "台指期":
-                opt_tx_type = st.radio("合約規格", ["大台 (TX)", "小台 (MTX)", "微台 (TMF)"], horizontal=True, key="opt_tx_type", on_change=on_f_contract_change)
-                mult = 200 if "大台" in opt_tx_type else (50 if "小台" in opt_tx_type else 10)
-                tax_rate = 0.00002
-            elif opt_main_tab == "個股期貨":
-                # 1. 搜尋股期輸入股號只要出現對應的股期就好
-                opt_sf_input = st.text_input("搜尋股期 (輸入代號或名稱)", placeholder="例如: 2330", key="opt_sf_input")
-                filtered_sf_opts = [opt for opt in sf_opts if opt_sf_input in opt] if opt_sf_input else sf_opts
-                
-                search_stock_futures = st.selectbox(
-                    "選擇對應股期", 
-                    options=filtered_sf_opts, 
-                    index=0 if filtered_sf_opts else None,
-                    key="opt_sf_search",
-                    on_change=on_f_contract_change
-                )
-                is_small = search_stock_futures is not None and "小型" in search_stock_futures
-                opt_sub_type = st.radio("合約規格", ["一般 (x2000)", "小型 (x100)"], horizontal=True, index=1 if is_small else 0, on_change=on_f_contract_change)
-                mult = 100 if "小型" in opt_sub_type else 2000
-                tax_rate = 0.00002
-            else:
-                st.markdown("<div style='margin-bottom: 10px; font-size: 14px;'>合約規格：選擇權 (x50)</div>", unsafe_allow_html=True)
-                option_expiry = st.selectbox('到期別', ['月選', '週五選', '週三選'], key='opt_fee_expiry')
-                mult = 50
-                tax_rate = 0.001
-
-            opt_dir = st.radio("部位方向", ["🔴 做多 ▲", "🟢 做空 ▼"], horizontal=True, key="opt_dir")
-            opt_lots = st.number_input("口數", min_value=1, value=trading_costs['futures_contracts'], step=1, key="opt_lots")
-
-           # 新增：當最新成交價為空（例如剛切換到期權交易室），自動觸發獲取預設的台指期大台價格
-            if st.session_state.get('opt_rt_price') is None:
-                st.session_state.opt_rt_trigger = True
-
-            # --- 獲取最新即時價格邏輯 (支援夜盤) ---
-            if st.session_state.get('opt_rt_trigger', False):
-                st.session_state.opt_rt_trigger = False
-                rt_p, ref_p = None, None
+            # ---------------- 回呼函數定義 ----------------
+            def sync_taifex_margin():
                 try:
-                    sj_logged = st.session_state.get('sj_logged_in', False)
-                    sj_api = st.session_state.get('sj_api', None)
+                    url = 'https://openapi.taifex.com.tw/v1/IndexFuturesAndOptionsMargining'
+                    headers = {
+                        'accept': 'application/json',
+                        'If-Modified-Since': 'Mon, 26 Jul 1997 05:00:00 GMT',
+                        'Cache-Control': 'no-cache',
+                        'Pragma': 'no-cache'
+                    }
+                    r = requests.get(url, headers=headers, timeout=5)
+                    if r.status_code == 200:
+                        data = r.json()
+                        res = {}
+                        sync_date = ""
+                        for item in data:
+                            sym_api = item.get("Contract", "").strip()
+                            margin_api = item.get("InitialMargin", 0)
+                            if isinstance(margin_api, str): margin_api = float(margin_api.replace(',', ''))
+                            res[sym_api] = margin_api
+                            # 正規化: 無論 API 回傳中文名稱或英文代碼，統一存為英文代碼
+                            sym_clean = sym_api.replace(' ', '')
+                            if sym_clean in ["MXF", "TMF"] or "微型臺" in sym_clean or "微型台" in sym_clean:
+                                res["MXF"] = margin_api
+                                res["TMF"] = margin_api
+                            elif sym_clean == "MTX" or "小型臺指" in sym_clean or "小型台指" in sym_clean:
+                                res["MTX"] = margin_api
+                            elif sym_clean == "TX" or sym_clean in ["臺股期貨", "台股期貨", "臺指期貨", "台指期貨"]:
+                                res["TX"] = margin_api
+                            if not sync_date and "Date" in item:
+                                d_str = str(item["Date"])
+                                if len(d_str) == 8:
+                                    sync_date = f"{d_str[:4]}/{d_str[4:6]}/{d_str[6:]}"
                     
-                    if opt_main_tab in ["台指期", "個股期貨"] and sj_logged and sj_api:
-                        contract = None
-                        
-                        tz_now = datetime.now(pytz.timezone('Asia/Taipei'))
-                        today_str = tz_now.strftime("%Y%m%d")
-                        now_time = tz_now.time()
-                        
-                        def is_valid_contract(c):
-                            code_str = getattr(c, 'code', '')
-                            if code_str.endswith('R1') or code_str.endswith('R2') or '/' in code_str:
-                                return False
-                                
-                            # 優先取得 delivery_date，若無則取 delivery_month，並清除斜線與破折號以利比對
-                            d_date = str(getattr(c, 'delivery_date', getattr(c, 'delivery_month', '999999')))
-                            d_date = d_date.replace('/', '').replace('-', '')
-                            
-                            # 若為 8 碼精確日期 (YYYYMMDD)
-                            if len(d_date) == 8:
-                                if d_date < today_str:
-                                    return False
-                                if d_date == today_str and now_time >= dt_time(13, 30):
-                                    return False
-                            # 若僅有 6 碼年月 (YYYYMM)
-                            elif len(d_date) == 6:
-                                today_ym = today_str[:6]
-                                if d_date < today_ym:
-                                    return False
-                                if d_date == today_ym:
-                                    settle_date = futures_expiry_date(d_date)
-                                    if settle_date is not None:
-                                        if tz_now.date() > settle_date:
-                                            return False
-                                        if tz_now.date() == settle_date and now_time >= dt_time(13, 30):
-                                            return False
-                            return True
+                        st.session_state.taifex_margin_data = res
+                        if sync_date:
+                            st.session_state.taifex_sync_date = sync_date
+                    
+                        # 立即更新當前選擇的合約保證金數值
+                        opt_tx_type = st.session_state.get('opt_tx_type', '大台 (TX)')
+                        # 修正期交所 API 的合約代號 (大台 TX, 小台 MTX, 微台 TMF)
+                        sym = "TX" if "大台" in opt_tx_type else ("MTX" if "小台" in opt_tx_type else "MXF")
+                        if sym in res:
+                            st.session_state["margin_display_tx"] = f"{res[sym]:,.0f}"
+                    
+                        st.toast("已同步期交所最新保證金", icon="✅")
+                except Exception as e:
+                    st.toast(f"取得期交所保證金失敗: {e}", icon="⚠️")
 
-                        if opt_main_tab == "台指期":
-                            try:
-                                if "大台" in opt_tx_type:
-                                    contracts = sj_api.Contracts.Futures.TXF
-                                elif "小台" in opt_tx_type:
-                                    contracts = sj_api.Contracts.Futures.MXF
-                                else:
-                                    contracts = sj_api.Contracts.Futures.TMF
-                                    
-                                valid_list = [c for c in contracts if is_valid_contract(c)]
-                                if valid_list:
-                                    contract = min(valid_list, key=lambda c: str(getattr(c, 'delivery_date', getattr(c, 'delivery_month', '999999'))).replace('/', '').replace('-', ''))
-                            except Exception: pass
-                        elif opt_main_tab == "個股期貨":
-                            code = search_stock_futures.split(" ")[0] if search_stock_futures else ""
+            @st.cache_data(ttl=300, max_entries=1, show_spinner=False)
+            def fetch_ssf_margin_info():
+                """透過期交所 OpenAPI 獲取個股期貨保證金比例與小型合約資訊"""
+                margin_map = {}
+                has_small_set = set()
+                sync_date = ""
+                group_level_map = {}   # 新增
+                maint_map = {}         # 新增
+                try:
+                    url_pct = "https://openapi.taifex.com.tw/v1/SingleStockFuturesMargining"
+                    r_pct = requests.get(url_pct, headers={'accept': 'application/json', 'If-Modified-Since': 'Mon, 26 Jul 1997 05:00:00 GMT'}, timeout=5)
+                    if r_pct.status_code == 200:
+                        data = r_pct.json()
+                        stock_contracts = {}
+                        for item in data:
+                            code = str(item.get("UnderlyingSecurityCode", "")).strip()
+                            contract = str(item.get("Contract", "")).strip()
+                            m_val = str(item.get("InitialMarginRate", "0")).replace('%', '').strip()
+                        
                             if code:
+                                if code not in stock_contracts:
+                                    stock_contracts[code] = set()
+                                if contract:
+                                    stock_contracts[code].add(contract)
+                            
+                                try: margin_map[code] = float(m_val)
+                                except Exception: pass
+                                maint_val = str(item.get("MaintenanceMarginRate", "0")).replace('%', '').strip()
+                                try: maint_map[code] = float(maint_val)
+                                except Exception: pass
+                                g_val = str(item.get("GroupLevel", "")).strip()
+                                if g_val: group_level_map[code] = g_val
+                            # 擷取更新日期
+                            if not sync_date and "Date" in item:
+                                d_str = str(item["Date"])
+                                if len(d_str) == 8:
+                                    sync_date = f"{d_str[:4]}/{d_str[4:6]}/{d_str[6:]}"
+
+                        # 判斷是否含有小型股期 (若同一股號有多個合約代號，即代表有小型股期)
+                        for code, contracts in stock_contracts.items():
+                            if len(contracts) > 1:
+                                has_small_set.add(code)
+                except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
+                    logger.warning("個股期貨保證金暫時無法取得：%s", type(exc).__name__)
+                return margin_map, maint_map, group_level_map, has_small_set, sync_date
+
+            def do_clear_opt():
+                for k in ['opt_entry_p', 'opt_exit_p', 'opt_sl_p', 'opt_manual_margin_tx', 'opt_manual_margin_opt', 'opt_rt_price', 'opt_ref_price']:
+                    if k in st.session_state:
+                        st.session_state[k] = None
+                st.session_state['opt_sf_search'] = None
+                if 'opt_custom_margin' in st.session_state:
+                    del st.session_state['opt_custom_margin']
+                st.session_state['opt_lots'] = trading_costs['futures_contracts']
+                st.session_state['opt_dir'] = "🔴 做多 ▲"
+                st.session_state['opt_margin_level'] = "級距一 | 13.5% (一般股票)"
+
+            def on_opt_tab_change():
+                do_clear_opt()
+                # 新增此行：確保切換商品類別(例如切換至台指期)時，自動觸發抓取預設合約的最新價格
+                st.session_state.opt_rt_trigger = True
+        
+            def on_f_contract_change():
+                st.session_state.opt_rt_trigger = True
+            # --------------------------------------------
+
+            if 'taifex_margin_data' not in st.session_state:
+                st.session_state.taifex_margin_data = {}
+                if options_profit_active:
+                    sync_taifex_margin()
+        
+            # 確保期貨清單有被載入 (穩定來源)
+            if options_profit_active and (
+                'futures_list' not in st.session_state or not st.session_state.futures_list
+            ):
+                st.session_state.futures_list = fetch_futures_list()
+
+            # 取得 API 保證金與小型股期資料
+            if options_profit_active:
+                ssf_margin_map, ssf_maint_map, ssf_group_level_map, has_small_set, ssf_sync_date = fetch_ssf_margin_info()
+            else:
+                ssf_margin_map, ssf_maint_map = {}, {}
+                ssf_group_level_map, has_small_set, ssf_sync_date = {}, set(), ''
+
+            c_map_opt, _ = load_local_stock_names()
+            sf_opts = []
+            # 改回使用穩定的 futures_list 產生選單，避免 API 異常時選單空白
+            for code, status in st.session_state.futures_list.items():
+                name = c_map_opt.get(code, code)
+                sf_opts.append(f"{code} {name}期貨 (一般 x2000)")
+                # 結合網頁抓取的 "(小)" 標記與 API 回傳的 has_small_set 雙重確認
+                if "(小)" in status or code in has_small_set:
+                    sf_opts.append(f"{code} 小型{name}期貨 (小型 x100)")
+            sf_opts = sorted(sf_opts)
+
+            col_left, col_right = st.columns([1.1, 1], gap="large")
+
+            with col_left:
+                st.markdown("###### ① 合約設定")
+                opt_main_tab = st.selectbox(
+                    "合約類別", 
+                    ["台指期", "個股期貨", "選擇權"], 
+                    key="opt_main_tab",
+                    on_change=on_opt_tab_change
+                )
+
+                if opt_main_tab == "台指期":
+                    opt_tx_type = st.radio("合約規格", ["大台 (TX)", "小台 (MTX)", "微台 (TMF)"], horizontal=True, key="opt_tx_type", on_change=on_f_contract_change)
+                    mult = 200 if "大台" in opt_tx_type else (50 if "小台" in opt_tx_type else 10)
+                    tax_rate = 0.00002
+                elif opt_main_tab == "個股期貨":
+                    # 1. 搜尋股期輸入股號只要出現對應的股期就好
+                    opt_sf_input = st.text_input("搜尋股期 (輸入代號或名稱)", placeholder="例如: 2330", key="opt_sf_input")
+                    filtered_sf_opts = [opt for opt in sf_opts if opt_sf_input in opt] if opt_sf_input else sf_opts
+                
+                    search_stock_futures = st.selectbox(
+                        "選擇對應股期", 
+                        options=filtered_sf_opts, 
+                        index=0 if filtered_sf_opts else None,
+                        key="opt_sf_search",
+                        on_change=on_f_contract_change
+                    )
+                    is_small = search_stock_futures is not None and "小型" in search_stock_futures
+                    opt_sub_type = st.radio("合約規格", ["一般 (x2000)", "小型 (x100)"], horizontal=True, index=1 if is_small else 0, on_change=on_f_contract_change)
+                    mult = 100 if "小型" in opt_sub_type else 2000
+                    tax_rate = 0.00002
+                else:
+                    st.markdown("<div style='margin-bottom: 10px; font-size: 14px;'>合約規格：選擇權 (x50)</div>", unsafe_allow_html=True)
+                    option_expiry = st.selectbox('到期別', ['月選', '週五選', '週三選'], key='opt_fee_expiry')
+                    mult = 50
+                    tax_rate = 0.001
+
+                opt_dir = st.radio("部位方向", ["🔴 做多 ▲", "🟢 做空 ▼"], horizontal=True, key="opt_dir")
+                opt_lots = st.number_input("口數", min_value=1, value=trading_costs['futures_contracts'], step=1, key="opt_lots")
+
+               # 新增：當最新成交價為空（例如剛切換到期權交易室），自動觸發獲取預設的台指期大台價格
+                if st.session_state.get('opt_rt_price') is None:
+                    st.session_state.opt_rt_trigger = True
+
+                # --- 獲取最新即時價格邏輯 (支援夜盤) ---
+                if st.session_state.get('opt_rt_trigger', False):
+                    st.session_state.opt_rt_trigger = False
+                    rt_p, ref_p = None, None
+                    try:
+                        sj_logged = st.session_state.get('sj_logged_in', False)
+                        sj_api = st.session_state.get('sj_api', None)
+                    
+                        if opt_main_tab in ["台指期", "個股期貨"] and sj_logged and sj_api:
+                            contract = None
+                        
+                            tz_now = datetime.now(pytz.timezone('Asia/Taipei'))
+                            today_str = tz_now.strftime("%Y%m%d")
+                            now_time = tz_now.time()
+                        
+                            def is_valid_contract(c):
+                                code_str = getattr(c, 'code', '')
+                                if code_str.endswith('R1') or code_str.endswith('R2') or '/' in code_str:
+                                    return False
+                                
+                                # 優先取得 delivery_date，若無則取 delivery_month，並清除斜線與破折號以利比對
+                                d_date = str(getattr(c, 'delivery_date', getattr(c, 'delivery_month', '999999')))
+                                d_date = d_date.replace('/', '').replace('-', '')
+                            
+                                # 若為 8 碼精確日期 (YYYYMMDD)
+                                if len(d_date) == 8:
+                                    if d_date < today_str:
+                                        return False
+                                    if d_date == today_str and now_time >= dt_time(13, 30):
+                                        return False
+                                # 若僅有 6 碼年月 (YYYYMM)
+                                elif len(d_date) == 6:
+                                    today_ym = today_str[:6]
+                                    if d_date < today_ym:
+                                        return False
+                                    if d_date == today_ym:
+                                        settle_date = futures_expiry_date(d_date)
+                                        if settle_date is not None:
+                                            if tz_now.date() > settle_date:
+                                                return False
+                                            if tz_now.date() == settle_date and now_time >= dt_time(13, 30):
+                                                return False
+                                return True
+
+                            if opt_main_tab == "台指期":
                                 try:
-                                    is_small = False
-                                    if 'opt_sub_type' in locals() and isinstance(opt_sub_type, str) and "小型" in opt_sub_type:
-                                        is_small = True
-                                    candidates = []
-                                    for category in sj_api.Contracts.Futures:
-                                        for c in category:
-                                            if str(getattr(c, 'underlying_code', '')) == str(code):
-                                                c_name = getattr(c, 'name', '')
-                                                if is_small and "小型" in c_name: candidates.append(c)
-                                                elif not is_small and "小型" not in c_name: candidates.append(c)
-                                    if not candidates:
+                                    if "大台" in opt_tx_type:
+                                        contracts = sj_api.Contracts.Futures.TXF
+                                    elif "小台" in opt_tx_type:
+                                        contracts = sj_api.Contracts.Futures.MXF
+                                    else:
+                                        contracts = sj_api.Contracts.Futures.TMF
+                                    
+                                    valid_list = [c for c in contracts if is_valid_contract(c)]
+                                    if valid_list:
+                                        contract = min(valid_list, key=lambda c: str(getattr(c, 'delivery_date', getattr(c, 'delivery_month', '999999'))).replace('/', '').replace('-', ''))
+                                except Exception: pass
+                            elif opt_main_tab == "個股期貨":
+                                code = search_stock_futures.split(" ")[0] if search_stock_futures else ""
+                                if code:
+                                    try:
+                                        is_small = False
+                                        if 'opt_sub_type' in locals() and isinstance(opt_sub_type, str) and "小型" in opt_sub_type:
+                                            is_small = True
+                                        candidates = []
                                         for category in sj_api.Contracts.Futures:
                                             for c in category:
-                                                if str(getattr(c, 'underlying_code', '')) == str(code): candidates.append(c)
-                                    if candidates:
-                                        valid_contracts = [c for c in candidates if is_valid_contract(c)]
-                                        if valid_contracts:
-                                            contract = min(valid_contracts, key=lambda c: str(getattr(c, 'delivery_date', getattr(c, 'delivery_month', '999999'))).replace('/', '').replace('-', ''))
-                                except Exception: pass
+                                                if str(getattr(c, 'underlying_code', '')) == str(code):
+                                                    c_name = getattr(c, 'name', '')
+                                                    if is_small and "小型" in c_name: candidates.append(c)
+                                                    elif not is_small and "小型" not in c_name: candidates.append(c)
+                                        if not candidates:
+                                            for category in sj_api.Contracts.Futures:
+                                                for c in category:
+                                                    if str(getattr(c, 'underlying_code', '')) == str(code): candidates.append(c)
+                                        if candidates:
+                                            valid_contracts = [c for c in candidates if is_valid_contract(c)]
+                                            if valid_contracts:
+                                                contract = min(valid_contracts, key=lambda c: str(getattr(c, 'delivery_date', getattr(c, 'delivery_month', '999999'))).replace('/', '').replace('-', ''))
+                                    except Exception: pass
 
-                        if contract:
-                            try:
-                                snap = get_stream_quotes(sj_api, [contract])
-                                if snap and len(snap) > 0:
-                                    s = snap[0]
-                                    rt_p = s.close if s.close > 0 else s.open
+                            if contract:
+                                try:
+                                    snap = get_stream_quotes(sj_api, [contract])
+                                    if snap and len(snap) > 0:
+                                        s = snap[0]
+                                        rt_p = s.close if s.close > 0 else s.open
                                     
-                                    # 修正：精準讀取永豐快照的 change_price 反推基準價
-                                    change_val = getattr(s, 'change_price', getattr(s, 'change', None))
-                                    if change_val is not None and rt_p > 0:
-                                        ref_p = rt_p - float(change_val)
-                                    else:
-                                        # 堅固備援：直接向 API 請求 K 棒，抓取當日 13:45 最後一筆收盤價
-                                        tz_tw_loc = pytz.timezone('Asia/Taipei')
-                                        now_loc = datetime.now(tz_tw_loc)
-                                        start_str = (now_loc - timedelta(days=5)).strftime("%Y-%m-%d")
-                                        end_str = now_loc.strftime("%Y-%m-%d")
+                                        # 修正：精準讀取永豐快照的 change_price 反推基準價
+                                        change_val = getattr(s, 'change_price', getattr(s, 'change', None))
+                                        if change_val is not None and rt_p > 0:
+                                            ref_p = rt_p - float(change_val)
+                                        else:
+                                            # 堅固備援：直接向 API 請求 K 棒，抓取當日 13:45 最後一筆收盤價
+                                            tz_tw_loc = pytz.timezone('Asia/Taipei')
+                                            now_loc = datetime.now(tz_tw_loc)
+                                            start_str = (now_loc - timedelta(days=5)).strftime("%Y-%m-%d")
+                                            end_str = now_loc.strftime("%Y-%m-%d")
                                         
-                                        try:
-                                            kbars = sj_api.kbars(contract, start=start_str, end=end_str)
-                                            if kbars and hasattr(kbars, 'ts') and len(kbars.ts) > 0:
-                                                df_k = pd.DataFrame({**kbars})
-                                                df_k['ts'] = pd.to_datetime(df_k['ts'])
-                                                if df_k['ts'].dt.tz is not None:
-                                                    df_k['ts'] = df_k['ts'].dt.tz_convert('Asia/Taipei').dt.tz_localize(None)
+                                            try:
+                                                kbars = sj_api.kbars(contract, start=start_str, end=end_str)
+                                                if kbars and hasattr(kbars, 'ts') and len(kbars.ts) > 0:
+                                                    df_k = pd.DataFrame({**kbars})
+                                                    df_k['ts'] = pd.to_datetime(df_k['ts'])
+                                                    if df_k['ts'].dt.tz is not None:
+                                                        df_k['ts'] = df_k['ts'].dt.tz_convert('Asia/Taipei').dt.tz_localize(None)
                                                 
-                                                day_mask = (df_k['ts'].dt.time >= dt_time(8, 45)) & (df_k['ts'].dt.time <= dt_time(13, 45))
-                                                df_day = df_k[day_mask]
-                                                if not df_day.empty:
-                                                    daily_closes = df_day.groupby(df_day['ts'].dt.date)['Close'].last()
-                                                    curr_d = now_loc.date()
+                                                    day_mask = (df_k['ts'].dt.time >= dt_time(8, 45)) & (df_k['ts'].dt.time <= dt_time(13, 45))
+                                                    df_day = df_k[day_mask]
+                                                    if not df_day.empty:
+                                                        daily_closes = df_day.groupby(df_day['ts'].dt.date)['Close'].last()
+                                                        curr_d = now_loc.date()
                                                     
-                                                    # 14:00 前 (含凌晨夜盤與上午日盤)：基準價為「前一交易日」的 13:45
-                                                    if now_loc.time() < dt_time(14, 0):
-                                                        past_closes = daily_closes[daily_closes.index < curr_d]
-                                                        if not past_closes.empty: ref_p = float(past_closes.iloc[-1])
-                                                    # 14:00 後 (下午夜盤開始)：基準價為「今日」的 13:45
-                                                    else:
-                                                        valid_closes = daily_closes[daily_closes.index <= curr_d]
-                                                        if not valid_closes.empty: ref_p = float(valid_closes.iloc[-1])
-                                        except Exception: pass
+                                                        # 14:00 前 (含凌晨夜盤與上午日盤)：基準價為「前一交易日」的 13:45
+                                                        if now_loc.time() < dt_time(14, 0):
+                                                            past_closes = daily_closes[daily_closes.index < curr_d]
+                                                            if not past_closes.empty: ref_p = float(past_closes.iloc[-1])
+                                                        # 14:00 後 (下午夜盤開始)：基準價為「今日」的 13:45
+                                                        else:
+                                                            valid_closes = daily_closes[daily_closes.index <= curr_d]
+                                                            if not valid_closes.empty: ref_p = float(valid_closes.iloc[-1])
+                                            except Exception: pass
                                         
-                                        # 若真的都抓不到，最後才回退至快取的參考價
-                                        if ref_p is None or ref_p == 0:
-                                            ref_p = getattr(contract, 'reference', 0)
+                                            # 若真的都抓不到，最後才回退至快取的參考價
+                                            if ref_p is None or ref_p == 0:
+                                                ref_p = getattr(contract, 'reference', 0)
                                             
-                                    # 防呆：若夜盤尚未有成交量，讓成交價顯示與基準價相同
-                                    if rt_p == 0 and ref_p is not None and ref_p > 0:
-                                        rt_p = ref_p
-                            except Exception: pass
-                except Exception: pass
+                                        # 防呆：若夜盤尚未有成交量，讓成交價顯示與基準價相同
+                                        if rt_p == 0 and ref_p is not None and ref_p > 0:
+                                            rt_p = ref_p
+                                except Exception: pass
+                    except Exception: pass
                 
-                st.session_state.opt_rt_price = rt_p
-                st.session_state.opt_ref_price = ref_p
-            # ------------------------------------
-
-            c_p1, c_p2 = st.columns(2)
-            with c_p1:
-                entry_p = st.number_input("進場價 (點)", min_value=0.0, value=None, format="%.12g", placeholder="輸入進場價", key="opt_entry_p")
-                
-                # --- 顯示最新成交價及重新整理按鈕 ---
-                if opt_main_tab in ["台指期", "個股期貨"]:
-                    # 修正：注入 CSS 實現 align-items: center 讓按鈕與文字垂直置中平行，並移除 margin 造成的落差
-                    st.markdown("""
-                    <style>
-                    div[data-testid="stHorizontalBlock"]:has(button[title="更新最新價格"]) {
-                        align-items: center !important;
-                    }
-                    div:has(> button[title="更新最新價格"]) button {
-                        min-height: 32px !important;
-                        font-size: 14px !important;
-                        padding: 0px 5px !important;
-                        margin: 0px !important;
-                    }
-                    </style>
-                    """, unsafe_allow_html=True)
-
-                    c_rt1, c_rt2 = st.columns([5, 1])
-                    with c_rt1:
-                        rt_p = st.session_state.get('opt_rt_price', None)
-                        ref_p = st.session_state.get('opt_ref_price', None)
-                        if rt_p is not None and ref_p is not None:
-                            color = "#ff4b4b" if rt_p > ref_p else ("#00e676" if rt_p < ref_p else "white")
-                            diff = rt_p - ref_p
-                            sign = "+" if diff > 0 else ""
-                            # 新增：計算漲跌幅百分比
-                            pct_chg = (diff / ref_p * 100) if ref_p else 0.0
-                            st.markdown(f"<div style='font-size:20px; margin:0px;'>最新成交價: <span style='color:{color}; font-weight:bold;'>{rt_p:g}</span> <span style='font-size:16px; color:{color};'>({_format_compact_number(diff, 2, signed=True)})({_format_compact_number(pct_chg, 2, signed=True)}%)</span></div>", unsafe_allow_html=True)
-                        else:
-                            st.markdown("<div style='font-size:20px; margin:0px; color:#aaa;'>最新成交價: 尚未更新</div>", unsafe_allow_html=True)
-                    with c_rt2:
-                        if st.button("🔄", key="btn_refresh_opt_rt", help="更新最新價格", width='stretch'):
-                            st.session_state.opt_rt_trigger = True
-                            st.rerun()
+                    st.session_state.opt_rt_price = rt_p
+                    st.session_state.opt_ref_price = ref_p
                 # ------------------------------------
 
-            with c_p2:
-                exit_p = st.number_input("出場/目標價 (點)", min_value=0.0, value=None, format="%.12g", placeholder="輸入目標價", key="opt_exit_p")
+                c_p1, c_p2 = st.columns(2)
+                with c_p1:
+                    entry_p = st.number_input("進場價 (點)", min_value=0.0, value=None, format="%.12g", placeholder="輸入進場價", key="opt_entry_p")
+                
+                    # --- 顯示最新成交價及重新整理按鈕 ---
+                    if opt_main_tab in ["台指期", "個股期貨"]:
+                        # 修正：注入 CSS 實現 align-items: center 讓按鈕與文字垂直置中平行，並移除 margin 造成的落差
+                        st.markdown("""
+                        <style>
+                        div[data-testid="stHorizontalBlock"]:has(button[title="更新最新價格"]) {
+                            align-items: center !important;
+                        }
+                        div:has(> button[title="更新最新價格"]) button {
+                            min-height: 32px !important;
+                            font-size: 14px !important;
+                            padding: 0px 5px !important;
+                            margin: 0px !important;
+                        }
+                        </style>
+                        """, unsafe_allow_html=True)
 
-            st.markdown("###### ⇆ 停損及保證金設定")
-            sl_p = st.number_input("停損價 (點) - 用於風報比", min_value=0.0, value=None, format="%.12g", placeholder="輸入停損價", key="opt_sl_p")
+                        c_rt1, c_rt2 = st.columns([5, 1])
+                        with c_rt1:
+                            rt_p = st.session_state.get('opt_rt_price', None)
+                            ref_p = st.session_state.get('opt_ref_price', None)
+                            if rt_p is not None and ref_p is not None:
+                                color = "#ff4b4b" if rt_p > ref_p else ("#00e676" if rt_p < ref_p else "white")
+                                diff = rt_p - ref_p
+                                sign = "+" if diff > 0 else ""
+                                # 新增：計算漲跌幅百分比
+                                pct_chg = (diff / ref_p * 100) if ref_p else 0.0
+                                st.markdown(f"<div style='font-size:20px; margin:0px;'>最新成交價: <span style='color:{color}; font-weight:bold;'>{rt_p:g}</span> <span style='font-size:16px; color:{color};'>({_format_compact_number(diff, 2, signed=True)})({_format_compact_number(pct_chg, 2, signed=True)}%)</span></div>", unsafe_allow_html=True)
+                            else:
+                                st.markdown("<div style='font-size:20px; margin:0px; color:#aaa;'>最新成交價: 尚未更新</div>", unsafe_allow_html=True)
+                        with c_rt2:
+                            if st.button("🔄", key="btn_refresh_opt_rt", help="更新最新價格", width='stretch'):
+                                st.session_state.opt_rt_trigger = True
+                                st.rerun()
+                    # ------------------------------------
+
+                with c_p2:
+                    exit_p = st.number_input("出場/目標價 (點)", min_value=0.0, value=None, format="%.12g", placeholder="輸入目標價", key="opt_exit_p")
+
+                st.markdown("###### ⇆ 停損及保證金設定")
+                sl_p = st.number_input("停損價 (點) - 用於風報比", min_value=0.0, value=None, format="%.12g", placeholder="輸入停損價", key="opt_sl_p")
             
-            if opt_main_tab == '台指期':
-                fee_code = 'TX' if '大台' in opt_tx_type else ('MTX' if '小台' in opt_tx_type else 'TMF')
-                opt_fee = cathay_futures_fee(trading_costs, fee_code)
-            elif opt_main_tab == '個股期貨':
-                stock_future_code = search_stock_futures.split(' ', 1)[0] if search_stock_futures else ''
-                opt_fee = cathay_futures_fee(
-                    trading_costs, stock_future_code, product_type='股票', small='小型' in opt_sub_type,
-                )
-            else:
-                option_expiry = st.session_state.get('opt_fee_expiry', '月選')
-                opt_fee = cathay_option_fee(
-                    trading_costs, 'W' if option_expiry == '週三選' else ('F' if option_expiry == '週五選' else ''),
-                )
-            st.caption(f'單邊手續費估算：{opt_fee:,.0f} 元／口；費率可至「費用設定」調整。')
-
-            actual_margin_req = 0
-            margin_display_val = "尚未同步或無資料"
-            sync_text = "尚未同步"
-
-            if opt_main_tab == "台指期":
-                sync_text = st.session_state.get('taifex_sync_date', '尚未同步')
-                opt_tx_type = st.session_state.get('opt_tx_type', '大台 (TX)')
-                
-                # 修正此處的合約代號對應
-                sym = "TX" if "大台" in opt_tx_type else ("MTX" if "小台" in opt_tx_type else "MXF")
-                
-                fetched_margin = st.session_state.taifex_margin_data.get(sym, 0)
-                
-                # 偵測合約切換，若切換則強制更新 session_state 裡的值
-                if st.session_state.get("last_opt_tx_type") != opt_tx_type:
-                    st.session_state["last_opt_tx_type"] = opt_tx_type
-                    if fetched_margin > 0:
-                        st.session_state["margin_display_tx"] = f"{fetched_margin:,.0f}"
-                    else:
-                        st.session_state["margin_display_tx"] = ""
-
-                st.markdown("<div style='font-size: 14px; margin-bottom: 5px;'>每口保證金 (原始)</div>", unsafe_allow_html=True)
-                c_m1, c_m2 = st.columns([3, 1])
-                with c_m1:
-                    user_margin = st.text_input("每口保證金", label_visibility="collapsed", key="margin_display_tx")
-                    try:
-                        actual_margin_req = float(user_margin.replace(',', '').replace(' ', '')) if user_margin else 0
-                    except ValueError:
-                        actual_margin_req = fetched_margin
-                with c_m2:
-                    st.button("↺ 重新整理", key="refresh_tx_margin", width='stretch', on_click=sync_taifex_margin)
-                if sync_text != "尚未同步":
-                    st.markdown(f"<div style='font-size:13px; margin-top: -10px; margin-bottom: 10px;'><span style='color:#00e676;'>✔️</span> <span style='color:#ff4b4b;'>已同步</span> <span style='color:#aaa;'>期交所資料：{sync_text}</span></div>", unsafe_allow_html=True)
-                    
-            elif opt_main_tab == "個股期貨":
-                sync_text = ssf_sync_date if ssf_sync_date else "尚未同步"
-                
-                sf_code = search_stock_futures.split(" ")[0] if search_stock_futures else ""
-                margin_pct = ssf_margin_map.get(sf_code, 0)
-                
-                # 直接使用 API 的級距百分比計算標準合約保證金，避免套用到特殊調整合約的絕對金額
-                calc_margin = 0
-                if margin_pct > 0 and entry_p is not None:
-                    calc_margin = round(entry_p * mult * (margin_pct / 100.0))
-                
-                # 偵測合約切換或進場價變更，若切換則強制更新 session_state 裡的值
-                current_ssf_state = f"{sf_code}_{entry_p}_{mult}"
-                if st.session_state.get("last_ssf_state") != current_ssf_state:
-                    st.session_state["last_ssf_state"] = current_ssf_state
-                    if calc_margin > 0:
-                        st.session_state["margin_display_ssf"] = f"{calc_margin:,.0f}"
-                    else:
-                        st.session_state["margin_display_ssf"] = ""
-# ── 保證金級距資訊卡片 ──────────────────────────
-                group_level = ssf_group_level_map.get(sf_code, "")
-                maint_pct   = ssf_maint_map.get(sf_code, 0)
-                calc_maint  = round(entry_p * mult * (maint_pct / 100.0)) if maint_pct > 0 and entry_p is not None else 0
-
-                if sf_code and (group_level or margin_pct > 0):
-                    level_label = f"第 {group_level} 級" if group_level.isdigit() else (group_level if group_level else "—")
-                    init_line  = f"原始 <b style='color:#ff9800;'>{calc_margin:,}</b> 元" if calc_margin > 0 else f"原始比例 <b>{margin_pct}%</b>"
-                    maint_line = (f"　｜　維持 <b style='color:#4fc3f7;'>{calc_maint:,}</b> 元" if calc_maint > 0
-                                  else (f"　｜　維持比例 <b>{maint_pct}%</b>" if maint_pct > 0 else ""))
-                    st.markdown(f"""
-                    <div style='background:#0d1b2a;border:1px solid #1e3a5f;border-radius:8px;padding:9px 14px;margin-bottom:12px;font-size:13px;'>
-                        <span style='color:#00e5ff;font-weight:700;'>📊 保證金級距：{level_label}</span>
-                        <span style='color:#888;margin-left:10px;'>原始 {margin_pct}%</span>
-                        {"<span style='color:#888;'> ／ 維持 " + str(maint_pct) + "%</span>" if maint_pct > 0 else ""}
-                        <div style='margin-top:5px;color:#e0e0e0;'>{init_line}{maint_line}</div>
-                    </div>""", unsafe_allow_html=True)
-                # ────────────────────────────────────────────────
-                st.markdown("<div style='font-size: 14px; margin-bottom: 5px;'>每口保證金 (原始)</div>", unsafe_allow_html=True)
-                c_m1, c_m2 = st.columns([3, 1])
-                with c_m1:
-                    user_margin = st.text_input("每口保證金", label_visibility="collapsed", placeholder=f"API 級距 {margin_pct}%" if margin_pct > 0 else "", key="margin_display_ssf")
-                    try:
-                        actual_margin_req = float(user_margin.replace(',', '').replace(' ', '')) if user_margin else 0
-                    except ValueError:
-                        actual_margin_req = calc_margin
-                with c_m2:
-                    if st.button("↺ 重新整理", key="refresh_ssf_margin", width='stretch'):
-                        fetch_ssf_margin_info.clear()
-                        st.rerun()
-                if sync_text != "尚未同步":
-                    st.markdown(f"<div style='font-size:13px; margin-top: -10px; margin-bottom: 10px;'><span style='color:#00e676;'>✔️</span> <span style='color:#ff4b4b;'>已同步</span> <span style='color:#aaa;'>期交所資料：{sync_text}</span></div>", unsafe_allow_html=True)
-                    
-            else: # 選擇權
-                margin_req = st.number_input("每口保證金 (原始)", value=None, step=1000.0, format="%.0f", key="opt_manual_margin_opt", placeholder="買方為權利金，賣方請手動輸入")
-                if margin_req is not None:
-                    actual_margin_req = margin_req
-                elif entry_p is not None:
-                    actual_margin_req = entry_p * mult
+                if opt_main_tab == '台指期':
+                    fee_code = 'TX' if '大台' in opt_tx_type else ('MTX' if '小台' in opt_tx_type else 'TMF')
+                    opt_fee = cathay_futures_fee(trading_costs, fee_code)
+                elif opt_main_tab == '個股期貨':
+                    stock_future_code = search_stock_futures.split(' ', 1)[0] if search_stock_futures else ''
+                    opt_fee = cathay_futures_fee(
+                        trading_costs, stock_future_code, product_type='股票', small='小型' in opt_sub_type,
+                    )
                 else:
-                    actual_margin_req = 0
-            
-            st.markdown("<div style='margin-top: 15px;'></div>", unsafe_allow_html=True)
+                    option_expiry = st.session_state.get('opt_fee_expiry', '月選')
+                    opt_fee = cathay_option_fee(
+                        trading_costs, 'W' if option_expiry == '週三選' else ('F' if option_expiry == '週五選' else ''),
+                    )
+                st.caption(f'單邊手續費估算：{opt_fee:,.0f} 元／口；費率可至「費用設定」調整。')
 
-        with col_right:
-            st.markdown("###### 📈 損益結果")
+                actual_margin_req = 0
+                margin_display_val = "尚未同步或無資料"
+                sync_text = "尚未同步"
 
-            if entry_p is not None and exit_p is not None and opt_fee is not None:
-                pt_diff = (exit_p - entry_p) if "做多" in opt_dir else (entry_p - exit_p)
-                gross_pnl = pt_diff * mult * opt_lots
-
-                tax_buy = round(entry_p * mult * tax_rate) * opt_lots
-                tax_sell = round(exit_p * mult * tax_rate) * opt_lots
-                total_tax = tax_buy + tax_sell
-                total_fee = opt_fee * 2 * opt_lots
-
-                net_pnl = gross_pnl - total_tax - total_fee
-
-                pnl_color = "#ff4b4b" if net_pnl > 0 else ("#00e676" if net_pnl < 0 else "white")
-
-                st.markdown(f"""
-                <div class="opt-card">
-                    <div class="opt-label">預估淨損益 (含手續費與稅)</div>
-                    <div class="opt-value" style="color: {pnl_color}; font-size: 24px;">{int(net_pnl):,} 元</div>
-                </div>
-                """, unsafe_allow_html=True)
-
-                cr1, cr2 = st.columns(2)
-                with cr1:
-                    st.markdown(f"""
-                    <div class="opt-card">
-                        <div class="opt-label">毛損益</div>
-                        <div class="opt-value">{int(gross_pnl):,} 元</div>
-                    </div>
-                    """, unsafe_allow_html=True)
-                with cr2:
-                    st.markdown(f"""
-                    <div class="opt-card">
-                        <div class="opt-label">點差/口</div>
-                        <div class="opt-value">{pt_diff:g} 點</div>
-                    </div>
-                    """, unsafe_allow_html=True)
-
-                cr3, cr4 = st.columns(2)
-                with cr3:
-                    st.markdown(f"""
-                    <div class="opt-card">
-                        <div class="opt-label">手續費 (雙邊)</div>
-                        <div class="opt-value">{int(total_fee):,} 元</div>
-                    </div>
-                    """, unsafe_allow_html=True)
-                with cr4:
-                    st.markdown(f"""
-                    <div class="opt-card">
-                        <div class="opt-label">期交稅 (雙邊)</div>
-                        <div class="opt-value">{int(total_tax):,} 元</div>
-                    </div>
-                    """, unsafe_allow_html=True)
-
-                # 刪除原本冗長重複的區塊，只留下這一段：
-                if actual_margin_req > 0:
-                    roi = net_pnl / (actual_margin_req * opt_lots) * 100
-                    st.markdown(f"""
-                    <div class="opt-card">
-                        <div class="opt-label">預估保證金總額</div>
-                        <div class="opt-value">{int(actual_margin_req * opt_lots):,} 元 <span style="font-size: 14px; font-weight: normal; color: #aaa;">(報酬率: {_format_compact_number(roi, 2)}%)</span></div>
-                    </div>
-                    """, unsafe_allow_html=True)
-
-                st.markdown("<br><div style='font-size:16px; font-weight:bold; color:#ddd; margin-bottom:5px;'>風報比 (R:R)</div>", unsafe_allow_html=True)
-                if sl_p is not None:
-                    risk_pt = (entry_p - sl_p) if "做多" in opt_dir else (sl_p - entry_p)
-                    if risk_pt > 0:
-                        reward_pt = pt_diff if pt_diff > 0 else 0
-                        rrr = reward_pt / risk_pt if risk_pt != 0 else 0
-
-                        st.markdown(f"<div style='text-align: right; font-size: 20px; font-weight: bold; margin-bottom: 5px;'>1 : {_format_compact_number(rrr, 2)}</div>", unsafe_allow_html=True)
-
-                        total_rr = risk_pt + reward_pt
-                        if total_rr > 0:
-                            risk_pct = (risk_pt / total_rr) * 100
-                            reward_pct = (reward_pt / total_rr) * 100
+                if opt_main_tab == "台指期":
+                    sync_text = st.session_state.get('taifex_sync_date', '尚未同步')
+                    opt_tx_type = st.session_state.get('opt_tx_type', '大台 (TX)')
+                
+                    # 修正此處的合約代號對應
+                    sym = "TX" if "大台" in opt_tx_type else ("MTX" if "小台" in opt_tx_type else "MXF")
+                
+                    fetched_margin = st.session_state.taifex_margin_data.get(sym, 0)
+                
+                    # 偵測合約切換，若切換則強制更新 session_state 裡的值
+                    if st.session_state.get("last_opt_tx_type") != opt_tx_type:
+                        st.session_state["last_opt_tx_type"] = opt_tx_type
+                        if fetched_margin > 0:
+                            st.session_state["margin_display_tx"] = f"{fetched_margin:,.0f}"
                         else:
-                            risk_pct = 100; reward_pct = 0
+                            st.session_state["margin_display_tx"] = ""
 
+                    st.markdown("<div style='font-size: 14px; margin-bottom: 5px;'>每口保證金 (原始)</div>", unsafe_allow_html=True)
+                    c_m1, c_m2 = st.columns([3, 1])
+                    with c_m1:
+                        user_margin = st.text_input("每口保證金", label_visibility="collapsed", key="margin_display_tx")
+                        try:
+                            actual_margin_req = float(user_margin.replace(',', '').replace(' ', '')) if user_margin else 0
+                        except ValueError:
+                            actual_margin_req = fetched_margin
+                    with c_m2:
+                        st.button("↺ 重新整理", key="refresh_tx_margin", width='stretch', on_click=sync_taifex_margin)
+                    if sync_text != "尚未同步":
+                        st.markdown(f"<div style='font-size:13px; margin-top: -10px; margin-bottom: 10px;'><span style='color:#00e676;'>✔️</span> <span style='color:#ff4b4b;'>已同步</span> <span style='color:#aaa;'>期交所資料：{sync_text}</span></div>", unsafe_allow_html=True)
+                    
+                elif opt_main_tab == "個股期貨":
+                    sync_text = ssf_sync_date if ssf_sync_date else "尚未同步"
+                
+                    sf_code = search_stock_futures.split(" ")[0] if search_stock_futures else ""
+                    margin_pct = ssf_margin_map.get(sf_code, 0)
+                
+                    # 直接使用 API 的級距百分比計算標準合約保證金，避免套用到特殊調整合約的絕對金額
+                    calc_margin = 0
+                    if margin_pct > 0 and entry_p is not None:
+                        calc_margin = round(entry_p * mult * (margin_pct / 100.0))
+                
+                    # 偵測合約切換或進場價變更，若切換則強制更新 session_state 裡的值
+                    current_ssf_state = f"{sf_code}_{entry_p}_{mult}"
+                    if st.session_state.get("last_ssf_state") != current_ssf_state:
+                        st.session_state["last_ssf_state"] = current_ssf_state
+                        if calc_margin > 0:
+                            st.session_state["margin_display_ssf"] = f"{calc_margin:,.0f}"
+                        else:
+                            st.session_state["margin_display_ssf"] = ""
+    # ── 保證金級距資訊卡片 ──────────────────────────
+                    group_level = ssf_group_level_map.get(sf_code, "")
+                    maint_pct   = ssf_maint_map.get(sf_code, 0)
+                    calc_maint  = round(entry_p * mult * (maint_pct / 100.0)) if maint_pct > 0 and entry_p is not None else 0
+
+                    if sf_code and (group_level or margin_pct > 0):
+                        level_label = f"第 {group_level} 級" if group_level.isdigit() else (group_level if group_level else "—")
+                        init_line  = f"原始 <b style='color:#ff9800;'>{calc_margin:,}</b> 元" if calc_margin > 0 else f"原始比例 <b>{margin_pct}%</b>"
+                        maint_line = (f"　｜　維持 <b style='color:#4fc3f7;'>{calc_maint:,}</b> 元" if calc_maint > 0
+                                      else (f"　｜　維持比例 <b>{maint_pct}%</b>" if maint_pct > 0 else ""))
                         st.markdown(f"""
-                        <div style="width: 100%; height: 8px; display: flex; border-radius: 4px; overflow: hidden; margin-bottom: 5px;">
-                            <div style="width: {risk_pct}%; background-color: #00e676;"></div>
-                            <div style="width: {reward_pct}%; background-color: #ff4b4b;"></div>
-                        </div>
-                        <div style="display: flex; justify-content: space-between; font-size: 12px; color: #aaa;">
-                            <span>▼ 風險 {risk_pt:g} 點</span>
-                            <span>▲ 報酬 {reward_pt:g} 點</span>
+                        <div style='background:#0d1b2a;border:1px solid #1e3a5f;border-radius:8px;padding:9px 14px;margin-bottom:12px;font-size:13px;'>
+                            <span style='color:#00e5ff;font-weight:700;'>📊 保證金級距：{level_label}</span>
+                            <span style='color:#888;margin-left:10px;'>原始 {margin_pct}%</span>
+                            {"<span style='color:#888;'> ／ 維持 " + str(maint_pct) + "%</span>" if maint_pct > 0 else ""}
+                            <div style='margin-top:5px;color:#e0e0e0;'>{init_line}{maint_line}</div>
+                        </div>""", unsafe_allow_html=True)
+                    # ────────────────────────────────────────────────
+                    st.markdown("<div style='font-size: 14px; margin-bottom: 5px;'>每口保證金 (原始)</div>", unsafe_allow_html=True)
+                    c_m1, c_m2 = st.columns([3, 1])
+                    with c_m1:
+                        user_margin = st.text_input("每口保證金", label_visibility="collapsed", placeholder=f"API 級距 {margin_pct}%" if margin_pct > 0 else "", key="margin_display_ssf")
+                        try:
+                            actual_margin_req = float(user_margin.replace(',', '').replace(' ', '')) if user_margin else 0
+                        except ValueError:
+                            actual_margin_req = calc_margin
+                    with c_m2:
+                        if st.button("↺ 重新整理", key="refresh_ssf_margin", width='stretch'):
+                            fetch_ssf_margin_info.clear()
+                            st.rerun()
+                    if sync_text != "尚未同步":
+                        st.markdown(f"<div style='font-size:13px; margin-top: -10px; margin-bottom: 10px;'><span style='color:#00e676;'>✔️</span> <span style='color:#ff4b4b;'>已同步</span> <span style='color:#aaa;'>期交所資料：{sync_text}</span></div>", unsafe_allow_html=True)
+                    
+                else: # 選擇權
+                    margin_req = st.number_input("每口保證金 (原始)", value=None, step=1000.0, format="%.0f", key="opt_manual_margin_opt", placeholder="買方為權利金，賣方請手動輸入")
+                    if margin_req is not None:
+                        actual_margin_req = margin_req
+                    elif entry_p is not None:
+                        actual_margin_req = entry_p * mult
+                    else:
+                        actual_margin_req = 0
+            
+                st.markdown("<div style='margin-top: 15px;'></div>", unsafe_allow_html=True)
+
+            with col_right:
+                st.markdown("###### 📈 損益結果")
+
+                if entry_p is not None and exit_p is not None and opt_fee is not None:
+                    pt_diff = (exit_p - entry_p) if "做多" in opt_dir else (entry_p - exit_p)
+                    gross_pnl = pt_diff * mult * opt_lots
+
+                    tax_buy = round(entry_p * mult * tax_rate) * opt_lots
+                    tax_sell = round(exit_p * mult * tax_rate) * opt_lots
+                    total_tax = tax_buy + tax_sell
+                    total_fee = opt_fee * 2 * opt_lots
+
+                    net_pnl = gross_pnl - total_tax - total_fee
+
+                    pnl_color = "#ff4b4b" if net_pnl > 0 else ("#00e676" if net_pnl < 0 else "white")
+
+                    st.markdown(f"""
+                    <div class="opt-card">
+                        <div class="opt-label">預估淨損益 (含手續費與稅)</div>
+                        <div class="opt-value" style="color: {pnl_color}; font-size: 24px;">{int(net_pnl):,} 元</div>
+                    </div>
+                    """, unsafe_allow_html=True)
+
+                    cr1, cr2 = st.columns(2)
+                    with cr1:
+                        st.markdown(f"""
+                        <div class="opt-card">
+                            <div class="opt-label">毛損益</div>
+                            <div class="opt-value">{int(gross_pnl):,} 元</div>
                         </div>
                         """, unsafe_allow_html=True)
+                    with cr2:
+                        st.markdown(f"""
+                        <div class="opt-card">
+                            <div class="opt-label">點差/口</div>
+                            <div class="opt-value">{pt_diff:g} 點</div>
+                        </div>
+                        """, unsafe_allow_html=True)
+
+                    cr3, cr4 = st.columns(2)
+                    with cr3:
+                        st.markdown(f"""
+                        <div class="opt-card">
+                            <div class="opt-label">手續費 (雙邊)</div>
+                            <div class="opt-value">{int(total_fee):,} 元</div>
+                        </div>
+                        """, unsafe_allow_html=True)
+                    with cr4:
+                        st.markdown(f"""
+                        <div class="opt-card">
+                            <div class="opt-label">期交稅 (雙邊)</div>
+                            <div class="opt-value">{int(total_tax):,} 元</div>
+                        </div>
+                        """, unsafe_allow_html=True)
+
+                    # 刪除原本冗長重複的區塊，只留下這一段：
+                    if actual_margin_req > 0:
+                        roi = net_pnl / (actual_margin_req * opt_lots) * 100
+                        st.markdown(f"""
+                        <div class="opt-card">
+                            <div class="opt-label">預估保證金總額</div>
+                            <div class="opt-value">{int(actual_margin_req * opt_lots):,} 元 <span style="font-size: 14px; font-weight: normal; color: #aaa;">(報酬率: {_format_compact_number(roi, 2)}%)</span></div>
+                        </div>
+                        """, unsafe_allow_html=True)
+
+                    st.markdown("<br><div style='font-size:16px; font-weight:bold; color:#ddd; margin-bottom:5px;'>風報比 (R:R)</div>", unsafe_allow_html=True)
+                    if sl_p is not None:
+                        risk_pt = (entry_p - sl_p) if "做多" in opt_dir else (sl_p - entry_p)
+                        if risk_pt > 0:
+                            reward_pt = pt_diff if pt_diff > 0 else 0
+                            rrr = reward_pt / risk_pt if risk_pt != 0 else 0
+
+                            st.markdown(f"<div style='text-align: right; font-size: 20px; font-weight: bold; margin-bottom: 5px;'>1 : {_format_compact_number(rrr, 2)}</div>", unsafe_allow_html=True)
+
+                            total_rr = risk_pt + reward_pt
+                            if total_rr > 0:
+                                risk_pct = (risk_pt / total_rr) * 100
+                                reward_pct = (reward_pt / total_rr) * 100
+                            else:
+                                risk_pct = 100; reward_pct = 0
+
+                            st.markdown(f"""
+                            <div style="width: 100%; height: 8px; display: flex; border-radius: 4px; overflow: hidden; margin-bottom: 5px;">
+                                <div style="width: {risk_pct}%; background-color: #00e676;"></div>
+                                <div style="width: {reward_pct}%; background-color: #ff4b4b;"></div>
+                            </div>
+                            <div style="display: flex; justify-content: space-between; font-size: 12px; color: #aaa;">
+                                <span>▼ 風險 {risk_pt:g} 點</span>
+                                <span>▲ 報酬 {reward_pt:g} 點</span>
+                            </div>
+                            """, unsafe_allow_html=True)
+                        else:
+                            st.error("停損價設定錯誤 (做多時停損應低於進場價，做空時應高於進場價)")
                     else:
-                        st.error("停損價設定錯誤 (做多時停損應低於進場價，做空時應高於進場價)")
-                else:
-                    st.caption("輸入停損價後即可顯示風報比評估")
+                        st.caption("輸入停損價後即可顯示風報比評估")
                     
-                st.markdown("<br><div style='text-align: center; font-size: 12px; color: #888;'>💡 提示：手續費依各券商折扣不同 (大台≈100、小台≈50、微台≈25)<br>保證金請以期交所最新公告為準</div>", unsafe_allow_html=True)
-            else:
-                st.info("👈 請在左側填寫完整的 **進場價**、**出場/目標價** 與 **單邊手續費** 即可自動開始計算損益與風險。")
+                    st.markdown("<br><div style='text-align: center; font-size: 12px; color: #888;'>💡 提示：手續費依各券商折扣不同 (大台≈100、小台≈50、微台≈25)<br>保證金請以期交所最新公告為準</div>", unsafe_allow_html=True)
+                else:
+                    st.info("👈 請在左側填寫完整的 **進場價**、**出場/目標價** 與 **單邊手續費** 即可自動開始計算損益與風險。")
                 
 with tab_fibo:
     
@@ -31231,448 +31372,306 @@ with tab_fibo:
                     render_active_operation_plan()
 
     with tab_fibo_thermometer:
-        title_col, refresh_col = st.columns([6, 1])
-        with title_col:
-            st.subheader("臺灣加權／期貨溫度計")
-            st.caption("以 60 日位置、RSI、均線趨勢與 5 日動能合成 0–100 分；期貨納入夜盤至次日日盤的未完成交易日 K。")
-        with refresh_col:
-            refresh_market_temperature = st.button(
-                "🔄 更新", key="refresh_market_temperature", width='stretch'
-            )
-        if refresh_market_temperature:
-            clear_index_market_data_cache()
-            st.rerun()
-
-        gauge_cols = st.columns(2)
-        summary_rows = []
-        for column, (label, code, temp_df, source, result) in zip(gauge_cols, thermometer_data):
-            with column:
-                if result is None:
-                    if code == "TWF=F":
-                        st.warning("臺股期貨溫度計需要登入永豐 Shioaji，才能取得含夜盤的完整資料。")
-                    else:
-                        st.warning("目前無法取得足夠的加權指數資料。")
-                    continue
-
-                st.plotly_chart(build_market_temperature_gauge(label, result), width='stretch', config={'displayModeBar': False})
-                m1, m2, m3 = st.columns(3)
-                m1.markdown(
-                    f"""<div style='line-height:1.25'>
-                    <div style='font-size:14px;font-weight:600;color:#dfe6e9'>最新</div>
-                    <div style='font-size:31px;font-weight:700;color:{result['price_color']}'>{result['close']:,.0f}</div>
-                    <div style='font-size:15px;font-weight:700;color:{result['price_color']}'>{result['price_arrow']} {abs(result['change']):,.0f} ({_format_compact_number(result['change_pct'], 2, signed=True)}%)</div>
-                    </div>""",
-                    unsafe_allow_html=True
+        if tab_fibo.open and tab_fibo_thermometer.open:
+            title_col, refresh_col = st.columns([6, 1])
+            with title_col:
+                st.subheader("臺灣加權／期貨溫度計")
+                st.caption("以 60 日位置、RSI、均線趨勢與 5 日動能合成 0–100 分；期貨納入夜盤至次日日盤的未完成交易日 K。")
+            with refresh_col:
+                refresh_market_temperature = st.button(
+                    "🔄 更新", key="refresh_market_temperature", width='stretch'
                 )
-                m2.metric("RSI(14)", _format_compact_number(result['rsi'], 1))
-                m3.metric("5日動能", f"{_format_compact_number(result['momentum'], 2, signed=True)}%")
-                st.markdown(f"**狀態：** <span style='color:{result['color']}; font-size:18px; font-weight:700'>{result['status']}</span>", unsafe_allow_html=True)
-                st.info(f"入場觀察：{result['entry']}")
-                st.warning(f"出場／風控：{result['exit_rule']}")
-                if source:
-                    st.caption(f"資料來源：{source}｜最新交易日：{pd.Timestamp(result['updated_at']).strftime('%Y/%m/%d')}")
+            if refresh_market_temperature:
+                clear_index_market_data_cache()
+                st.rerun()
 
-                summary_rows.append({
-                    "市場": label,
-                    "溫度": result['score'],
-                    "狀態": result['status'],
-                    "60日位置": _format_compact_number(result['range_score'], 1),
-                    "MA20": f"{result['ma20']:,.0f}",
-                    "MA60": f"{result['ma60']:,.0f}",
-                })
+            gauge_cols = st.columns(2)
+            summary_rows = []
+            for column, (label, code, temp_df, source, result) in zip(gauge_cols, thermometer_data):
+                with column:
+                    if result is None:
+                        if code == "TWF=F":
+                            st.warning("臺股期貨溫度計需要登入永豐 Shioaji，才能取得含夜盤的完整資料。")
+                        else:
+                            st.warning("目前無法取得足夠的加權指數資料。")
+                        continue
 
-        if summary_rows:
-            st.markdown("#### 判讀摘要")
-            temperature_frame = pd.DataFrame(summary_rows)
-            st.dataframe(
-                temperature_frame,
-                column_config=compact_table_column_config(temperature_frame),
-                width='stretch', hide_index=True,
-            )
+                    st.plotly_chart(build_market_temperature_gauge(label, result), width='stretch', config={'displayModeBar': False})
+                    m1, m2, m3 = st.columns(3)
+                    m1.markdown(
+                        f"""<div style='line-height:1.25'>
+                        <div style='font-size:14px;font-weight:600;color:#dfe6e9'>最新</div>
+                        <div style='font-size:31px;font-weight:700;color:{result['price_color']}'>{result['close']:,.0f}</div>
+                        <div style='font-size:15px;font-weight:700;color:{result['price_color']}'>{result['price_arrow']} {abs(result['change']):,.0f} ({_format_compact_number(result['change_pct'], 2, signed=True)}%)</div>
+                        </div>""",
+                        unsafe_allow_html=True
+                    )
+                    m2.metric("RSI(14)", _format_compact_number(result['rsi'], 1))
+                    m3.metric("5日動能", f"{_format_compact_number(result['momentum'], 2, signed=True)}%")
+                    st.markdown(f"**狀態：** <span style='color:{result['color']}; font-size:18px; font-weight:700'>{result['status']}</span>", unsafe_allow_html=True)
+                    st.info(f"入場觀察：{result['entry']}")
+                    st.warning(f"出場／風控：{result['exit_rule']}")
+                    if source:
+                        st.caption(f"資料來源：{source}｜最新交易日：{pd.Timestamp(result['updated_at']).strftime('%Y/%m/%d')}")
 
-        if tab_fibo_thermometer.open:
-            st.divider()
-            pressure_control_col, pressure_note_col = st.columns([1.2, 2.8])
-            with pressure_control_col:
-                pressure_expiry_choice = st.selectbox(
-                    "選擇權力量到期別",
-                    ["最近到期", "週三選", "週五選", "月選"],
-                    key="txo_pressure_expiry_choice",
+                    summary_rows.append({
+                        "市場": label,
+                        "溫度": result['score'],
+                        "狀態": result['status'],
+                        "60日位置": _format_compact_number(result['range_score'], 1),
+                        "MA20": f"{result['ma20']:,.0f}",
+                        "MA60": f"{result['ma60']:,.0f}",
+                    })
+
+            if summary_rows:
+                st.markdown("#### 判讀摘要")
+                temperature_frame = pd.DataFrame(summary_rows)
+                st.dataframe(
+                    temperature_frame,
+                    column_config=compact_table_column_config(temperature_frame),
+                    width='stretch', hide_index=True,
                 )
-            with pressure_note_col:
-                st.caption(
-                    "即時區塊獨立更新；切到其他分頁後便停止重繪，不會重新下載整個選擇權契約檔。"
-                )
-            futures_temperature = next(
-                (item for item in thermometer_data if item[1] == 'TWF=F'), None
-            )
-            fallback_spot = (
-                futures_temperature[4].get('close')
-                if futures_temperature and futures_temperature[4] else None
-            )
-            render_txo_flow_indicator(
-                st.session_state.get('sj_api'), fallback_spot, pressure_expiry_choice,
-            )
 
-        with st.expander("溫度計判讀規則"):
-            st.markdown("""
-            - 0–39：空方動能較強；40–59：區間盤整；60–100：多方動能較強。
-            - 溫度屬於日線「趨勢背景」，不是立即進場訊號；操作計畫會另外確認費波位置、15 分 K、VWAP、開盤區間及 ATR 反轉幅度。
-            - 反向漲跌達約 1.5 日 ATR，或溫度快速反轉並突破盤中結構時，會先暫停原趨勢方向，避免在超跌反彈追空或過熱回落追多。
-            - 期貨在 15:00 後會建立下一交易日的夜盤未完成日 K，隔日日盤會累加到同一根，因此可直接用於夜盤支撐壓力判讀。
-            - 此為規則型技術判讀與風險提示，不構成投資建議；實際交易仍應搭配停損、部位與流動性管理。
-            """)
+            if tab_fibo_thermometer.open:
+                st.divider()
+                pressure_control_col, pressure_note_col = st.columns([1.2, 2.8])
+                with pressure_control_col:
+                    pressure_expiry_choice = st.selectbox(
+                        "選擇權力量到期別",
+                        ["最近到期", "週三選", "週五選", "月選"],
+                        key="txo_pressure_expiry_choice",
+                    )
+                with pressure_note_col:
+                    st.caption(
+                        "即時區塊獨立更新；切到其他分頁後便停止重繪，不會重新下載整個選擇權契約檔。"
+                    )
+                futures_temperature = next(
+                    (item for item in thermometer_data if item[1] == 'TWF=F'), None
+                )
+                fallback_spot = (
+                    futures_temperature[4].get('close')
+                    if futures_temperature and futures_temperature[4] else None
+                )
+                render_txo_flow_indicator(
+                    st.session_state.get('sj_api'), fallback_spot, pressure_expiry_choice,
+                )
+
+            with st.expander("溫度計判讀規則"):
+                st.markdown("""
+                - 0–39：空方動能較強；40–59：區間盤整；60–100：多方動能較強。
+                - 溫度屬於日線「趨勢背景」，不是立即進場訊號；操作計畫會另外確認費波位置、15 分 K、VWAP、開盤區間及 ATR 反轉幅度。
+                - 反向漲跌達約 1.5 日 ATR，或溫度快速反轉並突破盤中結構時，會先暫停原趨勢方向，避免在超跌反彈追空或過熱回落追多。
+                - 期貨在 15:00 後會建立下一交易日的夜盤未完成日 K，隔日日盤會累加到同一根，因此可直接用於夜盤支撐壓力判讀。
+                - 此為規則型技術判讀與風險提示，不構成投資建議；實際交易仍應搭配停損、部位與流動性管理。
+                """)
 
     with tab_fibo_chart:
-        code_map_fibo, name_map_fibo = load_local_stock_names()
-        fibo_stock_options = []
-        for c, n in sorted(code_map_fibo.items()):
-            if not st.session_state.get('allow_warrant_search', False) and is_warrant(c):
-                continue
-            fibo_stock_options.append(f"{n}({c})")
-        # 下方 search_list 修改對應變數
-        search_list = ["加權股價指數(TAIEX)", "臺股期貨(TX)", "微型臺指期貨(TMF)"] + fibo_stock_options
-
-        def set_fibo_search(val):
-            canonical_value = normalize_fibo_quick_tag(val)
-            st.session_state.fibo_search_input = canonical_value
-            if canonical_value in search_list:
-                st.session_state.fibo_selectbox = canonical_value
-            st.session_state.fibo_trigger_search = True
-            st.session_state.fibo_interval = "1d"
-
-        with st.expander("⚙️ 設定快速標籤"):
-            st.info("💡 將圖表字體大小設定獨立：")
-            st.session_state.fibo_font_size = st.slider("圖表標籤字體大小", min_value=8, max_value=24, value=st.session_state.fibo_font_size)
-            st.write("---")
-            cloud_enabled = bool(get_app_secret('gsheet_api_url'))
-            fibo_source_labels = {
-                'google_sheet': 'Google Sheet', 'local_tag_cache': '伺服器標籤檔',
-                'config': '部署設定檔', 'data_cache': '本機資料快取', 'default': '預設標籤',
-            }
-            fibo_source = fibo_source_labels.get(
-                st.session_state.get('_fibo_tags_source', 'default'), '預設標籤'
-            )
-            if cloud_enabled:
-                st.caption(f"☁️ Google Sheet 同步已啟用｜本次標籤來源：{fibo_source}")
-                st.button("☁️ 從 Google Sheet 重新載入標籤",
-                          key="reload_fibo_quick_tags_from_cloud", width='stretch',
-                          on_click=request_room_sheet_restore, args=(GOOGLE_SCOPE_FIBO,))
-                if tab_fibo.open and tab_fibo_chart.open:
-                    if room_sheet_restore_pending(GOOGLE_SCOPE_FIBO):
-                        render_fibo_sheet_restore(get_app_secret('gsheet_api_url'))
-                    else:
-                        status = st.session_state['_room_sheet_restores'][GOOGLE_SCOPE_FIBO].get('status')
-                        if status:
-                            st.caption(status)
+        if tab_fibo.open and tab_fibo_chart.open:
+            code_map_fibo, name_map_fibo = load_local_stock_names()
+            _fibo_allow_warrants = bool(st.session_state.get('allow_warrant_search', False))
+            # 下方 search_list 修改對應變數
+            if callable(getattr(st, 'cache_resource', None)):
+                search_list = list(_cached_fibo_search_options(_fibo_allow_warrants, id(code_map_fibo), len(code_map_fibo), code_map_fibo))
             else:
-                st.warning("尚未設定 Google Sheet 同步；目前快速標籤只保存在伺服器。")
-            c1, c2, c3, c4, c5 = st.columns(5)
-            c1.text_input("快速標籤 1", key="custom_tag_1", on_change=format_fibo_tag, args=("custom_tag_1",))
-            c2.text_input("快速標籤 2", key="custom_tag_2", on_change=format_fibo_tag, args=("custom_tag_2",))
-            c3.text_input("快速標籤 3", key="custom_tag_3", on_change=format_fibo_tag, args=("custom_tag_3",))
-            c4.text_input("快速標籤 4", key="custom_tag_4", on_change=format_fibo_tag, args=("custom_tag_4",))
-            c5.text_input("快速標籤 5", key="custom_tag_5", on_change=format_fibo_tag, args=("custom_tag_5",))
-            if st.button("💾 儲存快速標籤", key="save_fibo_quick_tags", width='stretch'):
-                sync_saved = save_fibo_config()
-                if sync_saved:
-                    message = "快速標籤已同步到 Google Sheet" if cloud_enabled else "快速標籤已儲存在伺服器"
-                    st.toast(message, icon="✅")
-                else:
-                    st.error("標籤已嘗試儲存，但 Google Sheet 同步失敗；請稍後再試。")
+                fibo_stock_options = [f"{n}({c})" for c, n in sorted(code_map_fibo.items()) if _fibo_allow_warrants or not is_warrant(c)]
+                search_list = ["加權股價指數(TAIEX)", "臺股期貨(TX)", "微型臺指期貨(TMF)"] + fibo_stock_options
 
-        st.write("📌 **快速查詢標籤** (點擊按鈕直接帶入)")
-        btn_labels = [
-            ("加權股價指數(TAIEX)", "加權股價指數(TAIEX)"),
-            ("臺股期貨(TX)", "臺股期貨(TX)"),
-            ("微型臺指期貨(TMF)", "微型臺指期貨(TMF)")
-        ]
-        for tag in [st.session_state.custom_tag_1, st.session_state.custom_tag_2, st.session_state.custom_tag_3, st.session_state.custom_tag_4, st.session_state.custom_tag_5]:
-            canonical_tag = normalize_fibo_quick_tag(tag)
-            if canonical_tag:
-                btn_labels.append((canonical_tag, canonical_tag))
-        
-        if btn_labels:
-            tag_cols = st.columns(len(btn_labels))
-            for i, (label, val) in enumerate(btn_labels):
-                if i < len(tag_cols):
-                    tag_cols[i].button(label, on_click=set_fibo_search, args=(val,), width='stretch', key=f"btn_fibo_{i}")
-
-        # 移除重複且未過濾的賦值，直接取得當前搜尋框的預設索引值
-        current_val = normalize_fibo_quick_tag(st.session_state.fibo_search_input)
-        default_index = None
-        
-        if current_val:
-            for i, opt in enumerate(search_list):
-                if current_val == opt:
-                    default_index = i
-                    break
-
-        def selectbox_changed():
-            val = st.session_state.fibo_selectbox
-            if val:
-                st.session_state.fibo_search_input = normalize_fibo_quick_tag(val)
+            def set_fibo_search(val):
+                canonical_value = normalize_fibo_quick_tag(val)
+                st.session_state.fibo_search_input = canonical_value
+                if canonical_value in search_list:
+                    st.session_state.fibo_selectbox = canonical_value
+                st.session_state.fibo_trigger_search = True
                 st.session_state.fibo_interval = "1d"
-            else:
-                st.session_state.fibo_search_input = ""
 
-        selected_raw = st.selectbox(
-            "🔍 搜尋股票 (可直接輸入股號或股名查找，或點擊上方快捷按鈕)",
-            options=search_list,
-            index=default_index,
-            placeholder="請選擇或輸入...",
-            key="fibo_selectbox",
-            on_change=selectbox_changed
-        )
-        
-        final_target = normalize_fibo_quick_tag(st.session_state.fibo_search_input)
-        
-        st.write("---")
-        st.write("⚙️ **圖表顯示設定**")
-        col_m1, col_m2, col_m3, col_m4, col_v, col_w = st.columns([1, 1, 1, 1, 1.5, 2.5])
-        s_ma5 = col_m1.checkbox("5MA (橘)", value=True)
-        s_ma10 = col_m2.checkbox("10MA (淺藍)", value=True)
-        s_ma20 = col_m3.checkbox("20MA (綠)", value=True)
-        s_ma60 = col_m4.checkbox("60MA (黃)", value=True)
-        s_vol = col_v.checkbox("📊 顯示成交量", value=True)
-        ma_w = col_w.slider(
-            "均線粗細", min_value=1.0, max_value=5.0, step=0.5,
-            key="ma_w", on_change=lambda: save_fibo_config(save_tags=False), label_visibility="collapsed"
-        )
-        
-        ma_flags = {'5': s_ma5, '10': s_ma10, '20': s_ma20, '60': s_ma60}
+            with st.expander("⚙️ 設定快速標籤"):
+                st.info("💡 將圖表字體大小設定獨立：")
+                st.session_state.fibo_font_size = st.slider("圖表標籤字體大小", min_value=8, max_value=24, value=st.session_state.fibo_font_size)
+                st.write("---")
+                cloud_enabled = bool(get_app_secret('gsheet_api_url'))
+                fibo_source_labels = {
+                    'google_sheet': 'Google Sheet', 'local_tag_cache': '伺服器標籤檔',
+                    'config': '部署設定檔', 'data_cache': '本機資料快取', 'default': '預設標籤',
+                }
+                fibo_source = fibo_source_labels.get(
+                    st.session_state.get('_fibo_tags_source', 'default'), '預設標籤'
+                )
+                if cloud_enabled:
+                    st.caption(f"☁️ Google Sheet 同步已啟用｜本次標籤來源：{fibo_source}")
+                    st.button("☁️ 從 Google Sheet 重新載入標籤",
+                              key="reload_fibo_quick_tags_from_cloud", width='stretch',
+                              on_click=request_room_sheet_restore, args=(GOOGLE_SCOPE_FIBO,))
+                    if tab_fibo.open and tab_fibo_chart.open:
+                        if room_sheet_restore_pending(GOOGLE_SCOPE_FIBO):
+                            render_fibo_sheet_restore(get_app_secret('gsheet_api_url'))
+                        else:
+                            status = st.session_state['_room_sheet_restores'][GOOGLE_SCOPE_FIBO].get('status')
+                            if status:
+                                st.caption(status)
+                else:
+                    st.warning("尚未設定 Google Sheet 同步；目前快速標籤只保存在伺服器。")
+                c1, c2, c3, c4, c5 = st.columns(5)
+                c1.text_input("快速標籤 1", key="custom_tag_1", on_change=format_fibo_tag, args=("custom_tag_1",))
+                c2.text_input("快速標籤 2", key="custom_tag_2", on_change=format_fibo_tag, args=("custom_tag_2",))
+                c3.text_input("快速標籤 3", key="custom_tag_3", on_change=format_fibo_tag, args=("custom_tag_3",))
+                c4.text_input("快速標籤 4", key="custom_tag_4", on_change=format_fibo_tag, args=("custom_tag_4",))
+                c5.text_input("快速標籤 5", key="custom_tag_5", on_change=format_fibo_tag, args=("custom_tag_5",))
+                if st.button("💾 儲存快速標籤", key="save_fibo_quick_tags", width='stretch'):
+                    sync_saved = save_fibo_config()
+                    if sync_saved:
+                        message = "快速標籤已同步到 Google Sheet" if cloud_enabled else "快速標籤已儲存在伺服器"
+                        st.toast(message, icon="✅")
+                    else:
+                        st.error("標籤已嘗試儲存，但 Google Sheet 同步失敗；請稍後再試。")
 
-        st.write("---")
-        interval_options = {"5m": "5分", "15m": "15分", "60m": "60分", "1d": "日", "1wk": "週", "1mo": "月"}
-        try: default_radio_idx = list(interval_options.keys()).index(st.session_state.fibo_interval)
-        except Exception: default_radio_idx = 0
+            st.write("📌 **快速查詢標籤** (點擊按鈕直接帶入)")
+            btn_labels = [
+                ("加權股價指數(TAIEX)", "加權股價指數(TAIEX)"),
+                ("臺股期貨(TX)", "臺股期貨(TX)"),
+                ("微型臺指期貨(TMF)", "微型臺指期貨(TMF)")
+            ]
+            for tag in [st.session_state.custom_tag_1, st.session_state.custom_tag_2, st.session_state.custom_tag_3, st.session_state.custom_tag_4, st.session_state.custom_tag_5]:
+                canonical_tag = normalize_fibo_quick_tag(tag)
+                if canonical_tag:
+                    btn_labels.append((canonical_tag, canonical_tag))
+        
+            if btn_labels:
+                tag_cols = st.columns(len(btn_labels))
+                for i, (label, val) in enumerate(btn_labels):
+                    if i < len(tag_cols):
+                        tag_cols[i].button(label, on_click=set_fibo_search, args=(val,), width='stretch', key=f"btn_fibo_{i}")
 
-        interval_col, advice_col = st.columns([1, 3], vertical_alignment="top")
-        selected_interval_label = interval_col.radio(
-            "⏱️ 選擇時間標籤",
-            options=list(interval_options.values()),
-            index=default_radio_idx,
-            horizontal=True
-        )
-        advice_placeholder = advice_col.container()
+            # 移除重複且未過濾的賦值，直接取得當前搜尋框的預設索引值
+            current_val = normalize_fibo_quick_tag(st.session_state.fibo_search_input)
+            default_index = None
         
-        selected_interval = list(interval_options.keys())[list(interval_options.values()).index(selected_interval_label)]
-        st.session_state.fibo_interval = selected_interval 
-        
-        if tab_fibo_chart.open and final_target.strip():
-            plot_fibonacci_chart(
-                final_target, selected_interval,
-                font_size=st.session_state.fibo_font_size,
-                ma_flags=ma_flags, ma_width=st.session_state.ma_w,
-                show_vol=s_vol, advice_container=advice_placeholder,
+            if current_val:
+                for i, opt in enumerate(search_list):
+                    if current_val == opt:
+                        default_index = i
+                        break
+
+            def selectbox_changed():
+                val = st.session_state.fibo_selectbox
+                if val:
+                    st.session_state.fibo_search_input = normalize_fibo_quick_tag(val)
+                    st.session_state.fibo_interval = "1d"
+                else:
+                    st.session_state.fibo_search_input = ""
+
+            selected_raw = st.selectbox(
+                "🔍 搜尋股票 (可直接輸入股號或股名查找，或點擊上方快捷按鈕)",
+                options=search_list,
+                index=default_index,
+                placeholder="請選擇或輸入...",
+                key="fibo_selectbox",
+                on_change=selectbox_changed
             )
-        elif tab_fibo_chart.open:
-            st.info("請在上方選擇或輸入股票/期貨以顯示圖表。")
+        
+            final_target = normalize_fibo_quick_tag(st.session_state.fibo_search_input)
+        
+            st.write("---")
+            st.write("⚙️ **圖表顯示設定**")
+            col_m1, col_m2, col_m3, col_m4, col_v, col_w = st.columns([1, 1, 1, 1, 1.5, 2.5])
+            s_ma5 = col_m1.checkbox("5MA (橘)", value=True)
+            s_ma10 = col_m2.checkbox("10MA (淺藍)", value=True)
+            s_ma20 = col_m3.checkbox("20MA (綠)", value=True)
+            s_ma60 = col_m4.checkbox("60MA (黃)", value=True)
+            s_vol = col_v.checkbox("📊 顯示成交量", value=True)
+            ma_w = col_w.slider(
+                "均線粗細", min_value=1.0, max_value=5.0, step=0.5,
+                key="ma_w", on_change=lambda: save_fibo_config(save_tags=False), label_visibility="collapsed"
+            )
+        
+            ma_flags = {'5': s_ma5, '10': s_ma10, '20': s_ma20, '60': s_ma60}
+
+            st.write("---")
+            interval_options = {"5m": "5分", "15m": "15分", "60m": "60分", "1d": "日", "1wk": "週", "1mo": "月"}
+            try: default_radio_idx = list(interval_options.keys()).index(st.session_state.fibo_interval)
+            except Exception: default_radio_idx = 0
+
+            interval_col, advice_col = st.columns([1, 3], vertical_alignment="top")
+            selected_interval_label = interval_col.radio(
+                "⏱️ 選擇時間標籤",
+                options=list(interval_options.values()),
+                index=default_radio_idx,
+                horizontal=True
+            )
+            advice_placeholder = advice_col.container()
+        
+            selected_interval = list(interval_options.keys())[list(interval_options.values()).index(selected_interval_label)]
+            st.session_state.fibo_interval = selected_interval 
+        
+            if tab_fibo_chart.open and final_target.strip():
+                plot_fibonacci_chart(
+                    final_target, selected_interval,
+                    font_size=st.session_state.fibo_font_size,
+                    ma_flags=ma_flags, ma_width=st.session_state.ma_w,
+                    show_vol=s_vol, advice_container=advice_placeholder,
+                )
+            elif tab_fibo_chart.open:
+                st.info("請在上方選擇或輸入股票/期貨以顯示圖表。")
 
     with tab_fibo_manual:
-        st.write("📌 **手動輸入高低點，計算費波納契回撤與延伸點位**")
-        col_table, col_empty = st.columns([1, 2])
+        if tab_fibo.open and tab_fibo_manual.open:
+            st.write("📌 **手動輸入高低點，計算費波納契回撤與延伸點位**")
+            col_table, col_empty = st.columns([1, 2])
         
-        with col_table:
-            col_h, col_l = st.columns(2)
-            with col_h:
-                fibo_high = st.number_input("輸入波段高點：", value=None, step=1.0, format="%.12g")
-            with col_l:
-                fibo_low = st.number_input("輸入波段低點：", value=None, step=1.0, format="%.12g")
+            with col_table:
+                col_h, col_l = st.columns(2)
+                with col_h:
+                    fibo_high = st.number_input("輸入波段高點：", value=None, step=1.0, format="%.12g")
+                with col_l:
+                    fibo_low = st.number_input("輸入波段低點：", value=None, step=1.0, format="%.12g")
                 
-            if fibo_high is not None and fibo_low is not None:
-                if fibo_high > 0 and fibo_low > 0 and fibo_high > fibo_low:
-                    diff = fibo_high - fibo_low
-                    ratios_manual = [-2.618, -2.0, -1.618, -1.0, 0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0, 1.618, 2.0, 2.618]
+                if fibo_high is not None and fibo_low is not None:
+                    if fibo_high > 0 and fibo_low > 0 and fibo_high > fibo_low:
+                        diff = fibo_high - fibo_low
+                        ratios_manual = [-2.618, -2.0, -1.618, -1.0, 0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0, 1.618, 2.0, 2.618]
                     
-                    fibo_data = []
-                    for r in ratios_manual:
-                        price = fibo_low + (r * diff)
-                        calc_price = round(price, 2)
-                        r_label = "1" if r == 1.0 else ("0" if r == 0.0 else f"{r:g}")
-                        fibo_data.append({
-                            "比例": r_label,
-                            "計算點位": _format_compact_number(calc_price, 2),
-                            "_raw_r": r 
-                        })
+                        fibo_data = []
+                        for r in ratios_manual:
+                            price = fibo_low + (r * diff)
+                            calc_price = round(price, 2)
+                            r_label = "1" if r == 1.0 else ("0" if r == 0.0 else f"{r:g}")
+                            fibo_data.append({
+                                "比例": r_label,
+                                "計算點位": _format_compact_number(calc_price, 2),
+                                "_raw_r": r 
+                            })
                     
-                    df_fibo = pd.DataFrame(fibo_data)
+                        df_fibo = pd.DataFrame(fibo_data)
                     
-                    def style_fibo_manual(row):
-                        important_ratios = [0.0, 0.382, 0.5, 0.618, 1.0]
-                        if row["_raw_r"] in important_ratios:
-                            return ['background-color: #ffffcc; color: black; font-weight: bold;'] * len(row)
-                        return [''] * len(row)
+                        def style_fibo_manual(row):
+                            important_ratios = [0.0, 0.382, 0.5, 0.618, 1.0]
+                            if row["_raw_r"] in important_ratios:
+                                return ['background-color: #ffffcc; color: black; font-weight: bold;'] * len(row)
+                            return [''] * len(row)
                         
-                    table_height = (len(df_fibo) + 1) * 36
-                    styled_fibo = df_fibo.style.apply(style_fibo_manual, axis=1)
+                        table_height = (len(df_fibo) + 1) * 36
+                        styled_fibo = df_fibo.style.apply(style_fibo_manual, axis=1)
                     
-                    st.dataframe(
-                        styled_fibo, 
-                        width='stretch', 
-                        height=table_height, 
-                        hide_index=True,
-                        column_config={"_raw_r": None}
-                    )
+                        st.dataframe(
+                            styled_fibo, 
+                            width='stretch', 
+                            height=table_height, 
+                            hide_index=True,
+                            column_config={"_raw_r": None}
+                        )
+                    else:
+                        st.warning("波段高點必須大於波段低點且大於0")
                 else:
-                    st.warning("波段高點必須大於波段低點且大於0")
-            else:
-                st.info("請在上方輸入高低點數值開始計算。")
+                    st.info("請在上方輸入高低點數值開始計算。")
 
 
-with tab_db:
-    sub_tab1, sub_tab2, sub_tab3 = st.tabs(
-        ["三大法人買賣超", "台指期籌碼快訊", "處置股"],
-        key="strategy_database_active_tab", on_change="rerun",
-    )
-    
-    with sub_tab1:
-        st.markdown("#### 📊 台股三大法人每日買賣超統計")
-        
-        # 調整預設日期邏輯：若是週六或週日，預設切回上週五
-        today_check = datetime.today()
-        if today_check.weekday() == 5:
-            default_date = today_check - timedelta(days=1)
-        elif today_check.weekday() == 6:
-            default_date = today_check - timedelta(days=2)
-        else:
-            default_date = today_check
+def _render_disposal_subtab():
+    st.markdown("#### 🚨 處置股預測與公告")
 
-        selected_date = st.date_input("選擇日期", default_date)
-        date_str = selected_date.strftime("%Y%m%d")
-        
-        # 加入安全攔截，若發生錯誤則預設為 None
-        database_institutional_active = bool(tab_db.open and sub_tab1.open)
-        try:
-            df_inst = (
-                get_major_institutional_data(date_str)
-                if database_institutional_active else None
-            )
-        except Exception:
-            df_inst = None
-            
-        if df_inst is not None:
-            st.subheader(f"📅 {selected_date.strftime('%Y-%m-%d')} 統計結果")
-            
-            # 建立一個自訂的格式化函數，將原始數字轉為：千分位(+-XXX.XX億)
-            def fmt_with_yi(val):
-                try:
-                    v = float(val)
-                    yi_val = v / 100000000
-                    return f"{int(v):,}  ({_format_compact_number(yi_val, 2, signed=True)}億)"
-                except Exception:
-                    return str(val)
-            
-            # 將自訂格式套用到買進、賣出、買賣差額三個欄位
-            fmt_dict = {col: fmt_with_yi for col in ['買進金額', '賣出金額', '買賣差額']}
-            
-            try:
-                styled_df = df_inst.style.map(color_negative_positive, subset=['買賣差額']).format(fmt_dict)
-            except AttributeError:
-                styled_df = df_inst.style.applymap(color_negative_positive, subset=['買賣差額']).format(fmt_dict)
-            
-            # 使用 columns 進行縮排，不讓表格佔滿全螢幕
-            col_tbl, _ = st.columns([1.5, 1])
-            with col_tbl:
-                st.dataframe(styled_df, width='stretch', hide_index=True)
-            st.caption("數據來源：[台灣證券交易所 (TWSE)](https://www.twse.com.tw/zh/trading/foreign/bfi82u.html)")
-        elif database_institutional_active:
-            st.warning("該日期目前無資料（可能尚未開市或為休假日或證交所 API 觸發防護防阻）。")
-                
-        st.markdown("---")
-        st.markdown("#### 📈 法人當日買賣超個股")
-        inst_tabs = st.tabs(
-            ["外資當日買賣超", "投信當日買賣超", "自營商當日買賣超"],
-            key="institutional_ranking_active_tab", on_change="rerun",
-        )
-        with inst_tabs[0]:
-            if database_institutional_active and inst_tabs[0].open:
-                st.iframe(
-                    fetch_fubon_html("https://fubon-ebrokerdj.fbs.com.tw/Z/ZG/ZGK_D.djhtm"),
-                    height=1185, width=800,
-                )
-        with inst_tabs[1]:
-            if database_institutional_active and inst_tabs[1].open:
-                st.iframe(
-                    fetch_fubon_html("https://fubon-ebrokerdj.fbs.com.tw/Z/ZG/ZGK_DD.djhtm"),
-                    height=1185, width=800,
-                )
-        with inst_tabs[2]:
-            if database_institutional_active and inst_tabs[2].open:
-                st.iframe(
-                    fetch_fubon_html("https://fubon-ebrokerdj.fbs.com.tw/Z/ZG/ZGK_DB.djhtm"),
-                    height=1185, width=800,
-                )
-        
-    with sub_tab2:
-        st.markdown("#### 📑 永豐期貨盤後籌碼自動化工具")
-        
-        if st.button("🔄 刷新最新報告清單"):
-            get_report_list.clear()        # 只清報告清單
-            fetch_and_parse_pdf.clear()   # 只清 PDF 快取
-            st.rerun()
+    # 初始化處置股獨立重整計數器
+    if 'disposal_refresh_idx' not in st.session_state:
+        st.session_state.disposal_refresh_idx = 0
 
-        reports_active = bool(tab_db.open and sub_tab2.open)
-        reports = get_report_list() if reports_active else []
-
-        if not reports:
-            if reports_active:
-                st.warning("目前找不到相關報告，請檢查官網是否變動或稍後再試。")
-        else:
-            latest_report = reports[0]
-            st.markdown(f"### 🔥 最新快訊: {latest_report['日期']} | {latest_report['title']}")
-            
-            with st.spinner("正在下載並自動預覽最新報告..."):
-                data = fetch_and_parse_pdf(latest_report['url'])
-                
-                if data['ratio'] != "N/A" and data['ratio'] != "解析錯誤":
-                    val = float(data['ratio'])
-                    st.metric("散戶小台多空比", f"{val}%", delta=f"{val}%", delta_color="inverse")
-                
-                if data.get('images'):
-                    col_img, _ = st.columns([1, 2])
-                    with col_img:
-                        for img in data['images']:
-                            st.image(img, width='stretch')
-                else:
-                    st.warning("⚠️ 無法自動轉譯為圖片，請使用下方連結開啟。")
-                    
-            st.link_button("📥 點此進入原始報告下載頁面", latest_report['url'])
-            
-            st.divider()
-            st.markdown("#### 📅 歷史報告清單")
-            
-            # 設定7天前的日期界線 (以台灣時間計算，精準到天)
-            tz_tw = pytz.timezone('Asia/Taipei')
-            limit_date = pd.Timestamp(datetime.now(tz_tw).date() - timedelta(days=7))
-            
-            for idx, report in enumerate(reports[1:], 1):
-                show_report = False # 預設改為不顯示
-                
-                try:
-                    # 改用 pandas 處理日期，可自動適應 - 或 / 等不同格式
-                    rep_date = pd.to_datetime(report['日期'])
-                    if rep_date.tzinfo is not None: 
-                        rep_date = rep_date.tz_localize(None)
-                        
-                    if rep_date >= limit_date:
-                        show_report = True
-                except Exception:
-                    # 只有在明確寫 "近期發布" 時才例外顯示
-                    if report['日期'] == "近期發布":
-                        show_report = True
-                        
-                if show_report:
-                    with st.expander(f"📅 {report['日期']} | {report['title']}"):
-                        st.write(f"連結: [點此查看原始 PDF]({report['url']})")
-
-    with sub_tab3:
-        st.markdown("#### 🚨 處置股預測與公告")
-        
-        # 初始化處置股獨立重整計數器
-        if 'disposal_refresh_idx' not in st.session_state:
-            st.session_state.disposal_refresh_idx = 0
-            
+    with st.container():
         refresh_col, official_twse_col, official_tpex_col = st.columns(
             3, gap='small', vertical_alignment='center'
         )
@@ -31692,889 +31691,198 @@ with tab_db:
                 "https://www.tpex.org.tw/zh-tw/announce/market/disposal.html",
                 width='stretch',
             )
-            
-        # 將計數器加入網址參數，藉由改變網址強制 iframe 重新載入
-        refresh_url = f"https://cmfaren.github.io/dispositionforecast/?t={st.session_state.disposal_refresh_idx}"
+
+    # 將計數器加入網址參數，藉由改變網址強制 iframe 重新載入
+    refresh_url = f"https://cmfaren.github.io/dispositionforecast/?t={st.session_state.disposal_refresh_idx}"
+    st.iframe(refresh_url, height=800, width='stretch')
+
+
+with tab_db:
+    sub_tab1, sub_tab2, sub_tab3 = st.tabs(
+        ["三大法人買賣超", "台指期籌碼快訊", "處置股"],
+        key="strategy_database_active_tab", on_change="rerun",
+    )
+    
+    with sub_tab1:
+        database_institutional_active = bool(tab_db.open and sub_tab1.open)
+        if database_institutional_active:
+            st.markdown("#### 📊 台股三大法人每日買賣超統計")
         
-        if tab_db.open and sub_tab3.open:
-            st.iframe(
-                refresh_url,
-                height=800,
-                width='stretch',
-            )
-
-with tab3:
-    # ==========================================
-    # 新增：自訂行事曆存取與 UI 介面
-    # ==========================================
-    CAL_OVERRIDE_FILE = "cal_override.json"
-    CAL_PREFERENCES_FILE = "cal_preferences.json"
-    CALENDAR_EVENT_OPTIONS = [
-        "台股開休市",
-        "台股突發休市公告",
-        "FOMC 利率決議",
-        "美國 CPI",
-        "美國 PPI",
-        "美國核心 PCE",
-        "美國 GDP",
-        "美國 ISM 製造業指數",
-        "美國大非農",
-        "美國小非農 ADP",
-        "美國初領失業金",
-        "美股四巫日",
-        "富台指期結算",
-        "MSCI 季度調整",
-        "指定股票財報",
-        "台股月營收",
-        "美股季度／年度營收",
-    ]
-    LEGACY_US_HIGH_IMPACT_EVENTS = [
-        "FOMC 利率決議", "美國 CPI", "美國大非農", "美國小非農 ADP", "美國初領失業金"
-    ]
-    US_HIGH_IMPACT_EVENTS = [
-        "FOMC 利率決議", "美國 CPI", "美國 PPI", "美國核心 PCE", "美國 GDP",
-        "美國 ISM 製造業指數", "美國大非農", "美國小非農 ADP", "美國初領失業金",
-    ]
-    US_HIGH_IMPACT_DESCRIPTIONS = {
-        "FOMC 利率決議": "聯準會利率決策與政策聲明",
-        "美國 CPI": "消費者物價指數，觀察通膨",
-        "美國 PPI": "生產者物價指數，觀察上游生產成本與通膨壓力",
-        "美國核心 PCE": "BEA 個人消費支出物價指數（排除食品與能源），Fed 重點通膨指標",
-        "美國 GDP": "BEA 國內生產毛額的初值、修正值與終值",
-        "美國 ISM 製造業指數": "ISM 製造業 PMI，觀察製造業景氣擴張或收縮",
-        "美國大非農": "非農就業人數與失業率",
-        "美國小非農 ADP": "ADP 民間就業預估",
-        "美國初領失業金": "每週首次申請失業救濟人數",
-    }
-    TAIWAN_COMPANY_GROUP = "台股公司營收與財報"
-    US_COMPANY_GROUP = "美股公司營收與財報"
-    SETTLEMENT_REBALANCE_GROUP = "國際結算與指數調整"
-    SETTLEMENT_REBALANCE_EVENTS = ["美股四巫日", "富台指期結算", "MSCI 季度調整"]
-    SETTLEMENT_REBALANCE_DESCRIPTIONS = {
-        "美股四巫日": "3／6／9／12 月衍生性商品集中到期；遇美股休市提前",
-        "富台指期結算": "SGX 富台指期每月倒數第二個臺灣交易日結算",
-        "MSCI 季度調整": "2／5／8／11 月最後臺灣交易日收盤執行指數調整",
-    }
-    LEGACY_CALENDAR_GROUP_OPTIONS = [
-        "台股市場與休市", "美國高影響總經", TAIWAN_COMPANY_GROUP, US_COMPANY_GROUP,
-    ]
-    CALENDAR_GROUP_OPTIONS = LEGACY_CALENDAR_GROUP_OPTIONS + [SETTLEMENT_REBALANCE_GROUP]
-    CALENDAR_GROUP_EVENTS = {
-        "台股市場與休市": ["台股開休市", "台股突發休市公告"],
-        "美國高影響總經": US_HIGH_IMPACT_EVENTS,
-        TAIWAN_COMPANY_GROUP: ["台股公司財報", "台股月營收"],
-        US_COMPANY_GROUP: ["美股公司財報", "美股季度／年度營收"],
-        SETTLEMENT_REBALANCE_GROUP: SETTLEMENT_REBALANCE_EVENTS,
-    }
-
-    def normalize_calendar_preferences(saved=None):
-        """將檔案或既有 Streamlit session 的舊版事件設定升級為目前格式。"""
-        default_preferences = {
-            "groups": CALENDAR_GROUP_OPTIONS.copy(),
-            "macro_events": US_HIGH_IMPACT_EVENTS.copy(),
-            "settlement_events": SETTLEMENT_REBALANCE_EVENTS.copy(),
-            "tickers": "2330.TW",
-        }
-        if not isinstance(saved, dict):
-            return default_preferences
-
-        groups_were_saved = "groups" in saved
-        raw_groups = saved.get("groups", [])
-        if isinstance(raw_groups, str):
-            raw_groups = [raw_groups]
-        migrated_groups = []
-        for item in raw_groups if isinstance(raw_groups, (list, tuple, set)) else []:
-            if item in {"個股財報與營收", "公司財報／營收摘要"}:
-                migrated_groups.extend([TAIWAN_COMPANY_GROUP, US_COMPANY_GROUP])
+            # 調整預設日期邏輯：若是週六或週日，預設切回上週五
+            today_check = datetime.today()
+            if today_check.weekday() == 5:
+                default_date = today_check - timedelta(days=1)
+            elif today_check.weekday() == 6:
+                default_date = today_check - timedelta(days=2)
             else:
-                migrated_groups.append(item)
-        raw_groups = migrated_groups
-        # 舊版若使用全部預設群組，自動加入新版的結算／季調群組；自訂群組則維持原設定。
-        if (
-            set(LEGACY_CALENDAR_GROUP_OPTIONS).issubset(set(raw_groups))
-            and SETTLEMENT_REBALANCE_GROUP not in raw_groups
-        ):
-            raw_groups.append(SETTLEMENT_REBALANCE_GROUP)
-        groups = list(dict.fromkeys(
-            item for item in raw_groups
-            if isinstance(item, str) and item in CALENDAR_GROUP_OPTIONS
-        )) if isinstance(raw_groups, (list, tuple, set)) else []
-        if not groups and not groups_were_saved:
-            legacy_events = saved.get("events", [])
-            if isinstance(legacy_events, str):
-                legacy_events = [legacy_events]
-            legacy_events = {
-                item for item in legacy_events if isinstance(item, str)
-            } if isinstance(legacy_events, (list, tuple, set)) else set()
-            groups = [
-                group for group, events in CALENDAR_GROUP_EVENTS.items()
-                if legacy_events.intersection(events)
-            ] or CALENDAR_GROUP_OPTIONS.copy()
+                default_date = today_check
 
-        macro_events_were_saved = "macro_events" in saved
-        raw_macro_events = saved.get("macro_events", saved.get("events", []))
-        if isinstance(raw_macro_events, str):
-            raw_macro_events = [raw_macro_events]
-        raw_macro_event_set = set(raw_macro_events or [])
-        # 舊版若採用完整預設清單，自動帶入新版新增的 GDP／核心 PCE／ISM；自訂子集合則維持原選擇。
-        if set(LEGACY_US_HIGH_IMPACT_EVENTS).issubset(raw_macro_event_set):
-            raw_macro_event_set.update(US_HIGH_IMPACT_EVENTS)
-        macro_events = [
-            item for item in US_HIGH_IMPACT_EVENTS if item in raw_macro_event_set
-        ]
-        if not macro_events and not macro_events_were_saved:
-            macro_events = US_HIGH_IMPACT_EVENTS.copy()
-        settlement_events_were_saved = "settlement_events" in saved
-        raw_settlement_events = saved.get("settlement_events", saved.get("events", []))
-        if isinstance(raw_settlement_events, str):
-            raw_settlement_events = [raw_settlement_events]
-        settlement_events = [
-            item for item in SETTLEMENT_REBALANCE_EVENTS if item in set(raw_settlement_events or [])
-        ]
-        if not settlement_events and not settlement_events_were_saved:
-            settlement_events = SETTLEMENT_REBALANCE_EVENTS.copy()
-        tickers = saved.get("tickers", default_preferences["tickers"])
-        if tickers is None:
-            tickers = default_preferences["tickers"]
-        return {
+            selected_date = st.date_input("選擇日期", default_date)
+            date_str = selected_date.strftime("%Y%m%d")
+        
+            # 加入安全攔截，若發生錯誤則預設為 None
+            try:
+                df_inst = (
+                    get_major_institutional_data(date_str)
+                    if database_institutional_active else None
+                )
+            except Exception:
+                df_inst = None
+            
+            if df_inst is not None:
+                st.subheader(f"📅 {selected_date.strftime('%Y-%m-%d')} 統計結果")
+            
+                # 建立一個自訂的格式化函數，將原始數字轉為：千分位(+-XXX.XX億)
+                def fmt_with_yi(val):
+                    try:
+                        v = float(val)
+                        yi_val = v / 100000000
+                        return f"{int(v):,}  ({_format_compact_number(yi_val, 2, signed=True)}億)"
+                    except Exception:
+                        return str(val)
+            
+                # 將自訂格式套用到買進、賣出、買賣差額三個欄位
+                fmt_dict = {col: fmt_with_yi for col in ['買進金額', '賣出金額', '買賣差額']}
+            
+                try:
+                    styled_df = df_inst.style.map(color_negative_positive, subset=['買賣差額']).format(fmt_dict)
+                except AttributeError:
+                    styled_df = df_inst.style.applymap(color_negative_positive, subset=['買賣差額']).format(fmt_dict)
+            
+                # 使用 columns 進行縮排，不讓表格佔滿全螢幕
+                col_tbl, _ = st.columns([1.5, 1])
+                with col_tbl:
+                    st.dataframe(styled_df, width='stretch', hide_index=True)
+                st.caption("數據來源：[台灣證券交易所 (TWSE)](https://www.twse.com.tw/zh/trading/foreign/bfi82u.html)")
+            elif database_institutional_active:
+                st.warning("該日期目前無資料（可能尚未開市或為休假日或證交所 API 觸發防護防阻）。")
+                
+            st.markdown("---")
+            st.markdown("#### 📈 法人當日買賣超個股")
+            inst_tabs = st.tabs(
+                ["外資當日買賣超", "投信當日買賣超", "自營商當日買賣超"],
+                key="institutional_ranking_active_tab", on_change="rerun",
+            )
+            with inst_tabs[0]:
+                if database_institutional_active and inst_tabs[0].open:
+                    st.iframe(
+                        fetch_fubon_html("https://fubon-ebrokerdj.fbs.com.tw/Z/ZG/ZGK_D.djhtm"),
+                        height=1185, width=800,
+                    )
+            with inst_tabs[1]:
+                if database_institutional_active and inst_tabs[1].open:
+                    st.iframe(
+                        fetch_fubon_html("https://fubon-ebrokerdj.fbs.com.tw/Z/ZG/ZGK_DD.djhtm"),
+                        height=1185, width=800,
+                    )
+            with inst_tabs[2]:
+                if database_institutional_active and inst_tabs[2].open:
+                    st.iframe(
+                        fetch_fubon_html("https://fubon-ebrokerdj.fbs.com.tw/Z/ZG/ZGK_DB.djhtm"),
+                        height=1185, width=800,
+                    )
+        
+    with sub_tab2:
+        reports_active = bool(tab_db.open and sub_tab2.open)
+        if reports_active:
+            st.markdown("#### 📑 永豐期貨盤後籌碼自動化工具")
+        
+            if st.button("🔄 刷新最新報告清單"):
+                get_report_list.clear()        # 只清報告清單
+                fetch_and_parse_pdf.clear()   # 只清 PDF 快取
+                st.rerun()
+
+            reports = get_report_list() if reports_active else []
+
+            if not reports:
+                if reports_active:
+                    st.warning("目前找不到相關報告，請檢查官網是否變動或稍後再試。")
+            else:
+                latest_report = reports[0]
+                st.markdown(f"### 🔥 最新快訊: {latest_report['日期']} | {latest_report['title']}")
+            
+                with st.spinner("正在下載並自動預覽最新報告..."):
+                    data = fetch_and_parse_pdf(latest_report['url'])
+                
+                    if data['ratio'] != "N/A" and data['ratio'] != "解析錯誤":
+                        val = float(data['ratio'])
+                        st.metric("散戶小台多空比", f"{val}%", delta=f"{val}%", delta_color="inverse")
+                
+                    if data.get('images'):
+                        col_img, _ = st.columns([1, 2])
+                        with col_img:
+                            for img in data['images']:
+                                st.image(img, width='stretch')
+                    else:
+                        st.warning("⚠️ 無法自動轉譯為圖片，請使用下方連結開啟。")
+                    
+                st.link_button("📥 點此進入原始報告下載頁面", latest_report['url'])
+            
+                st.divider()
+                st.markdown("#### 📅 歷史報告清單")
+            
+                # 設定7天前的日期界線 (以台灣時間計算，精準到天)
+                tz_tw = pytz.timezone('Asia/Taipei')
+                limit_date = pd.Timestamp(datetime.now(tz_tw).date() - timedelta(days=7))
+            
+                for idx, report in enumerate(reports[1:], 1):
+                    show_report = False # 預設改為不顯示
+                
+                    try:
+                        # 改用 pandas 處理日期，可自動適應 - 或 / 等不同格式
+                        rep_date = pd.to_datetime(report['日期'])
+                        if rep_date.tzinfo is not None: 
+                            rep_date = rep_date.tz_localize(None)
+                        
+                        if rep_date >= limit_date:
+                            show_report = True
+                    except Exception:
+                        # 只有在明確寫 "近期發布" 時才例外顯示
+                        if report['日期'] == "近期發布":
+                            show_report = True
+                        
+                    if show_report:
+                        with st.expander(f"📅 {report['日期']} | {report['title']}"):
+                            st.write(f"連結: [點此查看原始 PDF]({report['url']})")
+
+    with sub_tab3:
+        if tab_db.open and sub_tab3.open:
+            _render_disposal_subtab()
+
+CAL_PREFERENCES_FILE = "cal_preferences.json"
+US_HIGH_IMPACT_EVENTS = [
+    "FOMC 利率決議", "美國 CPI", "美國 PPI", "美國核心 PCE", "美國 GDP",
+    "美國 ISM 製造業指數", "美國大非農", "美國小非農 ADP", "美國初領失業金",
+]
+TAIWAN_COMPANY_GROUP = "台股公司營收與財報"
+US_COMPANY_GROUP = "美股公司營收與財報"
+SETTLEMENT_REBALANCE_GROUP = "國際結算與指數調整"
+SETTLEMENT_REBALANCE_EVENTS = ["美股四巫日", "富台指期結算", "MSCI 季度調整"]
+LEGACY_CALENDAR_GROUP_OPTIONS = [
+    "台股市場與休市", "美國高影響總經", TAIWAN_COMPANY_GROUP, US_COMPANY_GROUP,
+]
+CALENDAR_GROUP_OPTIONS = LEGACY_CALENDAR_GROUP_OPTIONS + [SETTLEMENT_REBALANCE_GROUP]
+
+
+def save_calendar_preferences(groups, macro_events, tickers, events, settlement_events=None):
+    if settlement_events is None:
+        settlement_events = st.session_state.get("calendar_preferences", {}).get(
+            "settlement_events", SETTLEMENT_REBALANCE_EVENTS
+        )
+    try:
+        _write_json_atomic(CAL_PREFERENCES_FILE, {
             "groups": groups,
             "macro_events": macro_events,
             "settlement_events": settlement_events,
-            "tickers": str(tickers),
-        }
-
-    def load_calendar_preferences():
-        if not os.path.exists(CAL_PREFERENCES_FILE):
-            return normalize_calendar_preferences()
-        try:
-            with open(CAL_PREFERENCES_FILE, "r", encoding="utf-8") as file:
-                saved = json.load(file)
-            return normalize_calendar_preferences(saved)
-        except (OSError, ValueError, TypeError):
-            return normalize_calendar_preferences()
-
-    def save_calendar_preferences(groups, macro_events, tickers, events, settlement_events=None):
-        if settlement_events is None:
-            settlement_events = st.session_state.get("calendar_preferences", {}).get(
-                "settlement_events", SETTLEMENT_REBALANCE_EVENTS
-            )
-        try:
-            _write_json_atomic(CAL_PREFERENCES_FILE, {
-                "groups": groups,
-                "macro_events": macro_events,
-                "settlement_events": settlement_events,
-                "events": events,
-                "tickers": tickers,
-                "calendar_events_version": 6,
-            }, indent=2)
-        except OSError:
-            pass
-    
-    def load_cal_overrides():
-        if os.path.exists(CAL_OVERRIDE_FILE):
-            try:
-                with open(CAL_OVERRIDE_FILE, "r", encoding="utf-8") as f:
-                    df = pd.DataFrame(json.load(f))
-                    if not df.empty and "日期" in df.columns:
-                        df["日期"] = pd.to_datetime(df["日期"], errors='coerce').dt.date
-                        return df
-            except (OSError, ValueError, TypeError, json.JSONDecodeError):
-                pass
-        
-        # 預設給予一列空白資料，並確保日期欄位擁有正確的空值型別 (NaT)
-        df = pd.DataFrame([{"日期": pd.NaT, "事件名稱": "", "文字顏色": "白色"}])
-        df["日期"] = pd.to_datetime(df["日期"], errors='coerce').dt.date
-        return df
-        
-    def save_cal_overrides(df):
-        try:
-            # 確保日期格式為字串以利 JSON 儲存
-            df_save = df.copy()
-            df_save['日期'] = df_save['日期'].astype(str)
-            _write_json_atomic(CAL_OVERRIDE_FILE, _json_safe(df_save.to_dict(orient="records")), indent=2)
-        except (OSError, TypeError, ValueError):
-            pass
-
-    if 'cal_overrides' not in st.session_state:
-        st.session_state.cal_overrides = load_cal_overrides()
-    if 'calendar_preferences' not in st.session_state:
-        st.session_state.calendar_preferences = load_calendar_preferences()
-    else:
-        # Streamlit Cloud 部署新版程式時會沿用既有 session，需在讀取欄位前即時遷移。
-        st.session_state.calendar_preferences = normalize_calendar_preferences(st.session_state.calendar_preferences)
-    if 'company_event_snapshot' not in st.session_state:
-        st.session_state.company_event_snapshot = load_company_event_snapshot()
-    else:
-        st.session_state.company_event_snapshot = normalize_company_event_snapshot(st.session_state.company_event_snapshot)
-    apply_room_sheet_restore(GOOGLE_SCOPE_COMPANY, restore_company_backup)
-
-    with st.expander("🌐 網路同步與追蹤事件", expanded=False):
-        st.caption("選擇要顯示的事件；公司資料只讀取獨立分頁的最近快照，不會在切換月份時重新查詢。")
-        if 'calendar_event_groups' in st.session_state:
-            migrated_widget_groups = normalize_calendar_preferences({
-                'groups': st.session_state.calendar_event_groups,
-            })['groups']
-            # Widget state may only be migrated before the widget is created.
-            # Reset stale legacy values so the normalized saved preference becomes its default.
-            if migrated_widget_groups != st.session_state.calendar_event_groups:
-                del st.session_state.calendar_event_groups
-        selected_event_groups = st.multiselect(
-            "追蹤類別",
-            options=CALENDAR_GROUP_OPTIONS,
-            default=st.session_state.calendar_preferences["groups"],
-            key="calendar_event_groups",
-        )
-
-        if "美國高影響總經" in selected_event_groups:
-            selected_macro_events = st.multiselect(
-                "美國高影響總經（勾選要呈現的事件）",
-                options=US_HIGH_IMPACT_EVENTS,
-                default=st.session_state.calendar_preferences.get(
-                    "macro_events", US_HIGH_IMPACT_EVENTS
-                ),
-                key="calendar_macro_events",
-            )
-            with st.expander("高影響總經包含什麼？", expanded=False):
-                st.markdown("\n".join(
-                    f"- **{event_name}**：{US_HIGH_IMPACT_DESCRIPTIONS[event_name]}"
-                    for event_name in US_HIGH_IMPACT_EVENTS
-                ))
-        else:
-            selected_macro_events = []
-
-        if SETTLEMENT_REBALANCE_GROUP in selected_event_groups:
-            selected_settlement_events = st.multiselect(
-                "國際結算與指數調整（勾選要呈現的事件）",
-                options=SETTLEMENT_REBALANCE_EVENTS,
-                default=st.session_state.calendar_preferences.get(
-                    "settlement_events", SETTLEMENT_REBALANCE_EVENTS
-                ),
-                key="calendar_settlement_events",
-            )
-            with st.expander("結算與季調包含什麼？", expanded=False):
-                st.markdown("\n".join(
-                    f"- **{event_name}**：{SETTLEMENT_REBALANCE_DESCRIPTIONS[event_name]}"
-                    for event_name in SETTLEMENT_REBALANCE_EVENTS
-                ))
-        else:
-            selected_settlement_events = []
-
-        selected_event_types = []
-        for group in selected_event_groups:
-            if group not in {"美國高影響總經", SETTLEMENT_REBALANCE_GROUP}:
-                selected_event_types.extend(CALENDAR_GROUP_EVENTS[group])
-        selected_event_types.extend(selected_macro_events)
-        selected_event_types.extend(selected_settlement_events)
-        st.caption(
-            "呈現模式：完整（只顯示已勾選事件）｜目前顯示：" + (
-                "｜".join(selected_event_groups) if selected_event_groups else "未選擇自動事件"
-            ) + (
-                "｜總經：" + "、".join(selected_macro_events)
-                if selected_macro_events else ""
-            ) + (
-                "｜結算季調：" + "、".join(selected_settlement_events)
-                if selected_settlement_events else ""
-            )
-        )
-        snapshot = st.session_state.company_event_snapshot
-        if {TAIWAN_COMPANY_GROUP, US_COMPANY_GROUP}.intersection(selected_event_groups):
-            if snapshot.get("updated_at"):
-                st.caption(f"公司事件快照：{snapshot['updated_at']}｜追蹤：{snapshot.get('tickers', '—')}")
-            else:
-                st.info("尚無公司事件快照；請到「公司營收與財報」分頁同步一次。")
-        update_col, save_col = st.columns(2)
-        with update_col:
-            if st.button("🔄 更新市場行事曆", key="refresh_calendar_network"):
-                fetch_twse_holiday_events.clear()
-                fetch_twse_temporary_closure_events.clear()
-                fetch_fomc_events.clear()
-                fetch_bls_cpi_events.clear()
-                fetch_bls_ppi_events.clear()
-                fetch_bea_release_schedule_html.clear()
-                fetch_bea_core_pce_events.clear()
-                fetch_bea_gdp_events.clear()
-                fetch_ism_manufacturing_events.clear()
-                fetch_bls_employment_events.clear()
-                fetch_tradingview_us_calendar.clear()
-                fetch_adp_employment_events.clear()
-                build_us_initial_claims_events.clear()
-                clear_calendar_source_preload(st.session_state.cal_year)
-                st.toast("已更新市場與總經行事曆；公司資料請在獨立分頁同步。", icon="🔄")
-                st.rerun()
-        with save_col:
-            if st.button("💾 儲存追蹤設定", key="save_calendar_preferences"):
-                st.session_state.calendar_preferences = {
-                    "groups": selected_event_groups,
-                    "macro_events": selected_macro_events,
-                    "settlement_events": selected_settlement_events,
-                    "tickers": st.session_state.calendar_preferences.get("tickers", "2330.TW"),
-                }
-                save_calendar_preferences(
-                    selected_event_groups,
-                    selected_macro_events,
-                    st.session_state.calendar_preferences["tickers"],
-                    selected_event_types,
-                    selected_settlement_events,
-                )
-                st.toast("追蹤設定已儲存。", icon="✅")
-
-    with st.expander("🛠️ 自訂與校正行事曆事件"):
-        st.info("若發現系統預設日期或時間有誤，可在此手動新增或覆寫事件（例如：提前休市、自訂總經數據時間）。")
-        edited_cal_df = st.data_editor(
-            st.session_state.cal_overrides,
-            num_rows="dynamic",
-            column_config={
-                "日期": st.column_config.DateColumn("日期 (YYYY-MM-DD)", required=True),
-                "事件名稱": st.column_config.TextColumn("事件名稱", required=True),
-                "文字顏色": st.column_config.SelectboxColumn(
-                    "文字顏色",
-                    options=["白色", "紅色", "綠色", "黃色", "藍色", "橘色", "紫紅色"],
-                    default="白色"
-                )
-            },
-            key="cal_override_editor",
-            width='stretch'
-        )
-
-        if st.button("💾 儲存行事曆設定", key="btn_save_cal_override"):
-            st.session_state.cal_overrides = edited_cal_df
-            save_cal_overrides(edited_cal_df)
-            st.toast("自訂行事曆已儲存！", icon="✅")
-            st.rerun()
-
-    dividend_events = render_dividend_settings()
-
-    st.caption("行事曆資料來源：TWSE、Federal Reserve、U.S. BLS、U.S. BEA、ISM、U.S. Department of Labor、ADP、Cboe、SGX、MSCI，以及 TradingView 免費經濟日曆備援；公司營收與財報顯示獨立分頁的最近快照。")
-
-    def change_month(delta):
-        st.session_state.cal_month += delta
-        if st.session_state.cal_month > 12:
-            st.session_state.cal_month = 1
-            st.session_state.cal_year += 1
-        elif st.session_state.cal_month < 1:
-            st.session_state.cal_month = 12
-            st.session_state.cal_year -= 1
-        
-        if 'sel_year_box' in st.session_state: del st.session_state['sel_year_box']
-        if 'sel_month_box' in st.session_state: del st.session_state['sel_month_box']
-
-    col_sel_y, col_sel_m = st.columns(2)
-    with col_sel_y:
-        current_calendar_year = now_tw.year
-        year_start = min(2024, st.session_state.cal_year, current_calendar_year - 2)
-        year_end = max(current_calendar_year + 8, st.session_state.cal_year)
-        year_options = list(range(year_start, year_end + 1))
-        current_year_idx = year_options.index(st.session_state.cal_year)
-        new_year = st.selectbox("年份", year_options, index=current_year_idx, key='sel_year_box')
-        if new_year != st.session_state.cal_year:
-            st.session_state.cal_year = new_year
-            st.rerun()
-
-    with col_sel_m:
-        current_month_idx = st.session_state.cal_month - 1
-        new_month = st.selectbox("月份", range(1, 13), index=current_month_idx, key='sel_month_box')
-        if new_month != st.session_state.cal_month:
-            st.session_state.cal_month = new_month
-            st.rerun()
-
-    sel_year = st.session_state.cal_year
-    sel_month = st.session_state.cal_month
-
-    col_prev, col_header, col_next = st.columns([1, 8, 1])
-    with col_prev: st.button("◀️", on_click=change_month, args=(-1,), width='stretch')
-    with col_next: st.button("▶️", on_click=change_month, args=(1,), width='stretch')
-    with col_header: st.markdown(f"<div class='calendar-header'>{sel_year}/{sel_month:02}</div>", unsafe_allow_html=True)
-
-    # 啟動後以單一背景工作預載已儲存的追蹤事件。分頁切換只取完成結果，
-    # 不會重複建立整套網路請求，也不會阻塞股票／期貨頁面。
-    calendar_network_active = bool(tab3.open)
-    calendar_preload_task = schedule_calendar_source_preload(
-        sel_year, selected_event_types,
-    )
-    if calendar_network_active and not calendar_preload_task['event'].is_set():
-        calendar_preload_task['event'].wait(timeout=12)
-    calendar_bundle = (
-        calendar_preload_task.get('result')
-        if calendar_preload_task['event'].is_set()
-        and isinstance(calendar_preload_task.get('result'), dict)
-        else {}
-    )
-    calendar_base_sources = calendar_bundle.get('base', {})
-    selected_calendar_sources = calendar_bundle.get('selected', {})
-    calendar_bundle_errors = list(calendar_bundle.get('errors', []))
-    if calendar_preload_task.get('error'):
-        calendar_bundle_errors.append(calendar_preload_task['error'])
-    if calendar_network_active and not calendar_bundle:
-        st.info('追蹤事件仍在背景載入；目前先顯示上次成功資料。')
-    calendar_last_success = st.session_state.setdefault(
-        '_calendar_source_last_success', {}
-    )
-    calendar_year_cache = calendar_last_success.setdefault(str(sel_year), {})
-    calendar_base_sources, retained_base_sources = merge_calendar_last_success(
-        calendar_base_sources, calendar_year_cache.get('base', {}),
-    )
-    if any(calendar_base_sources.values()):
-        calendar_year_cache['base'] = calendar_base_sources
-    twse_holiday_events = [event for event in calendar_base_sources.get('holidays', [])
-                           if str(event.get('date', '')).startswith(f'{sel_year}-')]
-    twse_temporary_events = calendar_base_sources.get('temporary', [])
-    current_holidays = {
-        (pd.Timestamp(event["date"]).month, pd.Timestamp(event["date"]).day): event["title"]
-        for event in twse_holiday_events if event["closed"]
-    }
-    if not current_holidays:
-        current_holidays = get_holidays(sel_year)
-    temporary_closures = {
-        pd.Timestamp(event["date"]).date(): event for event in twse_temporary_events
-    }
-    taiwan_closed_dates = {
-        date(sel_year, month, day)
-        for (month, day), holiday_name in current_holidays.items()
-        if holiday_name != "封關日"
-    }
-    taiwan_closed_dates.update(temporary_closures.keys())
-
-    # 將使用者選擇的資料來源合併成統一事件格式；台股突發休市永遠覆蓋交易日狀態。
-    network_events = list(twse_temporary_events)
-    calendar_source_counts = {}
-
-    def add_network_source(label, events):
-        event_list = list(events or [])
-        calendar_source_counts[label] = len(event_list)
-        network_events.extend(event_list)
-
-    if calendar_network_active and "台股開休市" in selected_event_types:
-        add_network_source('台股開休市', twse_holiday_events)
-    selected_calendar_sources, retained_selected_sources = merge_calendar_last_success(
-        selected_calendar_sources, calendar_year_cache.get('selected', {}),
-    )
-    if any(selected_calendar_sources.values()):
-        calendar_year_cache['selected'] = selected_calendar_sources
-    release_results = st.session_state.get('_macro_release_results', {}).get(f'{sel_year}-{sel_month:02}', {})
-    selected_calendar_sources = attach_macro_results(selected_calendar_sources, release_results, now_tw)
-    calendar_year_cache['selected'] = selected_calendar_sources
-    render_macro_release_status(sel_year, sel_month, tuple(selected_calendar_sources), calendar_network_active)
-    for source_label, source_events in selected_calendar_sources.items():
-        add_network_source(source_label, source_events)
-    if calendar_bundle_errors:
-        logger.warning(
-            'Calendar source refresh was partial: %s',
-            calendar_bundle_errors,
-        )
-    if retained_base_sources or retained_selected_sources:
-        st.caption(
-            "部分行事曆來源暫時無回應，已沿用本次工作階段的最後成功資料："
-            + "、".join(retained_base_sources + retained_selected_sources)
-            + "。"
-        )
-
-    network_events.extend(dividend_events)
-    company_snapshot = normalize_company_event_snapshot(st.session_state.company_event_snapshot)
-    st.session_state.company_event_snapshot = company_snapshot
-    company_snapshot = selected_company_calendar_snapshot(company_display_snapshot(company_snapshot))
-    earnings_events = list(company_snapshot.get("earnings", {}).get("events", []))
-    legacy_market_by_name = {}
-    for resolved_text in company_snapshot.get("earnings", {}).get("resolved", []):
-        match = re.search(r"→\s*(.*?)（([^（）]+)）", str(resolved_text))
-        if match:
-            legacy_market_by_name[match.group(1).strip()] = (
-                "台股" if re.fullmatch(r"\d{4,6}\.(?:TW|TWO)", match.group(2).strip(), re.I)
-                else "美股"
-            )
-
-    def company_earnings_for_market(market_name):
-        matched = []
-        for event in earnings_events:
-            event_market = event.get("market")
-            if not event_market:
-                ticker = str(event.get("ticker", ""))
-                if ticker:
-                    event_market = (
-                        "台股" if re.fullmatch(r"\d{4,6}\.(?:TW|TWO)", ticker, re.I) else "美股"
-                    )
-                else:
-                    company_name = str(event.get("title", "")).replace(" 財報預估日", "").strip()
-                    event_market = legacy_market_by_name.get(company_name)
-            if event_market == market_name:
-                matched.append(event)
-        return matched
-
-    if TAIWAN_COMPANY_GROUP in selected_event_groups:
-        taiwan_earnings_events = company_earnings_for_market("台股")
-        taiwan_revenue_events = list(company_snapshot.get("taiwan_revenue", {}).get("events", []))
-        network_events.extend(taiwan_earnings_events)
-        network_events.extend(taiwan_revenue_events)
-        network_events.extend(e for e in company_snapshot.get('financials', {}).get('events', []) if e.get('date'))
-        visible_company_events = [
-            event for event in taiwan_earnings_events + taiwan_revenue_events
-            if str(event.get('date', '')).startswith(f'{sel_year}-{sel_month:02d}-')
-        ]
-        st.caption(
-            f"台股公司事件快照：財報 {len(taiwan_earnings_events)} 筆、月營收 {len(taiwan_revenue_events)} 筆；"
-            f"本月顯示 {len(visible_company_events)} 筆。"
-        )
-        if not taiwan_earnings_events and not taiwan_revenue_events:
-            st.info("目前快照沒有可顯示的台股財報／月營收；請到「公司營收與財報」按「同步公司資料」。")
-    if US_COMPANY_GROUP in selected_event_groups:
-        network_events.extend(company_earnings_for_market("美股"))
-        network_events.extend(company_snapshot.get("us_revenue", {}).get("events", []))
-    if "美國高影響總經" in selected_event_groups:
-        source_labels_by_option = {
-            "FOMC 利率決議": "FOMC",
-            "美國 CPI": "CPI",
-            "美國 PPI": "PPI",
-            "美國核心 PCE": "核心 PCE",
-            "美國 GDP": "GDP",
-            "美國 ISM 製造業指數": "ISM 製造業",
-            "美國大非農": "大非農",
-            "美國小非農 ADP": "小非農 ADP",
-            "美國初領失業金": "初領失業金",
-        }
-        selected_source_labels = [
-            source_labels_by_option[event_name]
-            for event_name in selected_macro_events if event_name in source_labels_by_option
-        ]
-        us_count_text = '｜'.join(
-            f"{label} {calendar_source_counts.get(label, 0)} 筆"
-            for label in selected_source_labels
-        )
-        st.caption(f"{sel_year} 高影響事件來源檢查：{us_count_text}。事件已換算為台灣日期與時間。")
-        missing_core_sources = [
-            label for label in selected_source_labels
-            if calendar_source_counts.get(label, 0) == 0
-        ]
-        if missing_core_sources:
-            st.warning("以下資料來源本次未讀到資料：" + '、'.join(missing_core_sources) + "；可按『更新市場行事曆』重試。")
-
-    def get_us_events(y, m):
-        events = {}
-        def add_evt(d, txt, color):
-            if d not in events: events[d] = []
-            events[d].append(f"<div style='color:{color}; font-size:0.8em; margin-top:2px; font-weight:bold;'>{txt}</div>")
-        
-        cal_temp = calendar.Calendar(firstweekday=6)
-        month_days_list = list(cal_temp.itermonthdays2(y, m))
-        
-        # (1) 美股固定休市日期與節日對照表
-        us_holiday_names = {
-            2024: {
-                (1,1): "元旦", (1,15): "馬丁路德金紀念日", (2,19): "總統日", (3,29): "耶穌受難日", 
-                (5,27): "陣亡將士紀念日", (6,19): "六月節", (7,4): "獨立紀念日", (9,2): "勞動節", 
-                (11,28): "感恩節", (12,25): "聖誕節"
-            },
-            2025: {
-                (1,1): "元旦", (1,20): "馬丁路德金紀念日", (2,17): "總統日", (4,18): "耶穌受難日", 
-                (5,26): "陣亡將士紀念日", (6,19): "六月節", (7,4): "獨立紀念日", (9,1): "勞動節", 
-                (11,27): "感恩節", (12,25): "聖誕節"
-            },
-            2026: {
-                (1,1): "元旦", (1,19): "馬丁路德金紀念日", (2,16): "總統日", (4,3): "耶穌受難日", 
-                (5,25): "陣亡將士紀念日", (6,19): "六月節", (7,3): "獨立紀念日", (9,7): "勞動節", 
-                (11,26): "感恩節", (12,25): "聖誕節"
-            }
-        }
-        if y in us_holiday_names:
-            for (hm, hd), name in us_holiday_names[y].items():
-                if hm == m: 
-                    add_evt(hd, f"美股{name}休市", "#B0BEC5")
-        
-        # (2) 美國非農人數公布 (自動判斷美股休市提前與夏令時間)
-        for d, wd in month_days_list:
-            if d != 0 and wd == 4:
-                year_holidays = us_holiday_names.get(y, {})
-                # 檢查該週五是否恰逢美股休市（例如 2026/7/3 獨立紀念日）
-                if (m, d) in year_holidays:
-                    # 提前至週四公布，且因必為夏令時間，固定顯示 20:30
-                    add_evt(d - 1, "美國非農 (20:30)", "#00E5FF")
-                else:
-                    # 正常週五公布，依月份區分夏令(3~11月: 20:30) 與 冬令(12~2月: 21:30)
-                    time_str = "20:30" if 3 <= m <= 11 else "21:30"
-                    add_evt(d, f"美國非農 ({time_str})", "#00E5FF")
-                break
-                
-        # (3) 四巫日 (3,6,9,12月 第三個週五)
-        if m in [3, 6, 9, 12]:
-            fridays = [d for d, wd in month_days_list if d != 0 and wd == 4]
-            if len(fridays) >= 3:
-                add_evt(fridays[2], "四巫日", "#FF00FF") # 洋紅色
-                
-        # (4) 13F報告 (通常在2,5,8,11月的14日或15日，以估算值為主)
-        if m == 2: add_evt(14, "13F報告", "#FFD700") # 金黃色
-        elif m == 5: add_evt(15, "13F報告", "#FFD700")
-        elif m == 8: add_evt(14, "13F報告", "#FFD700")
-        elif m == 11: add_evt(14, "13F報告", "#FFD700")
-        
-        # (5) MSCI季調 (2,5,8,11月最後一個交易日生效)
-        if m in [2, 5, 8, 11]:
-            weekdays = [d for d, wd in month_days_list if d != 0 and wd < 5]
-            if weekdays:
-                add_evt(weekdays[-1], "MSCI季調生效", "#FF9800") # 橘色
-
-        # (6) FOMC (台灣時間，大多為週四凌晨 02:00 或 03:00，整理2024-2026日期)
-        fomc_dates = {
-            2024: [(2,1), (3,21), (5,2), (6,13), (8,1), (9,19), (11,8), (12,19)],
-            2025: [(1,30), (3,20), (5,8), (6,19), (7,31), (9,18), (10,30), (12,11)],
-            2026: [(1,29), (3,19), (5,7), (6,18), (7,30), (9,17), (10,29), (12,10)]
-        }
-        if y in fomc_dates:
-            for fm, fd in fomc_dates[y]:
-                if fm == m: 
-                    time_str = "02:00" if 3 <= m <= 11 else "03:00"
-                    add_evt(fd, f"FOMC ({time_str})", "#FF4500")
-                
-        # (7) 美國CPI公布 (台灣時間 20:30 或 21:30，整理2024-2026日期)
-        cpi_dates = {
-            2024: [(1,11), (2,13), (3,12), (4,10), (5,15), (6,12), (7,11), (8,14), (9,11), (10,10), (11,13), (12,11)],
-            2025: [(1,15), (2,12), (3,12), (4,9), (5,14), (6,11), (7,16), (8,13), (9,10), (10,15), (11,12), (12,10)],
-            2026: [(1,14), (2,11), (3,11), (4,15), (5,13), (6,10), (7,15), (8,12), (9,16), (10,15), (11,12), (12,16)]
-        }
-        if y in cpi_dates:
-            for cm, cd in cpi_dates[y]:
-                if cm == m: 
-                    time_str = "20:30" if 3 <= m <= 11 else "21:30"
-                    add_evt(cd, f"美國CPI ({time_str})", "#00FA9A")
-        
-        return events
-
-    # 不再以程式內的固定日期作為主要來源；保留函數僅相容既有程式結構。
-    us_events = {}
-    network_event_dict = {}
-    for event in network_events:
-        try:
-            event_date = parse_calendar_event_date(event.get("date"))
-            if event_date and event_date.year == sel_year and event_date.month == sel_month:
-                network_event_dict.setdefault(event_date, []).append(event)
-        except (KeyError, TypeError, ValueError):
-            continue
-
-    def is_calendar_market_closed(d_date):
-        if d_date.weekday() >= 5: return True
-        if d_date in temporary_closures: return True
-        name = current_holidays.get((d_date.month, d_date.day), "")
-        if name and name != "封關日": return True
-        return False
-
-    real_settlements = {} 
-    def calculate_month_settlements(y, m):
-        cal_obj = calendar.Calendar(firstweekday=6)
-        days_in_month = cal_obj.itermonthdays(y, m)
-        d_list = [d for d in days_in_month if d != 0]
-        
-        w_count, f_count = 0, 0
-        month_raw_wed, month_raw_fri = [], []
-        
-        for d in d_list:
-            curr = date(y, m, d)
-            if curr.weekday() == 2: w_count += 1; month_raw_wed.append((curr, w_count))
-            if curr.weekday() == 4: f_count += 1; month_raw_fri.append((curr, f_count))
-                
-        monthly_raw = month_raw_wed[2][0] if len(month_raw_wed) >= 3 else None
-        real_monthly_date = None
-        if monthly_raw:
-            check = monthly_raw
-            while is_calendar_market_closed(check): check += timedelta(days=1)
-            real_monthly_date = check
-        
-        local_results = []
-        if monthly_raw: local_results.append((monthly_raw, 'M', f"{m:02}月", real_monthly_date))
-
-        for dt, idx in month_raw_wed:
-            if dt != monthly_raw: local_results.append((dt, 'W', f"{str(y)[2:]}{m:02}W{idx}", real_monthly_date))
-        for dt, idx in month_raw_fri: local_results.append((dt, 'F', f"{str(y)[2:]}{m:02}F{idx}", real_monthly_date))
-        return local_results
-
-    current_month_data = calculate_month_settlements(sel_year, sel_month)
-    if sel_month == 1: prev_y, prev_m = sel_year - 1, 12
-    else: prev_y, prev_m = sel_year, sel_month - 1
-    prev_month_data = calculate_month_settlements(prev_y, prev_m)
-    
-    all_raw_data = prev_month_data + current_month_data
-    
-    for raw_date, s_type, s_code, m_date in all_raw_data:
-        check_date = raw_date
-        while is_calendar_market_closed(check_date):
-            check_date += timedelta(days=1)
-            if (check_date - raw_date).days > 30: break
-        
-        if check_date.year == sel_year and check_date.month == sel_month:
-            if s_type == 'F' and check_date == m_date: continue
-            if check_date not in real_settlements: real_settlements[check_date] = []
-            real_settlements[check_date].append((s_type, s_code))
-
-    cal_obj = calendar.Calendar(firstweekday=6)
-    month_days = cal_obj.monthdayscalendar(sel_year, sel_month)
-
-    # --- 新增：將自訂事件整理為字典以利快速渲染 ---
-    override_dict = {}
-    if not st.session_state.cal_overrides.empty:
-        for _, r in st.session_state.cal_overrides.iterrows():
-            try:
-                if pd.notna(r["日期"]) and str(r["日期"]).strip():
-                    d_obj = pd.to_datetime(r["日期"]).date()
-                    if d_obj.year == sel_year and d_obj.month == sel_month:
-                        if d_obj not in override_dict:
-                            override_dict[d_obj] = []
-                        color_map = {"白色": "#FFFFFF", "紅色": "#FF4B4B", "綠色": "#00E676", "黃色": "#FFD700", "藍色": "#00E5FF", "橘色": "#FF9800", "紫紅色": "#FF00FF"}
-                        raw_col = str(r["文字顏色"]).strip() if pd.notna(r["文字顏色"]) else "白色"
-                        col = color_map.get(raw_col, "#FFFFFF")
-                        event_name = html.escape(str(r["事件名稱"]))
-                        override_dict[d_obj].append(
-                            f"<div style='color:{col}; font-size:0.8em; margin-top:2px; font-weight:bold;'>{event_name}</div>"
-                        )
-            except (KeyError, TypeError, ValueError):
-                continue
-    def calendar_day_content(curr_date):
-        """建立單日事件內容，桌機月曆與手機清單共用，避免兩種版面日期不一致。"""
-        holiday_name = current_holidays.get((curr_date.month, curr_date.day), "")
-        content_html = []
-        if holiday_name:
-            if holiday_name and holiday_name != "封關日": content_html.append(f"<div class='holiday-tag'>{html.escape(holiday_name)}</div>")
-            if holiday_name == "封關日": content_html.append(f"<div style='color:#ff9800; font-size:0.8em;'>{html.escape(holiday_name)}</div>")
-
-        for event in network_event_dict.get(curr_date, []):
-            if event.get("closed") and not event.get("temporary"):
-                continue
-            if event.get("temporary"):
-                detail = html.escape(str(event.get("detail", "")))
-                content_html.append(
-                    "<div style='background:#B71C1C;color:#fff;padding:3px;margin-top:3px;"
-                    "font-size:.78em;font-weight:900;border-radius:3px'>"
-                    f"{html.escape(str(event.get('title', '台股突發休市')))}</div>"
-                )
-                if detail:
-                    content_html.append(f"<div style='color:#FFCDD2;font-size:.72em;margin-top:2px'>{detail}</div>")
-            else:
-                color = "#FF7043" if event.get("source") == "Federal Reserve" else "#00E5FF"
-                if "大非農" in event.get("title", ""):
-                    color = "#FF5252"
-                elif "小非農" in event.get("title", ""):
-                    color = "#FFB74D"
-                elif event.get("impact") == "routine":
-                    color = "#B0BEC5"
-                elif "CPI" in event.get("title", "") or "PPI" in event.get("title", "") or "核心 PCE" in event.get("title", ""):
-                    color = "#00FA9A"
-                elif "GDP" in event.get("title", ""):
-                    color = "#42A5F5"
-                elif "ISM" in event.get("title", ""):
-                    color = "#AB47BC"
-                elif "四巫日" in event.get("title", ""):
-                    color = "#FF00FF"
-                elif "富台" in event.get("title", ""):
-                    color = "#FFB74D"
-                elif "MSCI" in event.get("title", ""):
-                    color = "#FF9800"
-                if "財報" in event.get("title", ""):
-                    color = "#FFD700"
-                if event.get("market") == "台股" and isinstance(event.get("revenue"), dict):
-                    revenue = event.get("revenue", {})
-                    content_html.append(
-                        "<div style='font-size:.8em;margin-top:2px;font-weight:bold'>"
-                        f"<span style='color:#00E676'>{html.escape(taiwan_revenue_calendar_text(revenue))}</span></div>"
-                    )
-                elif event.get("source") == "Yahoo Finance（季度／年度營收）":
-                    revenue = event.get("revenue", {})
-                    qoq, yoy = str(revenue.get("qoq", "--")), str(revenue.get("yoy", "--"))
-                    content_html.append(
-                        "<div style='font-size:.8em;margin-top:2px;font-weight:bold'>"
-                        f"<span style='color:#FFD700'>{html.escape(str(revenue.get('company', '美股營收事件')))} 季營收</span> "
-                        f"<span style='color:{_percent_color(qoq)}'>QoQ{html.escape(qoq)}</span>／"
-                        f"<span style='color:{_percent_color(yoy)}'>YoY{html.escape(yoy)}</span></div>"
-                    )
-                else:
-                    content_html.append(
-                        f"<div style='color:{color};font-size:.8em;margin-top:2px;font-weight:bold'>"
-                        f"{html.escape(str(event.get('title', '未命名事件')))}</div>"
-                    )
-                if event.get("source") == "Yahoo Finance":
-                    time_note = str(event.get("detail", "")).split("；", 1)[0].replace("Yahoo Finance｜", "")
-                    content_html.append(
-                        f"<div style='color:#B0BEC5;font-size:.72em;margin-top:1px'>{html.escape(time_note)}</div>"
-                    )
-
-        content_html.extend(override_dict.get(curr_date, []))
-        infos = sorted(real_settlements.get(curr_date, []), key=lambda item: 0 if item[0] == 'M' else 1)
-        for settlement_type, settlement_code in infos:
-            if settlement_type == 'M':
-                content_html.append(f"<div class='settle-m'>台指期{settlement_code}結算<br>月選結算</div>")
-            elif settlement_type == 'W':
-                content_html.append(f"<div class='settle-w'>週選(三) {settlement_code}</div>")
-            elif settlement_type == 'F':
-                content_html.append(f"<div class='settle-f'>週選(五) {settlement_code}</div>")
-        return ''.join(content_html)
-
-    desktop_cells = ["<div class='calendar-week-head'>週</div>"]
-    desktop_cells.extend(
-        f"<div class='calendar-day-head'>{weekday}</div>" for weekday in ["日", "一", "二", "三", "四", "五", "六"]
-    )
-    mobile_cells = []
-    weekday_names = ["週一", "週二", "週三", "週四", "週五", "週六", "週日"]
-    def calendar_display_week(curr_date):
-        """Sunday-start calendar rows use the following Monday's ISO week consistently."""
-        if curr_date.weekday() == 6:
-            curr_date += timedelta(days=1)
-        return curr_date.isocalendar().week
-
-    for week in month_days:
-        first_valid_day = next((day for day in week if day), None)
-        # 月曆從週日開始，但週次從週一開始；優先取該列週一作為週次基準。
-        iso_anchor_day = week[1] if len(week) > 1 and week[1] else first_valid_day
-        iso_week = calendar_display_week(date(sel_year, sel_month, iso_anchor_day))
-        desktop_cells.append(f"<div class='cal-box cal-week'>W{iso_week}</div>")
-        for day in week:
-            if not day:
-                desktop_cells.append("<div class='cal-box cal-empty'></div>")
-                continue
-            curr_date = date(sel_year, sel_month, day)
-            day_content = calendar_day_content(curr_date)
-            bg_class = "cal-closed" if is_calendar_market_closed(curr_date) else "cal-open"
-            today_class = "today-border" if curr_date == now_tw.date() else ""
-            desktop_cells.append(
-                f"<div class='cal-box {bg_class} {today_class}'><div class='cal-date'>{day}</div>{day_content}</div>"
-            )
-            mobile_cells.append(
-                f"<div class='calendar-mobile-day {bg_class} {today_class}'>"
-                f"<div class='calendar-mobile-date'><span>{sel_month}/{day} {weekday_names[curr_date.weekday()]}</span>"
-                f"<span class='calendar-mobile-week'>W{calendar_display_week(curr_date)}</span></div>"
-                f"{day_content}</div>"
-            )
-
-    st.markdown(
-        f"<div class='calendar-desktop-grid'>{''.join(desktop_cells)}</div>"
-        f"<div class='calendar-mobile-list'>{''.join(mobile_cells)}</div>",
-        unsafe_allow_html=True,
-    )
+            "events": events,
+            "tickers": tickers,
+            "calendar_events_version": 6,
+        }, indent=2)
+    except OSError:
+        pass
 
 
-
-with tab_company:
-    st.markdown("""
-    <style>
-    .company-room-title {
-        margin: 0.1rem 0 0.18rem;
-        color: #f5f7fa;
-        font-size: 1.55rem;
-        line-height: 1.35;
-        font-weight: 760;
-    }
-    .company-room-description { color: #b7c2d0; line-height: 1.7; margin-bottom: 1rem; }
-    .company-step { display: flex; align-items: center; gap: .48rem; margin: 1.15rem 0 .45rem; color: #f5f7fa; font-size: 1.02rem; font-weight: 700; }
-    .company-step-number { display: inline-flex; align-items: center; justify-content: center; width: 1.5rem; height: 1.5rem; border-radius: 50%; background: #1769aa; color: #fff; font-size: .78rem; }
-    </style>
-    <div class='company-room-title'>🏢 公司營收與財報</div>
-    """, unsafe_allow_html=True)
-    st.markdown("<div class='company-room-description'>同步查詢後會自動追蹤公司財報、營收與公開事件。需要顯示在股市行事曆的公司，請於下方另外勾選並儲存。</div>", unsafe_allow_html=True)
-    with st.container(horizontal=True, vertical_alignment='center'):
-        company_restore_url = get_app_secret('gsheet_api_url')
-        if company_restore_url:
-            st.button('☁️ 從 Google Sheet 還原公司資料', key='restore_company_backup',
-                      on_click=request_room_sheet_restore, args=(GOOGLE_SCOPE_COMPANY,))
-        company_tracking_active = bool(tab_company.open or tab3.open)
-        if company_tracking_active:
-            restoring = bool(company_restore_url) and room_sheet_restore_pending(GOOGLE_SCOPE_COMPANY)
-            st.fragment(render_company_tracking_status, run_every=5 if restoring else 60)(True, bool(tab_company.open))
-
-    st.markdown("<div class='company-step'><span class='company-step-number'>1</span>查詢並同步公司</div>", unsafe_allow_html=True)
-
+def _render_company_tracking_body(selected_event_types=()):
     company_input_key = company_tracking_input_key()
     st.session_state.setdefault(company_input_key, st.session_state.company_event_snapshot['tickers'])
     company_ticker_input = st.text_input(
@@ -32665,12 +31973,14 @@ with tab_company:
                 if str(state_key).startswith('revenue_date_'):
                     del st.session_state[state_key]
             company_sync_ok = save_company_event_snapshot(new_snapshot)
-            st.session_state.calendar_preferences["tickers"] = company_ticker_input
+            prefs = st.session_state.setdefault("calendar_preferences", {})
+            prefs["tickers"] = company_ticker_input
+            event_types = list(selected_event_types) if selected_event_types else list(prefs.get("macro_events", [])) + list(prefs.get("settlement_events", []))
             save_calendar_preferences(
-                st.session_state.calendar_preferences.get("groups", CALENDAR_GROUP_OPTIONS),
-                st.session_state.calendar_preferences.get("macro_events", US_HIGH_IMPACT_EVENTS),
+                prefs.get("groups", CALENDAR_GROUP_OPTIONS),
+                prefs.get("macro_events", US_HIGH_IMPACT_EVENTS),
                 company_ticker_input,
-                selected_event_types,
+                event_types,
             )
             if company_sync_errors:
                 st.session_state['_company_sync_notice'] = (
@@ -32787,6 +32097,904 @@ with tab_company:
     summary_cols[2].metric("美股營收", len(snapshot.get("us_revenue", {}).get("events", [])))
     st.markdown("<div class='company-step'><span class='company-step-number'>3</span>查看同步結果</div>", unsafe_allow_html=True)
     render_company_event_snapshot(company_display_snapshot(snapshot))
+
+
+def _ensure_company_event_snapshot_state():
+    if 'company_event_snapshot' not in st.session_state:
+        st.session_state.company_event_snapshot = load_company_event_snapshot()
+    else:
+        st.session_state.company_event_snapshot = normalize_company_event_snapshot(st.session_state.company_event_snapshot)
+    apply_room_sheet_restore(GOOGLE_SCOPE_COMPANY, restore_company_backup)
+
+
+with tab3:
+    if tab3.open:
+        # ==========================================
+        # 新增：自訂行事曆存取與 UI 介面
+        # ==========================================
+        CAL_OVERRIDE_FILE = "cal_override.json"
+        CAL_PREFERENCES_FILE = "cal_preferences.json"
+        CALENDAR_EVENT_OPTIONS = [
+            "台股開休市",
+            "台股突發休市公告",
+            "FOMC 利率決議",
+            "美國 CPI",
+            "美國 PPI",
+            "美國核心 PCE",
+            "美國 GDP",
+            "美國 ISM 製造業指數",
+            "美國大非農",
+            "美國小非農 ADP",
+            "美國初領失業金",
+            "美股四巫日",
+            "富台指期結算",
+            "MSCI 季度調整",
+            "指定股票財報",
+            "台股月營收",
+            "美股季度／年度營收",
+        ]
+        LEGACY_US_HIGH_IMPACT_EVENTS = [
+            "FOMC 利率決議", "美國 CPI", "美國大非農", "美國小非農 ADP", "美國初領失業金"
+        ]
+        US_HIGH_IMPACT_EVENTS = [
+            "FOMC 利率決議", "美國 CPI", "美國 PPI", "美國核心 PCE", "美國 GDP",
+            "美國 ISM 製造業指數", "美國大非農", "美國小非農 ADP", "美國初領失業金",
+        ]
+        US_HIGH_IMPACT_DESCRIPTIONS = {
+            "FOMC 利率決議": "聯準會利率決策與政策聲明",
+            "美國 CPI": "消費者物價指數，觀察通膨",
+            "美國 PPI": "生產者物價指數，觀察上游生產成本與通膨壓力",
+            "美國核心 PCE": "BEA 個人消費支出物價指數（排除食品與能源），Fed 重點通膨指標",
+            "美國 GDP": "BEA 國內生產毛額的初值、修正值與終值",
+            "美國 ISM 製造業指數": "ISM 製造業 PMI，觀察製造業景氣擴張或收縮",
+            "美國大非農": "非農就業人數與失業率",
+            "美國小非農 ADP": "ADP 民間就業預估",
+            "美國初領失業金": "每週首次申請失業救濟人數",
+        }
+        TAIWAN_COMPANY_GROUP = "台股公司營收與財報"
+        US_COMPANY_GROUP = "美股公司營收與財報"
+        SETTLEMENT_REBALANCE_GROUP = "國際結算與指數調整"
+        SETTLEMENT_REBALANCE_EVENTS = ["美股四巫日", "富台指期結算", "MSCI 季度調整"]
+        SETTLEMENT_REBALANCE_DESCRIPTIONS = {
+            "美股四巫日": "3／6／9／12 月衍生性商品集中到期；遇美股休市提前",
+            "富台指期結算": "SGX 富台指期每月倒數第二個臺灣交易日結算",
+            "MSCI 季度調整": "2／5／8／11 月最後臺灣交易日收盤執行指數調整",
+        }
+        LEGACY_CALENDAR_GROUP_OPTIONS = [
+            "台股市場與休市", "美國高影響總經", TAIWAN_COMPANY_GROUP, US_COMPANY_GROUP,
+        ]
+        CALENDAR_GROUP_OPTIONS = LEGACY_CALENDAR_GROUP_OPTIONS + [SETTLEMENT_REBALANCE_GROUP]
+        CALENDAR_GROUP_EVENTS = {
+            "台股市場與休市": ["台股開休市", "台股突發休市公告"],
+            "美國高影響總經": US_HIGH_IMPACT_EVENTS,
+            TAIWAN_COMPANY_GROUP: ["台股公司財報", "台股月營收"],
+            US_COMPANY_GROUP: ["美股公司財報", "美股季度／年度營收"],
+            SETTLEMENT_REBALANCE_GROUP: SETTLEMENT_REBALANCE_EVENTS,
+        }
+
+        def normalize_calendar_preferences(saved=None):
+            """將檔案或既有 Streamlit session 的舊版事件設定升級為目前格式。"""
+            default_preferences = {
+                "groups": CALENDAR_GROUP_OPTIONS.copy(),
+                "macro_events": US_HIGH_IMPACT_EVENTS.copy(),
+                "settlement_events": SETTLEMENT_REBALANCE_EVENTS.copy(),
+                "tickers": "2330.TW",
+            }
+            if not isinstance(saved, dict):
+                return default_preferences
+
+            groups_were_saved = "groups" in saved
+            raw_groups = saved.get("groups", [])
+            if isinstance(raw_groups, str):
+                raw_groups = [raw_groups]
+            migrated_groups = []
+            for item in raw_groups if isinstance(raw_groups, (list, tuple, set)) else []:
+                if item in {"個股財報與營收", "公司財報／營收摘要"}:
+                    migrated_groups.extend([TAIWAN_COMPANY_GROUP, US_COMPANY_GROUP])
+                else:
+                    migrated_groups.append(item)
+            raw_groups = migrated_groups
+            # 舊版若使用全部預設群組，自動加入新版的結算／季調群組；自訂群組則維持原設定。
+            if (
+                set(LEGACY_CALENDAR_GROUP_OPTIONS).issubset(set(raw_groups))
+                and SETTLEMENT_REBALANCE_GROUP not in raw_groups
+            ):
+                raw_groups.append(SETTLEMENT_REBALANCE_GROUP)
+            groups = list(dict.fromkeys(
+                item for item in raw_groups
+                if isinstance(item, str) and item in CALENDAR_GROUP_OPTIONS
+            )) if isinstance(raw_groups, (list, tuple, set)) else []
+            if not groups and not groups_were_saved:
+                legacy_events = saved.get("events", [])
+                if isinstance(legacy_events, str):
+                    legacy_events = [legacy_events]
+                legacy_events = {
+                    item for item in legacy_events if isinstance(item, str)
+                } if isinstance(legacy_events, (list, tuple, set)) else set()
+                groups = [
+                    group for group, events in CALENDAR_GROUP_EVENTS.items()
+                    if legacy_events.intersection(events)
+                ] or CALENDAR_GROUP_OPTIONS.copy()
+
+            macro_events_were_saved = "macro_events" in saved
+            raw_macro_events = saved.get("macro_events", saved.get("events", []))
+            if isinstance(raw_macro_events, str):
+                raw_macro_events = [raw_macro_events]
+            raw_macro_event_set = set(raw_macro_events or [])
+            # 舊版若採用完整預設清單，自動帶入新版新增的 GDP／核心 PCE／ISM；自訂子集合則維持原選擇。
+            if set(LEGACY_US_HIGH_IMPACT_EVENTS).issubset(raw_macro_event_set):
+                raw_macro_event_set.update(US_HIGH_IMPACT_EVENTS)
+            macro_events = [
+                item for item in US_HIGH_IMPACT_EVENTS if item in raw_macro_event_set
+            ]
+            if not macro_events and not macro_events_were_saved:
+                macro_events = US_HIGH_IMPACT_EVENTS.copy()
+            settlement_events_were_saved = "settlement_events" in saved
+            raw_settlement_events = saved.get("settlement_events", saved.get("events", []))
+            if isinstance(raw_settlement_events, str):
+                raw_settlement_events = [raw_settlement_events]
+            settlement_events = [
+                item for item in SETTLEMENT_REBALANCE_EVENTS if item in set(raw_settlement_events or [])
+            ]
+            if not settlement_events and not settlement_events_were_saved:
+                settlement_events = SETTLEMENT_REBALANCE_EVENTS.copy()
+            tickers = saved.get("tickers", default_preferences["tickers"])
+            if tickers is None:
+                tickers = default_preferences["tickers"]
+            return {
+                "groups": groups,
+                "macro_events": macro_events,
+                "settlement_events": settlement_events,
+                "tickers": str(tickers),
+            }
+
+        def load_calendar_preferences():
+            if not os.path.exists(CAL_PREFERENCES_FILE):
+                return normalize_calendar_preferences()
+            try:
+                with open(CAL_PREFERENCES_FILE, "r", encoding="utf-8") as file:
+                    saved = json.load(file)
+                return normalize_calendar_preferences(saved)
+            except (OSError, ValueError, TypeError):
+                return normalize_calendar_preferences()
+
+        def save_calendar_preferences(groups, macro_events, tickers, events, settlement_events=None):
+            if settlement_events is None:
+                settlement_events = st.session_state.get("calendar_preferences", {}).get(
+                    "settlement_events", SETTLEMENT_REBALANCE_EVENTS
+                )
+            try:
+                _write_json_atomic(CAL_PREFERENCES_FILE, {
+                    "groups": groups,
+                    "macro_events": macro_events,
+                    "settlement_events": settlement_events,
+                    "events": events,
+                    "tickers": tickers,
+                    "calendar_events_version": 6,
+                }, indent=2)
+            except OSError:
+                pass
+    
+        def load_cal_overrides():
+            if os.path.exists(CAL_OVERRIDE_FILE):
+                try:
+                    with open(CAL_OVERRIDE_FILE, "r", encoding="utf-8") as f:
+                        df = pd.DataFrame(json.load(f))
+                        if not df.empty and "日期" in df.columns:
+                            df["日期"] = pd.to_datetime(df["日期"], errors='coerce').dt.date
+                            return df
+                except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                    pass
+        
+            # 預設給予一列空白資料，並確保日期欄位擁有正確的空值型別 (NaT)
+            df = pd.DataFrame([{"日期": pd.NaT, "事件名稱": "", "文字顏色": "白色"}])
+            df["日期"] = pd.to_datetime(df["日期"], errors='coerce').dt.date
+            return df
+        
+        def save_cal_overrides(df):
+            try:
+                # 確保日期格式為字串以利 JSON 儲存
+                df_save = df.copy()
+                df_save['日期'] = df_save['日期'].astype(str)
+                _write_json_atomic(CAL_OVERRIDE_FILE, _json_safe(df_save.to_dict(orient="records")), indent=2)
+            except (OSError, TypeError, ValueError):
+                pass
+
+        if 'cal_overrides' not in st.session_state:
+            st.session_state.cal_overrides = load_cal_overrides()
+        if 'calendar_preferences' not in st.session_state:
+            st.session_state.calendar_preferences = load_calendar_preferences()
+        else:
+            # Streamlit Cloud 部署新版程式時會沿用既有 session，需在讀取欄位前即時遷移。
+            st.session_state.calendar_preferences = normalize_calendar_preferences(st.session_state.calendar_preferences)
+        _ensure_company_event_snapshot_state()
+
+        with st.expander("🌐 網路同步與追蹤事件", expanded=False):
+            st.caption("選擇要顯示的事件；公司資料只讀取獨立分頁的最近快照，不會在切換月份時重新查詢。")
+            if 'calendar_event_groups' in st.session_state:
+                migrated_widget_groups = normalize_calendar_preferences({
+                    'groups': st.session_state.calendar_event_groups,
+                })['groups']
+                # Widget state may only be migrated before the widget is created.
+                # Reset stale legacy values so the normalized saved preference becomes its default.
+                if migrated_widget_groups != st.session_state.calendar_event_groups:
+                    del st.session_state.calendar_event_groups
+            selected_event_groups = st.multiselect(
+                "追蹤類別",
+                options=CALENDAR_GROUP_OPTIONS,
+                default=st.session_state.calendar_preferences["groups"],
+                key="calendar_event_groups",
+            )
+
+            if "美國高影響總經" in selected_event_groups:
+                selected_macro_events = st.multiselect(
+                    "美國高影響總經（勾選要呈現的事件）",
+                    options=US_HIGH_IMPACT_EVENTS,
+                    default=st.session_state.calendar_preferences.get(
+                        "macro_events", US_HIGH_IMPACT_EVENTS
+                    ),
+                    key="calendar_macro_events",
+                )
+                with st.expander("高影響總經包含什麼？", expanded=False):
+                    st.markdown("\n".join(
+                        f"- **{event_name}**：{US_HIGH_IMPACT_DESCRIPTIONS[event_name]}"
+                        for event_name in US_HIGH_IMPACT_EVENTS
+                    ))
+            else:
+                selected_macro_events = []
+
+            if SETTLEMENT_REBALANCE_GROUP in selected_event_groups:
+                selected_settlement_events = st.multiselect(
+                    "國際結算與指數調整（勾選要呈現的事件）",
+                    options=SETTLEMENT_REBALANCE_EVENTS,
+                    default=st.session_state.calendar_preferences.get(
+                        "settlement_events", SETTLEMENT_REBALANCE_EVENTS
+                    ),
+                    key="calendar_settlement_events",
+                )
+                with st.expander("結算與季調包含什麼？", expanded=False):
+                    st.markdown("\n".join(
+                        f"- **{event_name}**：{SETTLEMENT_REBALANCE_DESCRIPTIONS[event_name]}"
+                        for event_name in SETTLEMENT_REBALANCE_EVENTS
+                    ))
+            else:
+                selected_settlement_events = []
+
+            selected_event_types = []
+            for group in selected_event_groups:
+                if group not in {"美國高影響總經", SETTLEMENT_REBALANCE_GROUP}:
+                    selected_event_types.extend(CALENDAR_GROUP_EVENTS[group])
+            selected_event_types.extend(selected_macro_events)
+            selected_event_types.extend(selected_settlement_events)
+            st.caption(
+                "呈現模式：完整（只顯示已勾選事件）｜目前顯示：" + (
+                    "｜".join(selected_event_groups) if selected_event_groups else "未選擇自動事件"
+                ) + (
+                    "｜總經：" + "、".join(selected_macro_events)
+                    if selected_macro_events else ""
+                ) + (
+                    "｜結算季調：" + "、".join(selected_settlement_events)
+                    if selected_settlement_events else ""
+                )
+            )
+            snapshot = st.session_state.company_event_snapshot
+            if {TAIWAN_COMPANY_GROUP, US_COMPANY_GROUP}.intersection(selected_event_groups):
+                if snapshot.get("updated_at"):
+                    st.caption(f"公司事件快照：{snapshot['updated_at']}｜追蹤：{snapshot.get('tickers', '—')}")
+                else:
+                    st.info("尚無公司事件快照；請到「公司營收與財報」分頁同步一次。")
+            update_col, save_col = st.columns(2)
+            with update_col:
+                if st.button("🔄 更新市場行事曆", key="refresh_calendar_network"):
+                    fetch_twse_holiday_events.clear()
+                    fetch_twse_temporary_closure_events.clear()
+                    fetch_fomc_events.clear()
+                    fetch_bls_cpi_events.clear()
+                    fetch_bls_ppi_events.clear()
+                    fetch_bea_release_schedule_html.clear()
+                    fetch_bea_core_pce_events.clear()
+                    fetch_bea_gdp_events.clear()
+                    fetch_ism_manufacturing_events.clear()
+                    fetch_bls_employment_events.clear()
+                    fetch_tradingview_us_calendar.clear()
+                    fetch_adp_employment_events.clear()
+                    build_us_initial_claims_events.clear()
+                    clear_calendar_source_preload(st.session_state.cal_year)
+                    st.toast("已更新市場與總經行事曆；公司資料請在獨立分頁同步。", icon="🔄")
+                    st.rerun()
+            with save_col:
+                if st.button("💾 儲存追蹤設定", key="save_calendar_preferences"):
+                    st.session_state.calendar_preferences = {
+                        "groups": selected_event_groups,
+                        "macro_events": selected_macro_events,
+                        "settlement_events": selected_settlement_events,
+                        "tickers": st.session_state.calendar_preferences.get("tickers", "2330.TW"),
+                    }
+                    save_calendar_preferences(
+                        selected_event_groups,
+                        selected_macro_events,
+                        st.session_state.calendar_preferences["tickers"],
+                        selected_event_types,
+                        selected_settlement_events,
+                    )
+                    st.toast("追蹤設定已儲存。", icon="✅")
+
+        with st.expander("🛠️ 自訂與校正行事曆事件"):
+            st.info("若發現系統預設日期或時間有誤，可在此手動新增或覆寫事件（例如：提前休市、自訂總經數據時間）。")
+            edited_cal_df = st.data_editor(
+                st.session_state.cal_overrides,
+                num_rows="dynamic",
+                column_config={
+                    "日期": st.column_config.DateColumn("日期 (YYYY-MM-DD)", required=True),
+                    "事件名稱": st.column_config.TextColumn("事件名稱", required=True),
+                    "文字顏色": st.column_config.SelectboxColumn(
+                        "文字顏色",
+                        options=["白色", "紅色", "綠色", "黃色", "藍色", "橘色", "紫紅色"],
+                        default="白色"
+                    )
+                },
+                key="cal_override_editor",
+                width='stretch'
+            )
+
+            if st.button("💾 儲存行事曆設定", key="btn_save_cal_override"):
+                st.session_state.cal_overrides = edited_cal_df
+                save_cal_overrides(edited_cal_df)
+                st.toast("自訂行事曆已儲存！", icon="✅")
+                st.rerun()
+
+        dividend_events = render_dividend_settings()
+
+        st.caption("行事曆資料來源：TWSE、Federal Reserve、U.S. BLS、U.S. BEA、ISM、U.S. Department of Labor、ADP、Cboe、SGX、MSCI，以及 TradingView 免費經濟日曆備援；公司營收與財報顯示獨立分頁的最近快照。")
+
+        def change_month(delta):
+            st.session_state.cal_month += delta
+            if st.session_state.cal_month > 12:
+                st.session_state.cal_month = 1
+                st.session_state.cal_year += 1
+            elif st.session_state.cal_month < 1:
+                st.session_state.cal_month = 12
+                st.session_state.cal_year -= 1
+        
+            if 'sel_year_box' in st.session_state: del st.session_state['sel_year_box']
+            if 'sel_month_box' in st.session_state: del st.session_state['sel_month_box']
+
+        col_sel_y, col_sel_m = st.columns(2)
+        with col_sel_y:
+            current_calendar_year = now_tw.year
+            year_start = min(2024, st.session_state.cal_year, current_calendar_year - 2)
+            year_end = max(current_calendar_year + 8, st.session_state.cal_year)
+            year_options = list(range(year_start, year_end + 1))
+            current_year_idx = year_options.index(st.session_state.cal_year)
+            new_year = st.selectbox("年份", year_options, index=current_year_idx, key='sel_year_box')
+            if new_year != st.session_state.cal_year:
+                st.session_state.cal_year = new_year
+                st.rerun()
+
+        with col_sel_m:
+            current_month_idx = st.session_state.cal_month - 1
+            new_month = st.selectbox("月份", range(1, 13), index=current_month_idx, key='sel_month_box')
+            if new_month != st.session_state.cal_month:
+                st.session_state.cal_month = new_month
+                st.rerun()
+
+        sel_year = st.session_state.cal_year
+        sel_month = st.session_state.cal_month
+
+        col_prev, col_header, col_next = st.columns([1, 8, 1])
+        with col_prev: st.button("◀️", on_click=change_month, args=(-1,), width='stretch')
+        with col_next: st.button("▶️", on_click=change_month, args=(1,), width='stretch')
+        with col_header: st.markdown(f"<div class='calendar-header'>{sel_year}/{sel_month:02}</div>", unsafe_allow_html=True)
+
+        # 啟動後以單一背景工作預載已儲存的追蹤事件。分頁切換只取完成結果，
+        # 不會重複建立整套網路請求，也不會阻塞股票／期貨頁面。
+        calendar_network_active = bool(tab3.open)
+        calendar_preload_task = schedule_calendar_source_preload(
+            sel_year, selected_event_types,
+        )
+        if calendar_network_active and not calendar_preload_task['event'].is_set():
+            calendar_preload_task['event'].wait(timeout=12)
+        calendar_bundle = (
+            calendar_preload_task.get('result')
+            if calendar_preload_task['event'].is_set()
+            and isinstance(calendar_preload_task.get('result'), dict)
+            else {}
+        )
+        calendar_base_sources = calendar_bundle.get('base', {})
+        selected_calendar_sources = calendar_bundle.get('selected', {})
+        calendar_bundle_errors = list(calendar_bundle.get('errors', []))
+        if calendar_preload_task.get('error'):
+            calendar_bundle_errors.append(calendar_preload_task['error'])
+        if calendar_network_active and not calendar_bundle:
+            st.info('追蹤事件仍在背景載入；目前先顯示上次成功資料。')
+        calendar_last_success = st.session_state.setdefault(
+            '_calendar_source_last_success', {}
+        )
+        calendar_year_cache = calendar_last_success.setdefault(str(sel_year), {})
+        calendar_base_sources, retained_base_sources = merge_calendar_last_success(
+            calendar_base_sources, calendar_year_cache.get('base', {}),
+        )
+        if any(calendar_base_sources.values()):
+            calendar_year_cache['base'] = calendar_base_sources
+        twse_holiday_events = [event for event in calendar_base_sources.get('holidays', [])
+                               if str(event.get('date', '')).startswith(f'{sel_year}-')]
+        twse_temporary_events = calendar_base_sources.get('temporary', [])
+        current_holidays = {
+            (pd.Timestamp(event["date"]).month, pd.Timestamp(event["date"]).day): event["title"]
+            for event in twse_holiday_events if event["closed"]
+        }
+        if not current_holidays:
+            current_holidays = get_holidays(sel_year)
+        temporary_closures = {
+            pd.Timestamp(event["date"]).date(): event for event in twse_temporary_events
+        }
+        taiwan_closed_dates = {
+            date(sel_year, month, day)
+            for (month, day), holiday_name in current_holidays.items()
+            if holiday_name != "封關日"
+        }
+        taiwan_closed_dates.update(temporary_closures.keys())
+
+        # 將使用者選擇的資料來源合併成統一事件格式；台股突發休市永遠覆蓋交易日狀態。
+        network_events = list(twse_temporary_events)
+        calendar_source_counts = {}
+
+        def add_network_source(label, events):
+            event_list = list(events or [])
+            calendar_source_counts[label] = len(event_list)
+            network_events.extend(event_list)
+
+        if calendar_network_active and "台股開休市" in selected_event_types:
+            add_network_source('台股開休市', twse_holiday_events)
+        selected_calendar_sources, retained_selected_sources = merge_calendar_last_success(
+            selected_calendar_sources, calendar_year_cache.get('selected', {}),
+        )
+        if any(selected_calendar_sources.values()):
+            calendar_year_cache['selected'] = selected_calendar_sources
+        release_results = st.session_state.get('_macro_release_results', {}).get(f'{sel_year}-{sel_month:02}', {})
+        selected_calendar_sources = attach_macro_results(selected_calendar_sources, release_results, now_tw)
+        calendar_year_cache['selected'] = selected_calendar_sources
+        render_macro_release_status(sel_year, sel_month, tuple(selected_calendar_sources), calendar_network_active)
+        for source_label, source_events in selected_calendar_sources.items():
+            add_network_source(source_label, source_events)
+        if calendar_bundle_errors:
+            logger.warning(
+                'Calendar source refresh was partial: %s',
+                calendar_bundle_errors,
+            )
+        if retained_base_sources or retained_selected_sources:
+            st.caption(
+                "部分行事曆來源暫時無回應，已沿用本次工作階段的最後成功資料："
+                + "、".join(retained_base_sources + retained_selected_sources)
+                + "。"
+            )
+
+        network_events.extend(dividend_events)
+        company_snapshot = normalize_company_event_snapshot(st.session_state.company_event_snapshot)
+        st.session_state.company_event_snapshot = company_snapshot
+        company_snapshot = selected_company_calendar_snapshot(company_display_snapshot(company_snapshot))
+        earnings_events = list(company_snapshot.get("earnings", {}).get("events", []))
+        legacy_market_by_name = {}
+        for resolved_text in company_snapshot.get("earnings", {}).get("resolved", []):
+            match = re.search(r"→\s*(.*?)（([^（）]+)）", str(resolved_text))
+            if match:
+                legacy_market_by_name[match.group(1).strip()] = (
+                    "台股" if re.fullmatch(r"\d{4,6}\.(?:TW|TWO)", match.group(2).strip(), re.I)
+                    else "美股"
+                )
+
+        def company_earnings_for_market(market_name):
+            matched = []
+            for event in earnings_events:
+                event_market = event.get("market")
+                if not event_market:
+                    ticker = str(event.get("ticker", ""))
+                    if ticker:
+                        event_market = (
+                            "台股" if re.fullmatch(r"\d{4,6}\.(?:TW|TWO)", ticker, re.I) else "美股"
+                        )
+                    else:
+                        company_name = str(event.get("title", "")).replace(" 財報預估日", "").strip()
+                        event_market = legacy_market_by_name.get(company_name)
+                if event_market == market_name:
+                    matched.append(event)
+            return matched
+
+        if TAIWAN_COMPANY_GROUP in selected_event_groups:
+            taiwan_earnings_events = company_earnings_for_market("台股")
+            taiwan_revenue_events = list(company_snapshot.get("taiwan_revenue", {}).get("events", []))
+            network_events.extend(taiwan_earnings_events)
+            network_events.extend(taiwan_revenue_events)
+            network_events.extend(e for e in company_snapshot.get('financials', {}).get('events', []) if e.get('date'))
+            visible_company_events = [
+                event for event in taiwan_earnings_events + taiwan_revenue_events
+                if str(event.get('date', '')).startswith(f'{sel_year}-{sel_month:02d}-')
+            ]
+            st.caption(
+                f"台股公司事件快照：財報 {len(taiwan_earnings_events)} 筆、月營收 {len(taiwan_revenue_events)} 筆；"
+                f"本月顯示 {len(visible_company_events)} 筆。"
+            )
+            if not taiwan_earnings_events and not taiwan_revenue_events:
+                st.info("目前快照沒有可顯示的台股財報／月營收；請到「公司營收與財報」按「同步公司資料」。")
+        if US_COMPANY_GROUP in selected_event_groups:
+            network_events.extend(company_earnings_for_market("美股"))
+            network_events.extend(company_snapshot.get("us_revenue", {}).get("events", []))
+        if "美國高影響總經" in selected_event_groups:
+            source_labels_by_option = {
+                "FOMC 利率決議": "FOMC",
+                "美國 CPI": "CPI",
+                "美國 PPI": "PPI",
+                "美國核心 PCE": "核心 PCE",
+                "美國 GDP": "GDP",
+                "美國 ISM 製造業指數": "ISM 製造業",
+                "美國大非農": "大非農",
+                "美國小非農 ADP": "小非農 ADP",
+                "美國初領失業金": "初領失業金",
+            }
+            selected_source_labels = [
+                source_labels_by_option[event_name]
+                for event_name in selected_macro_events if event_name in source_labels_by_option
+            ]
+            us_count_text = '｜'.join(
+                f"{label} {calendar_source_counts.get(label, 0)} 筆"
+                for label in selected_source_labels
+            )
+            st.caption(f"{sel_year} 高影響事件來源檢查：{us_count_text}。事件已換算為台灣日期與時間。")
+            missing_core_sources = [
+                label for label in selected_source_labels
+                if calendar_source_counts.get(label, 0) == 0
+            ]
+            if missing_core_sources:
+                st.warning("以下資料來源本次未讀到資料：" + '、'.join(missing_core_sources) + "；可按『更新市場行事曆』重試。")
+
+        def get_us_events(y, m):
+            events = {}
+            def add_evt(d, txt, color):
+                if d not in events: events[d] = []
+                events[d].append(f"<div style='color:{color}; font-size:0.8em; margin-top:2px; font-weight:bold;'>{txt}</div>")
+        
+            cal_temp = calendar.Calendar(firstweekday=6)
+            month_days_list = list(cal_temp.itermonthdays2(y, m))
+        
+            # (1) 美股固定休市日期與節日對照表
+            us_holiday_names = {
+                2024: {
+                    (1,1): "元旦", (1,15): "馬丁路德金紀念日", (2,19): "總統日", (3,29): "耶穌受難日", 
+                    (5,27): "陣亡將士紀念日", (6,19): "六月節", (7,4): "獨立紀念日", (9,2): "勞動節", 
+                    (11,28): "感恩節", (12,25): "聖誕節"
+                },
+                2025: {
+                    (1,1): "元旦", (1,20): "馬丁路德金紀念日", (2,17): "總統日", (4,18): "耶穌受難日", 
+                    (5,26): "陣亡將士紀念日", (6,19): "六月節", (7,4): "獨立紀念日", (9,1): "勞動節", 
+                    (11,27): "感恩節", (12,25): "聖誕節"
+                },
+                2026: {
+                    (1,1): "元旦", (1,19): "馬丁路德金紀念日", (2,16): "總統日", (4,3): "耶穌受難日", 
+                    (5,25): "陣亡將士紀念日", (6,19): "六月節", (7,3): "獨立紀念日", (9,7): "勞動節", 
+                    (11,26): "感恩節", (12,25): "聖誕節"
+                }
+            }
+            if y in us_holiday_names:
+                for (hm, hd), name in us_holiday_names[y].items():
+                    if hm == m: 
+                        add_evt(hd, f"美股{name}休市", "#B0BEC5")
+        
+            # (2) 美國非農人數公布 (自動判斷美股休市提前與夏令時間)
+            for d, wd in month_days_list:
+                if d != 0 and wd == 4:
+                    year_holidays = us_holiday_names.get(y, {})
+                    # 檢查該週五是否恰逢美股休市（例如 2026/7/3 獨立紀念日）
+                    if (m, d) in year_holidays:
+                        # 提前至週四公布，且因必為夏令時間，固定顯示 20:30
+                        add_evt(d - 1, "美國非農 (20:30)", "#00E5FF")
+                    else:
+                        # 正常週五公布，依月份區分夏令(3~11月: 20:30) 與 冬令(12~2月: 21:30)
+                        time_str = "20:30" if 3 <= m <= 11 else "21:30"
+                        add_evt(d, f"美國非農 ({time_str})", "#00E5FF")
+                    break
+                
+            # (3) 四巫日 (3,6,9,12月 第三個週五)
+            if m in [3, 6, 9, 12]:
+                fridays = [d for d, wd in month_days_list if d != 0 and wd == 4]
+                if len(fridays) >= 3:
+                    add_evt(fridays[2], "四巫日", "#FF00FF") # 洋紅色
+                
+            # (4) 13F報告 (通常在2,5,8,11月的14日或15日，以估算值為主)
+            if m == 2: add_evt(14, "13F報告", "#FFD700") # 金黃色
+            elif m == 5: add_evt(15, "13F報告", "#FFD700")
+            elif m == 8: add_evt(14, "13F報告", "#FFD700")
+            elif m == 11: add_evt(14, "13F報告", "#FFD700")
+        
+            # (5) MSCI季調 (2,5,8,11月最後一個交易日生效)
+            if m in [2, 5, 8, 11]:
+                weekdays = [d for d, wd in month_days_list if d != 0 and wd < 5]
+                if weekdays:
+                    add_evt(weekdays[-1], "MSCI季調生效", "#FF9800") # 橘色
+
+            # (6) FOMC (台灣時間，大多為週四凌晨 02:00 或 03:00，整理2024-2026日期)
+            fomc_dates = {
+                2024: [(2,1), (3,21), (5,2), (6,13), (8,1), (9,19), (11,8), (12,19)],
+                2025: [(1,30), (3,20), (5,8), (6,19), (7,31), (9,18), (10,30), (12,11)],
+                2026: [(1,29), (3,19), (5,7), (6,18), (7,30), (9,17), (10,29), (12,10)]
+            }
+            if y in fomc_dates:
+                for fm, fd in fomc_dates[y]:
+                    if fm == m: 
+                        time_str = "02:00" if 3 <= m <= 11 else "03:00"
+                        add_evt(fd, f"FOMC ({time_str})", "#FF4500")
+                
+            # (7) 美國CPI公布 (台灣時間 20:30 或 21:30，整理2024-2026日期)
+            cpi_dates = {
+                2024: [(1,11), (2,13), (3,12), (4,10), (5,15), (6,12), (7,11), (8,14), (9,11), (10,10), (11,13), (12,11)],
+                2025: [(1,15), (2,12), (3,12), (4,9), (5,14), (6,11), (7,16), (8,13), (9,10), (10,15), (11,12), (12,10)],
+                2026: [(1,14), (2,11), (3,11), (4,15), (5,13), (6,10), (7,15), (8,12), (9,16), (10,15), (11,12), (12,16)]
+            }
+            if y in cpi_dates:
+                for cm, cd in cpi_dates[y]:
+                    if cm == m: 
+                        time_str = "20:30" if 3 <= m <= 11 else "21:30"
+                        add_evt(cd, f"美國CPI ({time_str})", "#00FA9A")
+        
+            return events
+
+        # 不再以程式內的固定日期作為主要來源；保留函數僅相容既有程式結構。
+        us_events = {}
+        network_event_dict = {}
+        for event in network_events:
+            try:
+                event_date = parse_calendar_event_date(event.get("date"))
+                if event_date and event_date.year == sel_year and event_date.month == sel_month:
+                    network_event_dict.setdefault(event_date, []).append(event)
+            except (KeyError, TypeError, ValueError):
+                continue
+
+        def is_calendar_market_closed(d_date):
+            if d_date.weekday() >= 5: return True
+            if d_date in temporary_closures: return True
+            name = current_holidays.get((d_date.month, d_date.day), "")
+            if name and name != "封關日": return True
+            return False
+
+        real_settlements = {} 
+        def calculate_month_settlements(y, m):
+            cal_obj = calendar.Calendar(firstweekday=6)
+            days_in_month = cal_obj.itermonthdays(y, m)
+            d_list = [d for d in days_in_month if d != 0]
+        
+            w_count, f_count = 0, 0
+            month_raw_wed, month_raw_fri = [], []
+        
+            for d in d_list:
+                curr = date(y, m, d)
+                if curr.weekday() == 2: w_count += 1; month_raw_wed.append((curr, w_count))
+                if curr.weekday() == 4: f_count += 1; month_raw_fri.append((curr, f_count))
+                
+            monthly_raw = month_raw_wed[2][0] if len(month_raw_wed) >= 3 else None
+            real_monthly_date = None
+            if monthly_raw:
+                check = monthly_raw
+                while is_calendar_market_closed(check): check += timedelta(days=1)
+                real_monthly_date = check
+        
+            local_results = []
+            if monthly_raw: local_results.append((monthly_raw, 'M', f"{m:02}月", real_monthly_date))
+
+            for dt, idx in month_raw_wed:
+                if dt != monthly_raw: local_results.append((dt, 'W', f"{str(y)[2:]}{m:02}W{idx}", real_monthly_date))
+            for dt, idx in month_raw_fri: local_results.append((dt, 'F', f"{str(y)[2:]}{m:02}F{idx}", real_monthly_date))
+            return local_results
+
+        current_month_data = calculate_month_settlements(sel_year, sel_month)
+        if sel_month == 1: prev_y, prev_m = sel_year - 1, 12
+        else: prev_y, prev_m = sel_year, sel_month - 1
+        prev_month_data = calculate_month_settlements(prev_y, prev_m)
+    
+        all_raw_data = prev_month_data + current_month_data
+    
+        for raw_date, s_type, s_code, m_date in all_raw_data:
+            check_date = raw_date
+            while is_calendar_market_closed(check_date):
+                check_date += timedelta(days=1)
+                if (check_date - raw_date).days > 30: break
+        
+            if check_date.year == sel_year and check_date.month == sel_month:
+                if s_type == 'F' and check_date == m_date: continue
+                if check_date not in real_settlements: real_settlements[check_date] = []
+                real_settlements[check_date].append((s_type, s_code))
+
+        cal_obj = calendar.Calendar(firstweekday=6)
+        month_days = cal_obj.monthdayscalendar(sel_year, sel_month)
+
+        # --- 新增：將自訂事件整理為字典以利快速渲染 ---
+        override_dict = {}
+        if not st.session_state.cal_overrides.empty:
+            for _, r in st.session_state.cal_overrides.iterrows():
+                try:
+                    if pd.notna(r["日期"]) and str(r["日期"]).strip():
+                        d_obj = pd.to_datetime(r["日期"]).date()
+                        if d_obj.year == sel_year and d_obj.month == sel_month:
+                            if d_obj not in override_dict:
+                                override_dict[d_obj] = []
+                            color_map = {"白色": "#FFFFFF", "紅色": "#FF4B4B", "綠色": "#00E676", "黃色": "#FFD700", "藍色": "#00E5FF", "橘色": "#FF9800", "紫紅色": "#FF00FF"}
+                            raw_col = str(r["文字顏色"]).strip() if pd.notna(r["文字顏色"]) else "白色"
+                            col = color_map.get(raw_col, "#FFFFFF")
+                            event_name = html.escape(str(r["事件名稱"]))
+                            override_dict[d_obj].append(
+                                f"<div style='color:{col}; font-size:0.8em; margin-top:2px; font-weight:bold;'>{event_name}</div>"
+                            )
+                except (KeyError, TypeError, ValueError):
+                    continue
+        def calendar_day_content(curr_date):
+            """建立單日事件內容，桌機月曆與手機清單共用，避免兩種版面日期不一致。"""
+            holiday_name = current_holidays.get((curr_date.month, curr_date.day), "")
+            content_html = []
+            if holiday_name:
+                if holiday_name and holiday_name != "封關日": content_html.append(f"<div class='holiday-tag'>{html.escape(holiday_name)}</div>")
+                if holiday_name == "封關日": content_html.append(f"<div style='color:#ff9800; font-size:0.8em;'>{html.escape(holiday_name)}</div>")
+
+            for event in network_event_dict.get(curr_date, []):
+                if event.get("closed") and not event.get("temporary"):
+                    continue
+                if event.get("temporary"):
+                    detail = html.escape(str(event.get("detail", "")))
+                    content_html.append(
+                        "<div style='background:#B71C1C;color:#fff;padding:3px;margin-top:3px;"
+                        "font-size:.78em;font-weight:900;border-radius:3px'>"
+                        f"{html.escape(str(event.get('title', '台股突發休市')))}</div>"
+                    )
+                    if detail:
+                        content_html.append(f"<div style='color:#FFCDD2;font-size:.72em;margin-top:2px'>{detail}</div>")
+                else:
+                    color = "#FF7043" if event.get("source") == "Federal Reserve" else "#00E5FF"
+                    if "大非農" in event.get("title", ""):
+                        color = "#FF5252"
+                    elif "小非農" in event.get("title", ""):
+                        color = "#FFB74D"
+                    elif event.get("impact") == "routine":
+                        color = "#B0BEC5"
+                    elif "CPI" in event.get("title", "") or "PPI" in event.get("title", "") or "核心 PCE" in event.get("title", ""):
+                        color = "#00FA9A"
+                    elif "GDP" in event.get("title", ""):
+                        color = "#42A5F5"
+                    elif "ISM" in event.get("title", ""):
+                        color = "#AB47BC"
+                    elif "四巫日" in event.get("title", ""):
+                        color = "#FF00FF"
+                    elif "富台" in event.get("title", ""):
+                        color = "#FFB74D"
+                    elif "MSCI" in event.get("title", ""):
+                        color = "#FF9800"
+                    if "財報" in event.get("title", ""):
+                        color = "#FFD700"
+                    if event.get("market") == "台股" and isinstance(event.get("revenue"), dict):
+                        revenue = event.get("revenue", {})
+                        content_html.append(
+                            "<div style='font-size:.8em;margin-top:2px;font-weight:bold'>"
+                            f"<span style='color:#00E676'>{html.escape(taiwan_revenue_calendar_text(revenue))}</span></div>"
+                        )
+                    elif event.get("source") == "Yahoo Finance（季度／年度營收）":
+                        revenue = event.get("revenue", {})
+                        qoq, yoy = str(revenue.get("qoq", "--")), str(revenue.get("yoy", "--"))
+                        content_html.append(
+                            "<div style='font-size:.8em;margin-top:2px;font-weight:bold'>"
+                            f"<span style='color:#FFD700'>{html.escape(str(revenue.get('company', '美股營收事件')))} 季營收</span> "
+                            f"<span style='color:{_percent_color(qoq)}'>QoQ{html.escape(qoq)}</span>／"
+                            f"<span style='color:{_percent_color(yoy)}'>YoY{html.escape(yoy)}</span></div>"
+                        )
+                    else:
+                        content_html.append(
+                            f"<div style='color:{color};font-size:.8em;margin-top:2px;font-weight:bold'>"
+                            f"{html.escape(str(event.get('title', '未命名事件')))}</div>"
+                        )
+                    if event.get("source") == "Yahoo Finance":
+                        time_note = str(event.get("detail", "")).split("；", 1)[0].replace("Yahoo Finance｜", "")
+                        content_html.append(
+                            f"<div style='color:#B0BEC5;font-size:.72em;margin-top:1px'>{html.escape(time_note)}</div>"
+                        )
+
+            content_html.extend(override_dict.get(curr_date, []))
+            infos = sorted(real_settlements.get(curr_date, []), key=lambda item: 0 if item[0] == 'M' else 1)
+            for settlement_type, settlement_code in infos:
+                if settlement_type == 'M':
+                    content_html.append(f"<div class='settle-m'>台指期{settlement_code}結算<br>月選結算</div>")
+                elif settlement_type == 'W':
+                    content_html.append(f"<div class='settle-w'>週選(三) {settlement_code}</div>")
+                elif settlement_type == 'F':
+                    content_html.append(f"<div class='settle-f'>週選(五) {settlement_code}</div>")
+            return ''.join(content_html)
+
+        desktop_cells = ["<div class='calendar-week-head'>週</div>"]
+        desktop_cells.extend(
+            f"<div class='calendar-day-head'>{weekday}</div>" for weekday in ["日", "一", "二", "三", "四", "五", "六"]
+        )
+        mobile_cells = []
+        weekday_names = ["週一", "週二", "週三", "週四", "週五", "週六", "週日"]
+        def calendar_display_week(curr_date):
+            """Sunday-start calendar rows use the following Monday's ISO week consistently."""
+            if curr_date.weekday() == 6:
+                curr_date += timedelta(days=1)
+            return curr_date.isocalendar().week
+
+        for week in month_days:
+            first_valid_day = next((day for day in week if day), None)
+            # 月曆從週日開始，但週次從週一開始；優先取該列週一作為週次基準。
+            iso_anchor_day = week[1] if len(week) > 1 and week[1] else first_valid_day
+            iso_week = calendar_display_week(date(sel_year, sel_month, iso_anchor_day))
+            desktop_cells.append(f"<div class='cal-box cal-week'>W{iso_week}</div>")
+            for day in week:
+                if not day:
+                    desktop_cells.append("<div class='cal-box cal-empty'></div>")
+                    continue
+                curr_date = date(sel_year, sel_month, day)
+                day_content = calendar_day_content(curr_date)
+                bg_class = "cal-closed" if is_calendar_market_closed(curr_date) else "cal-open"
+                today_class = "today-border" if curr_date == now_tw.date() else ""
+                desktop_cells.append(
+                    f"<div class='cal-box {bg_class} {today_class}'><div class='cal-date'>{day}</div>{day_content}</div>"
+                )
+                mobile_cells.append(
+                    f"<div class='calendar-mobile-day {bg_class} {today_class}'>"
+                    f"<div class='calendar-mobile-date'><span>{sel_month}/{day} {weekday_names[curr_date.weekday()]}</span>"
+                    f"<span class='calendar-mobile-week'>W{calendar_display_week(curr_date)}</span></div>"
+                    f"{day_content}</div>"
+                )
+
+        st.markdown(
+            f"<div class='calendar-desktop-grid'>{''.join(desktop_cells)}</div>"
+            f"<div class='calendar-mobile-list'>{''.join(mobile_cells)}</div>",
+            unsafe_allow_html=True,
+        )
+
+
+
+with tab_company:
+    if tab_company.open or tab3.open:
+        _ensure_company_event_snapshot_state()
+    if tab_company.open:
+        st.markdown("""
+        <style>
+        .company-room-title {
+            margin: 0.1rem 0 0.18rem;
+            color: #f5f7fa;
+            font-size: 1.55rem;
+            line-height: 1.35;
+            font-weight: 760;
+        }
+        .company-room-description { color: #b7c2d0; line-height: 1.7; margin-bottom: 1rem; }
+        .company-step { display: flex; align-items: center; gap: .48rem; margin: 1.15rem 0 .45rem; color: #f5f7fa; font-size: 1.02rem; font-weight: 700; }
+        .company-step-number { display: inline-flex; align-items: center; justify-content: center; width: 1.5rem; height: 1.5rem; border-radius: 50%; background: #1769aa; color: #fff; font-size: .78rem; }
+        </style>
+        <div class='company-room-title'>🏢 公司營收與財報</div>
+        """, unsafe_allow_html=True)
+        st.markdown("<div class='company-room-description'>同步查詢後會自動追蹤公司財報、營收與公開事件。需要顯示在股市行事曆的公司，請於下方另外勾選並儲存。</div>", unsafe_allow_html=True)
+    with st.container(horizontal=True, vertical_alignment='center'):
+        company_restore_url = get_app_secret('gsheet_api_url')
+        if tab_company.open and company_restore_url:
+            st.button('☁️ 從 Google Sheet 還原公司資料', key='restore_company_backup',
+                      on_click=request_room_sheet_restore, args=(GOOGLE_SCOPE_COMPANY,))
+        company_tracking_active = bool(tab_company.open or tab3.open)
+        if company_tracking_active:
+            restoring = bool(company_restore_url) and room_sheet_restore_pending(GOOGLE_SCOPE_COMPANY)
+            st.fragment(render_company_tracking_status, run_every=5 if restoring else 60)(True, bool(tab_company.open))
+
+    st.markdown(
+        "<div class='company-step'><span class='company-step-number'>1</span>查詢並同步公司</div>",
+        unsafe_allow_html=True,
+    ) if tab_company.open else None
+    if tab_company.open:
+
+        _render_company_tracking_body(locals().get('selected_event_types', ()))
+    elif tab3.open:
+        _snapshot_mig = company_display_snapshot(st.session_state.company_event_snapshot)
+        _options_mig = list(dict.fromkeys(company_calendar_key(e) for e in _snapshot_mig.get('events', [])))
+        _cal_key_mig = company_tracking_input_key('company_calendar_selection')
+        _prev_mig = st.session_state.get(_cal_key_mig, _snapshot_mig['calendar_companies'])
+        _migrated_mig = normalize_company_event_snapshot({
+            **_snapshot_mig, 'calendar_companies': _prev_mig,
+        })['calendar_companies']
+        _vis_mig = [value for value in _migrated_mig if value in _options_mig]
+        if _cal_key_mig not in st.session_state or _vis_mig != _prev_mig:
+            st.session_state[_cal_key_mig] = _vis_mig
 
 
 if tab1.open:

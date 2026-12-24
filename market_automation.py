@@ -13,10 +13,14 @@ import numpy as np
 import pandas as pd
 
 
+def _clone_rows(rows):
+    return rows.copy(deep=True) if isinstance(rows, pd.DataFrame) else copy.deepcopy(rows)
+
+
 class IntradayBackground:
     """One serial server timer per connected browser; no Streamlit state or writes."""
 
-    def __init__(self, alive, disconnected_grace=120):
+    def __init__(self, alive, disconnected_grace=45):
         self.alive, self.disconnected_grace = alive, disconnected_grace
         self.lock = threading.RLock()
         self.wake = threading.Event()
@@ -45,7 +49,7 @@ class IntradayBackground:
                 prior['cancelled'] = True
                 if not prior['running']:
                     self._release(prior)
-            self.jobs[room] = {'room':room, 'signature': signature, 'rows': copy.deepcopy(rows),
+            self.jobs[room] = {'room':room, 'signature': signature, 'rows': _clone_rows(rows),
                                'seconds': seconds, 'update': update, 'ready': ready,
                                'release': release, 'resource': resource, 'next': 0, 'result': None,
                                'running': False, 'cancelled': False, 'low_priority': low_priority}
@@ -54,7 +58,7 @@ class IntradayBackground:
     def result(self, room):
         with self.lock:
             value = self.jobs.get(room, {}).get('result')
-            return {**value, 'rows': copy.deepcopy(value['rows'])} if value else None
+            return {**value, 'rows': _clone_rows(value['rows'])} if value else None
 
     def remove(self, room):
         with self.lock:
@@ -116,7 +120,7 @@ class IntradayBackground:
                 try:
                     outside = not job['ready']()
                     if not outside:
-                        rows, count = job['update'](copy.deepcopy(rows))
+                        rows, count = job['update'](_clone_rows(rows))
                     version = data_version(rows.to_dict('records') if isinstance(rows, pd.DataFrame) else rows)
                 except Exception as exc:
                     rows, count, error = job['rows'], 0, type(exc).__name__

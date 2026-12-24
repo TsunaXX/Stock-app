@@ -1626,6 +1626,7 @@ class ModelTracker:
         self.archive_requests = frozenset()
         self.write_lock = threading.RLock()
         self._db_attempts = threading.local()
+        self._last_wal_checkpoint = time.monotonic()
         with self._observe_db_lock('journal_mode'), closing(self.db()) as db:
             db.execute('PRAGMA journal_mode=WAL')
         with self.write_db() as db:
@@ -1669,7 +1670,10 @@ class ModelTracker:
                 self.sync_thread.start()
 
     def db(self):
-        return sqlite3.connect(self.path, timeout=5)
+        conn = sqlite3.connect(self.path, timeout=5)
+        conn.execute('PRAGMA synchronous=NORMAL')
+        conn.execute('PRAGMA wal_autocheckpoint=400')
+        return conn
 
     @contextmanager
     def write_db(self):
@@ -2892,8 +2896,14 @@ class ModelTracker:
                 self.revision += 1
 
         for key, lease in list(self.leases.items()):
-            if isinstance(key, tuple) and now - lease[0] > lease[1] and self.leases.get(key) == lease:
+            max_age = lease[1] if isinstance(key, tuple) else max(lease[1] * 4, 3600)
+            if now - lease[0] > max_age and self.leases.get(key) == lease:
                 self.leases.pop(key, None)
+        for cache_name in ('entry_permissions', 'source_quotes', 'primary_streams'):
+            cache = getattr(self, cache_name, None)
+            if isinstance(cache, dict) and len(cache) > 256:
+                for old_key in list(cache)[:-256]:
+                    cache.pop(old_key, None)
 
     def _advance_with_gap_capture(self, db, row, quote):
         result = advance(row, quote)
@@ -3401,6 +3411,13 @@ class ModelTracker:
                         self.sync()
                     if self.archive_requests:
                         self.load_event_archive(sorted(self.archive_requests)[0])
+                    if time.monotonic() - getattr(self, '_last_wal_checkpoint', 0) >= 600:
+                        self._last_wal_checkpoint = time.monotonic()
+                        try:
+                            with closing(self.db()) as db:
+                                db.execute('PRAGMA wal_checkpoint(PASSIVE)')
+                        except sqlite3.Error:
+                            pass
                     failures = 0
                 except Exception as exc:
                     failures = min(6, failures + 1) if enabled('health') else 0
