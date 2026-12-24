@@ -30093,8 +30093,204 @@ if tab1.open and stock_strategy_tab.open:
 
                 render_stock_independent_table()
 
-def _render_swing_profit_tab(trading_costs):
-    with st.container():
+with tab2:
+    trading_costs = load_model_tracking_costs()
+    model_tab, tab2_1, tab2_2, tab2_3, tab_costs = st.tabs(
+        ["📊 模型勝率追蹤", "💹 當沖損益室", "📈 波段信用室", "🧾 期權交易室", "⚙️ 費用設定"],
+        default="📊 模型勝率追蹤",
+        key="profit_room_active_tab", on_change="rerun",
+    )
+    
+    with model_tab:
+        if tab2.open and model_tab.open:
+            render_model_tracking_room()
+
+    with tab_costs:
+        if tab2.open and tab_costs.open:
+            render_trading_cost_settings()
+
+    with tab2_1:
+        if tab2.open and tab2_1.open:
+            c1, c2, c5 = st.columns(3)
+            with c1:
+                calc_price = st.number_input("基準價格", min_value=0.01, value=max(0.01, float(st.session_state.calc_base_price)), step=0.01, format="%.12g", key="input_base_price")
+                if calc_price != st.session_state.calc_base_price:
+                    st.session_state.calc_base_price = calc_price
+                    st.session_state.calc_view_price = apply_tick_rules(calc_price)
+            with c2: shares = st.number_input("股數", min_value=1, value=trading_costs['stock_shares'], step=1000, key='daytrade_shares')
+            discount = trading_costs['stock_discount']
+            min_fee = trading_costs['stock_min_fee']
+            with c5: tick_count = st.number_input("顯示檔數 (檔)", value=10, min_value=1, max_value=50, step=1)
+            direction = st.radio("交易方向", ["當沖多 (先買後賣)", "當沖空 (先賣後買)"], horizontal=True)
+
+            stop_col1, stop_col2, _ = st.columns([1, 1, 3])
+            with stop_col1:
+                day_stop_loss_percent = st.number_input(
+                    "停損幅度 (%)", value=5.0, min_value=0.0, max_value=100.0,
+                    step=0.5, format="%.12g", key="day_stop_loss_percent"
+                )
+            with stop_col2:
+                day_is_long = direction.startswith("當沖多")
+                day_stop_price = calculate_stop_loss_price(calc_price, day_stop_loss_percent, day_is_long)
+                day_stop_delta = -day_stop_loss_percent if day_is_long else day_stop_loss_percent
+                st.metric(
+                    "停損價", fmt_price(day_stop_price), f"{day_stop_delta:+g}%",
+                    delta_color="inverse",
+                )
+        
+            # --- 新增：目標價快速試算區 ---
+            st.markdown("##### 🎯 目標價快速試算")
+            col_t1, col_t2 = st.columns([1, 4])
+            with col_t1:
+                # 將 value 設為 None 並加入 placeholder，實現預設為空值
+                target_p = st.number_input("輸入目標價", min_value=0.01, value=None, step=0.5, format="%.12g", key="input_target_price", placeholder="請輸入...")
+            with col_t2:
+                fee_rate = 0.001425; tax_rate = 0.0015
+                base_p = st.session_state.calc_base_price
+                is_long = "多" in direction
+            
+                # 加入防呆判斷：只有當使用者輸入數字時才進行計算
+                if target_p is not None:
+                    if is_long:
+                        t_buy = base_p; t_sell = target_p
+                        t_buy_fee = max(min_fee, math.floor(t_buy * shares * fee_rate * (discount/10)))
+                        t_sell_fee = max(min_fee, math.floor(t_sell * shares * fee_rate * (discount/10)))
+                        t_tax = math.floor(t_sell * shares * tax_rate)
+                        t_cost = (t_buy * shares) + t_buy_fee
+                        t_income = (t_sell * shares) - t_sell_fee - t_tax
+                        t_profit = t_income - t_cost
+                        t_total_fee = t_buy_fee + t_sell_fee
+                    else:
+                        t_sell = base_p; t_buy = target_p
+                        t_sell_fee = max(min_fee, math.floor(t_sell * shares * fee_rate * (discount/10)))
+                        t_buy_fee = max(min_fee, math.floor(t_buy * shares * fee_rate * (discount/10)))
+                        t_tax = math.floor(t_sell * shares * tax_rate)
+                        t_income = (t_sell * shares) - t_sell_fee - t_tax
+                        t_cost = (t_buy * shares) + t_buy_fee
+                        t_profit = t_income - t_cost
+                        t_total_fee = t_buy_fee + t_sell_fee
+                
+                    t_roi = (t_profit / (base_p * shares) * 100) if (base_p * shares) != 0 else 0
+                
+                    t_color = "#ff4b4b" if t_profit > 0 else ("#00e676" if t_profit < 0 else "white")
+                    diff_val = target_p - base_p
+                    diff_color = "#ff4b4b" if diff_val > 0 else ("#00e676" if diff_val < 0 else "white")
+                
+                    html_str = f"""
+                    <div style="font-size: 16px; display: flex; flex-wrap: wrap; gap: 15px; padding: 10px; background-color: rgba(255,255,255,0.05); border-radius: 8px; margin-top: 28px;">
+                        <div>預估損益: <span style="color: {t_color}; font-weight: bold;">{int(t_profit):,} ({_format_compact_number(t_roi, 2, signed=True)}%)</span></div>
+                        <div>手續費總和: <span style="color: #cccccc;">{int(t_total_fee):,}</span></div>
+                        <div>交易稅: <span style="color: #cccccc;">{int(t_tax):,}</span></div>
+                        <div>價差: <span style="color: {diff_color}; font-weight: bold;">{_format_compact_number(diff_val, 2, signed=True)}</span></div>
+                    </div>
+                    """
+                else:
+                    # 空值時的預設顯示狀態
+                    html_str = f"""
+                    <div style="font-size: 16px; display: flex; flex-wrap: wrap; gap: 15px; padding: 10px; background-color: rgba(255,255,255,0.05); border-radius: 8px; margin-top: 28px;">
+                        <div>預估損益: <span style="color: white; font-weight: bold;">0 (+0.00%)</span></div>
+                        <div>手續費總和: <span style="color: #cccccc;">0</span></div>
+                        <div>交易稅: <span style="color: #cccccc;">0</span></div>
+                        <div>價差: <span style="color: white; font-weight: bold;">+0.00</span></div>
+                    </div>
+                    """
+                
+                st.markdown(html_str, unsafe_allow_html=True)
+            st.markdown("---")
+            target_tick_price = apply_tick_rules(target_p) if target_p is not None else None
+            previous_target = st.session_state.get('_daytrade_table_target')
+            if target_tick_price is not None and (
+                previous_target is None
+                or not math.isclose(float(previous_target), float(target_tick_price))
+            ):
+                st.session_state.calc_view_price = target_tick_price
+            st.session_state['_daytrade_table_target'] = target_tick_price
+        
+            limit_up, limit_down = calculate_limits(st.session_state.calc_base_price)
+            b1, b2, _ = st.columns([1, 1, 6])
+            with b1:
+                if st.button("🔽 向下", width='stretch'):
+                    if 'calc_view_price' not in st.session_state: st.session_state.calc_view_price = st.session_state.calc_base_price
+                    st.session_state.calc_view_price = move_tick(st.session_state.calc_view_price, -tick_count)
+                    st.rerun()
+            with b2:
+                if st.button("🔼 向上", width='stretch'):
+                    if 'calc_view_price' not in st.session_state: st.session_state.calc_view_price = st.session_state.calc_base_price
+                    st.session_state.calc_view_price = move_tick(st.session_state.calc_view_price, tick_count)
+                    st.rerun()
+        
+            ticks_range = range(tick_count, -(tick_count + 1), -1)
+            calc_data = []
+            base_p = st.session_state.calc_base_price
+            if 'calc_view_price' not in st.session_state: st.session_state.calc_view_price = base_p
+            view_p = st.session_state.calc_view_price
+            is_long = "多" in direction
+            fee_rate = 0.001425; tax_rate = 0.0015 
+        
+            for i in ticks_range:
+                p = move_tick(view_p, i)
+            
+                if is_long:
+                    buy_price = base_p; sell_price = p
+                    buy_fee = max(min_fee, math.floor(buy_price * shares * fee_rate * (discount/10)))
+                    sell_fee = max(min_fee, math.floor(sell_price * shares * fee_rate * (discount/10)))
+                    tax = math.floor(sell_price * shares * tax_rate)
+                    cost = (buy_price * shares) + buy_fee
+                    income = (sell_price * shares) - sell_fee - tax
+                    profit = income - cost
+                    total_fee = buy_fee + sell_fee
+                else: 
+                    sell_price = base_p; buy_price = p
+                    sell_fee = max(min_fee, math.floor(sell_price * shares * fee_rate * (discount/10)))
+                    buy_fee = max(min_fee, math.floor(buy_price * shares * fee_rate * (discount/10)))
+                    tax = math.floor(sell_price * shares * tax_rate)
+                    income = (sell_price * shares) - sell_fee - tax
+                    cost = (buy_price * shares) + buy_fee
+                    profit = income - cost
+                    total_fee = buy_fee + sell_fee
+                roi = 0
+                if (base_p * shares) != 0: roi = (profit / (base_p * shares)) * 100
+                diff = p - base_p
+                diff_str = f"{diff:+.2f}".rstrip('0').rstrip('.') if diff != 0 else "0"
+                if diff > 0 and not diff_str.startswith('+'): diff_str = "+" + diff_str
+            
+                note_type = ""
+                if abs(p - limit_up) < 0.001: note_type = "up"
+                elif abs(p - limit_down) < 0.001: note_type = "down"
+                is_base = (abs(p - base_p) < 0.001)
+                is_target = target_tick_price is not None and abs(p - target_tick_price) < 0.001
+            
+                calc_data.append({
+                    "成交價": fmt_price(p), "漲跌": diff_str, "預估損益": int(profit), "報酬率%": f"{_format_compact_number(roi, 2, signed=True)}%",
+                    "手續費": int(total_fee), "交易稅": int(tax), "_profit": profit, "_note_type": note_type,
+                    "_is_base": is_base, "_is_target": is_target
+                })
+            
+            df_calc = pd.DataFrame(calc_data)
+        
+            def style_calc_row(row):
+                is_base = row['_is_base']
+                is_target = row['_is_target']
+                prof = row['_profit']
+            
+                if is_base: return ['background-color: #ffffcc; color: black; font-weight: bold; border: 2px solid #ffd700;'] * len(row)
+                if is_target: return ['background-color: #123b52; color: #40c4ff; font-weight: bold; border: 2px solid #40c4ff;'] * len(row)
+                if prof > 0: return ['color: #ff4b4b; font-weight: bold'] * len(row) 
+                if prof < 0: return ['color: #00cc00; font-weight: bold'] * len(row) 
+                return ['color: gray'] * len(row)
+
+            if not df_calc.empty:
+                table_height = (len(df_calc) + 1) * 35
+                st.dataframe(
+                    df_calc.style.apply(style_calc_row, axis=1), 
+                    width=425, 
+                    hide_index=True, 
+                    height=table_height,
+                    column_config={"_profit": None, "_note_type": None, "_is_base": None, "_is_target": None}
+                )
+
+with tab2_2:
+    if tab2.open and tab2_2.open:
         c2_1, c2_2, c2_5 = st.columns(3)
         with c2_1:
             swing_calc_price = st.number_input("基準價格", min_value=0.01, value=None, step=0.5, format="%.12g", key="input_swing_base_price", placeholder="請輸入...")
@@ -30406,204 +30602,6 @@ def _render_swing_profit_tab(trading_costs):
 
 
 with tab2:
-    trading_costs = load_model_tracking_costs()
-    model_tab, tab2_1, tab2_2, tab2_3, tab_costs = st.tabs(
-        ["📊 模型勝率追蹤", "💹 當沖損益室", "📈 波段信用室", "🧾 期權交易室", "⚙️ 費用設定"],
-        default="📊 模型勝率追蹤",
-        key="profit_room_active_tab", on_change="rerun",
-    )
-    
-    with model_tab:
-        if tab2.open and model_tab.open:
-            render_model_tracking_room()
-
-    with tab_costs:
-        if tab2.open and tab_costs.open:
-            render_trading_cost_settings()
-
-    with tab2_1:
-        if tab2.open and tab2_1.open:
-            c1, c2, c5 = st.columns(3)
-            with c1:
-                calc_price = st.number_input("基準價格", min_value=0.01, value=max(0.01, float(st.session_state.calc_base_price)), step=0.01, format="%.12g", key="input_base_price")
-                if calc_price != st.session_state.calc_base_price:
-                    st.session_state.calc_base_price = calc_price
-                    st.session_state.calc_view_price = apply_tick_rules(calc_price)
-            with c2: shares = st.number_input("股數", min_value=1, value=trading_costs['stock_shares'], step=1000, key='daytrade_shares')
-            discount = trading_costs['stock_discount']
-            min_fee = trading_costs['stock_min_fee']
-            with c5: tick_count = st.number_input("顯示檔數 (檔)", value=10, min_value=1, max_value=50, step=1)
-            direction = st.radio("交易方向", ["當沖多 (先買後賣)", "當沖空 (先賣後買)"], horizontal=True)
-
-            stop_col1, stop_col2, _ = st.columns([1, 1, 3])
-            with stop_col1:
-                day_stop_loss_percent = st.number_input(
-                    "停損幅度 (%)", value=5.0, min_value=0.0, max_value=100.0,
-                    step=0.5, format="%.12g", key="day_stop_loss_percent"
-                )
-            with stop_col2:
-                day_is_long = direction.startswith("當沖多")
-                day_stop_price = calculate_stop_loss_price(calc_price, day_stop_loss_percent, day_is_long)
-                day_stop_delta = -day_stop_loss_percent if day_is_long else day_stop_loss_percent
-                st.metric(
-                    "停損價", fmt_price(day_stop_price), f"{day_stop_delta:+g}%",
-                    delta_color="inverse",
-                )
-        
-            # --- 新增：目標價快速試算區 ---
-            st.markdown("##### 🎯 目標價快速試算")
-            col_t1, col_t2 = st.columns([1, 4])
-            with col_t1:
-                # 將 value 設為 None 並加入 placeholder，實現預設為空值
-                target_p = st.number_input("輸入目標價", min_value=0.01, value=None, step=0.5, format="%.12g", key="input_target_price", placeholder="請輸入...")
-            with col_t2:
-                fee_rate = 0.001425; tax_rate = 0.0015
-                base_p = st.session_state.calc_base_price
-                is_long = "多" in direction
-            
-                # 加入防呆判斷：只有當使用者輸入數字時才進行計算
-                if target_p is not None:
-                    if is_long:
-                        t_buy = base_p; t_sell = target_p
-                        t_buy_fee = max(min_fee, math.floor(t_buy * shares * fee_rate * (discount/10)))
-                        t_sell_fee = max(min_fee, math.floor(t_sell * shares * fee_rate * (discount/10)))
-                        t_tax = math.floor(t_sell * shares * tax_rate)
-                        t_cost = (t_buy * shares) + t_buy_fee
-                        t_income = (t_sell * shares) - t_sell_fee - t_tax
-                        t_profit = t_income - t_cost
-                        t_total_fee = t_buy_fee + t_sell_fee
-                    else:
-                        t_sell = base_p; t_buy = target_p
-                        t_sell_fee = max(min_fee, math.floor(t_sell * shares * fee_rate * (discount/10)))
-                        t_buy_fee = max(min_fee, math.floor(t_buy * shares * fee_rate * (discount/10)))
-                        t_tax = math.floor(t_sell * shares * tax_rate)
-                        t_income = (t_sell * shares) - t_sell_fee - t_tax
-                        t_cost = (t_buy * shares) + t_buy_fee
-                        t_profit = t_income - t_cost
-                        t_total_fee = t_buy_fee + t_sell_fee
-                
-                    t_roi = (t_profit / (base_p * shares) * 100) if (base_p * shares) != 0 else 0
-                
-                    t_color = "#ff4b4b" if t_profit > 0 else ("#00e676" if t_profit < 0 else "white")
-                    diff_val = target_p - base_p
-                    diff_color = "#ff4b4b" if diff_val > 0 else ("#00e676" if diff_val < 0 else "white")
-                
-                    html_str = f"""
-                    <div style="font-size: 16px; display: flex; flex-wrap: wrap; gap: 15px; padding: 10px; background-color: rgba(255,255,255,0.05); border-radius: 8px; margin-top: 28px;">
-                        <div>預估損益: <span style="color: {t_color}; font-weight: bold;">{int(t_profit):,} ({_format_compact_number(t_roi, 2, signed=True)}%)</span></div>
-                        <div>手續費總和: <span style="color: #cccccc;">{int(t_total_fee):,}</span></div>
-                        <div>交易稅: <span style="color: #cccccc;">{int(t_tax):,}</span></div>
-                        <div>價差: <span style="color: {diff_color}; font-weight: bold;">{_format_compact_number(diff_val, 2, signed=True)}</span></div>
-                    </div>
-                    """
-                else:
-                    # 空值時的預設顯示狀態
-                    html_str = f"""
-                    <div style="font-size: 16px; display: flex; flex-wrap: wrap; gap: 15px; padding: 10px; background-color: rgba(255,255,255,0.05); border-radius: 8px; margin-top: 28px;">
-                        <div>預估損益: <span style="color: white; font-weight: bold;">0 (+0.00%)</span></div>
-                        <div>手續費總和: <span style="color: #cccccc;">0</span></div>
-                        <div>交易稅: <span style="color: #cccccc;">0</span></div>
-                        <div>價差: <span style="color: white; font-weight: bold;">+0.00</span></div>
-                    </div>
-                    """
-                
-                st.markdown(html_str, unsafe_allow_html=True)
-            st.markdown("---")
-            target_tick_price = apply_tick_rules(target_p) if target_p is not None else None
-            previous_target = st.session_state.get('_daytrade_table_target')
-            if target_tick_price is not None and (
-                previous_target is None
-                or not math.isclose(float(previous_target), float(target_tick_price))
-            ):
-                st.session_state.calc_view_price = target_tick_price
-            st.session_state['_daytrade_table_target'] = target_tick_price
-        
-            limit_up, limit_down = calculate_limits(st.session_state.calc_base_price)
-            b1, b2, _ = st.columns([1, 1, 6])
-            with b1:
-                if st.button("🔽 向下", width='stretch'):
-                    if 'calc_view_price' not in st.session_state: st.session_state.calc_view_price = st.session_state.calc_base_price
-                    st.session_state.calc_view_price = move_tick(st.session_state.calc_view_price, -tick_count)
-                    st.rerun()
-            with b2:
-                if st.button("🔼 向上", width='stretch'):
-                    if 'calc_view_price' not in st.session_state: st.session_state.calc_view_price = st.session_state.calc_base_price
-                    st.session_state.calc_view_price = move_tick(st.session_state.calc_view_price, tick_count)
-                    st.rerun()
-        
-            ticks_range = range(tick_count, -(tick_count + 1), -1)
-            calc_data = []
-            base_p = st.session_state.calc_base_price
-            if 'calc_view_price' not in st.session_state: st.session_state.calc_view_price = base_p
-            view_p = st.session_state.calc_view_price
-            is_long = "多" in direction
-            fee_rate = 0.001425; tax_rate = 0.0015 
-        
-            for i in ticks_range:
-                p = move_tick(view_p, i)
-            
-                if is_long:
-                    buy_price = base_p; sell_price = p
-                    buy_fee = max(min_fee, math.floor(buy_price * shares * fee_rate * (discount/10)))
-                    sell_fee = max(min_fee, math.floor(sell_price * shares * fee_rate * (discount/10)))
-                    tax = math.floor(sell_price * shares * tax_rate)
-                    cost = (buy_price * shares) + buy_fee
-                    income = (sell_price * shares) - sell_fee - tax
-                    profit = income - cost
-                    total_fee = buy_fee + sell_fee
-                else: 
-                    sell_price = base_p; buy_price = p
-                    sell_fee = max(min_fee, math.floor(sell_price * shares * fee_rate * (discount/10)))
-                    buy_fee = max(min_fee, math.floor(buy_price * shares * fee_rate * (discount/10)))
-                    tax = math.floor(sell_price * shares * tax_rate)
-                    income = (sell_price * shares) - sell_fee - tax
-                    cost = (buy_price * shares) + buy_fee
-                    profit = income - cost
-                    total_fee = buy_fee + sell_fee
-                roi = 0
-                if (base_p * shares) != 0: roi = (profit / (base_p * shares)) * 100
-                diff = p - base_p
-                diff_str = f"{diff:+.2f}".rstrip('0').rstrip('.') if diff != 0 else "0"
-                if diff > 0 and not diff_str.startswith('+'): diff_str = "+" + diff_str
-            
-                note_type = ""
-                if abs(p - limit_up) < 0.001: note_type = "up"
-                elif abs(p - limit_down) < 0.001: note_type = "down"
-                is_base = (abs(p - base_p) < 0.001)
-                is_target = target_tick_price is not None and abs(p - target_tick_price) < 0.001
-            
-                calc_data.append({
-                    "成交價": fmt_price(p), "漲跌": diff_str, "預估損益": int(profit), "報酬率%": f"{_format_compact_number(roi, 2, signed=True)}%",
-                    "手續費": int(total_fee), "交易稅": int(tax), "_profit": profit, "_note_type": note_type,
-                    "_is_base": is_base, "_is_target": is_target
-                })
-            
-            df_calc = pd.DataFrame(calc_data)
-        
-            def style_calc_row(row):
-                is_base = row['_is_base']
-                is_target = row['_is_target']
-                prof = row['_profit']
-            
-                if is_base: return ['background-color: #ffffcc; color: black; font-weight: bold; border: 2px solid #ffd700;'] * len(row)
-                if is_target: return ['background-color: #123b52; color: #40c4ff; font-weight: bold; border: 2px solid #40c4ff;'] * len(row)
-                if prof > 0: return ['color: #ff4b4b; font-weight: bold'] * len(row) 
-                if prof < 0: return ['color: #00cc00; font-weight: bold'] * len(row) 
-                return ['color: gray'] * len(row)
-
-            if not df_calc.empty:
-                table_height = (len(df_calc) + 1) * 35
-                st.dataframe(
-                    df_calc.style.apply(style_calc_row, axis=1), 
-                    width=425, 
-                    hide_index=True, 
-                    height=table_height,
-                    column_config={"_profit": None, "_note_type": None, "_is_base": None, "_is_target": None}
-                )
-
-    with tab2_2:
-        if tab2.open and tab2_2.open:
-            _render_swing_profit_tab(trading_costs)
 
     with tab2_3:
         options_profit_active = bool(tab2.open and tab2_3.open)
