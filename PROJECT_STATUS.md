@@ -1,5 +1,20 @@
 # Stock-app 專案狀態
 
+## 2026-12-24 Google Sheet 股票還原／同步卡在 12/22 修復
+
+- 功能程式基準 `f97fe32`，基準 `main` `54377e8`；前次回退分支 `backup/pre-intraday-p0p1`（`20e3fcd`）保留不變。未更動 `google_apps_script.gs`、Google Sheet 結構／歷史交易資料、`index_policy.json`（維持 `IG6-33c6aca0`）或策略進出場邏輯。
+- **Apps Script 唯讀核對結論（無須重新部署）**：正式部署第 21 版（`.../21`）與倉庫 `google_apps_script.gs`（`c34ce4d`，PR #185）一致；線上 `app_cache`（4,178 列）確認 `dividend_calendar`（`2026-12-24T02:14:12+08:00`）與 `model_day:20261224`／`model_patch:20261224`／`model_index:202612`／`strategy_signals`（`2026-12-24T03:41:59+08:00`）持續正常寫入。
+- **線上快取稽核**：`stock_strategy`（第 4161–4163 列）停留在 `2026-12-23T13:34:06.500469+08:00`（`119,531` 字元，`all_candidates` 2,236 筆占 `73.8 KB`），內含 `2026/12/22` 股票快照、`2026-12-22` 當沖排名、`2026-12-18` 波段排名與 `2026/12/21` 注意／處置名單；`futures_strategy`（第 377 列）停留在 `2026-12-08T09:21:22.537556+08:00`。
+- **Python 端修復**（`stock_cache_guard.py`、`app.py`、`tests/test_stock_date_restore.py`、`docs/MAINTENANCE_REFERENCE.md`）：
+  - 放寬 `stock_strategy`／`futures_strategy` 讀寫逾時至 `18s`／`20s`／`25s`／`30s`；`_fetch_remote_scope` 對兩者支援最多 3 次嘗試（`timeout > 14` 時單次上限 `14s`）；`_save_remote_scope` 對兩者遇 `error_code == 'busy'` 自動重試最多 2 次（`0.75s`、`1.5s`）。
+  - 新增 `RemoteScopeCache` 取代 `_fetch_remote_scope_cached` 的 `@st.cache_data`（僅快取成功結果 60s，不快取讀取錯誤）；`dispatch_postclose_sync` 失敗退避由固定 `900s` 改為漸進式 `30s → 60s → 120s → 240s → 300s`。
+  - 新增 `compact_stock_candidates`（保留前 300 筆 `upload` 候補與全部 `search` 項目），並於 `save_data_cache`／`merge_postclose_scope` 移除 `_scope_updated_at`。
+  - `restore_stock_quick_search` 於本機非空但雲端交易日／時間較新時升級還原，並於未替換表格時合併較新 `strategy_ranking_snapshots` 與 `market_risk_data`；刪除／復原忽略／清除或儲存手動備註補呼叫 `touch_stock_data_timestamp()`。
+  - `fetch_stock_data_raw` 未指定 `strategy_target_date` 時改以 `latest_completed_stock_trading_date()` 檢查 `history_ready`，避免主來源僅回傳舊日時略過 `twstock`／Yahoo 備援。
+  - `render_stock_strategy_controls`（設定 `gsheet_api_url` 時）顯示策略日／來源／同步狀態，並新增「☁️ 從 Google Sheet 還原」與「☁️ 立即同步至 Google Sheet」。
+- 驗證：`python3 -m ruff check *.py tests --select=E9,F63,F7,F82` 與 `python3 -m py_compile *.py` 通過；本機 `pytest -q -n auto --ignore=tests/test_model_tracking.py` `1,124 passed`（含新增 6 項回歸測試；`tests/test_model_tracking.py` 僅既有慢磁碟逾時抖動 `test_slow_cloud_does_not_block_ordered_local_evidence_or_retry[False/True]` 失敗，單獨重跑亦逾 `release.wait(10)`，未更動 `model_tracking.py`）。[PR #198](https://github.com/TsunaXX/Stock-app/pull/198) 於 2026-12-24 09:32:35（Asia/Taipei）合併至 `main` `c9c6161`；[CI](https://github.com/TsunaXX/Stock-app/actions/runs/51481750802) Python 3.12（`541.39s`）、3.14（`358.92s`）各 `1,179 passed`。
+- **待辦／待驗收**：Streamlit Cloud 執行版本更新**待部署／待驗收**；線上 Google Sheet `stock_strategy` 仍維持 `2026/12/22`，須於部署後執行一次「📥 官方週轉率排行＋執行分析」（或「📊 重抓日 K 並計算策略指標」＋「☁️ 立即同步至 Google Sheet」）覆寫雲端快照後跨裝置核對。
+
 ## 2026-12-24 日線／15 分 K 持倉方向與最新背景顯示對齊修復
 
 - 功能程式基準 `f936efb`，基準 `main` `6fd483c`；前次回退分支 `backup/pre-intraday-p0p1`（`20e3fcd`）保留不變。未更動 `google_apps_script.gs`、Google Sheet 結構／歷史交易資料、`index_policy.json`（維持 `IG6-33c6aca0`）或策略進出場邏輯。
@@ -93,17 +108,17 @@
 - 正式 HTTP 回應合計 156,472,461 bytes／73.48 秒 → 4,316,258 bytes／34.51 秒（含本機入庫 34.75 秒）。未異動僅索引 1,444 bytes。另查 11/11 仍約 21.52 MB／28.28 秒，保留舊有進場證據。正式 2,007 筆非事件欄位與備份一致，另抽驗 6 筆封存原始事件。
 - 舊常駐程序轉換首次對照歷史 460.8 秒，確認排隊與待同步歸零才重啟。正式站新程序首次 41.9 秒，例行 9.7 秒，待同步 0。Chrome 今天切至下個開盤日約 1.12 秒顯示 98 筆。單次樣本，無保證上限。待下次開盤新交易寫入、跨裝置併發與長時間負載確認。
 
-最後來源核對：2026-12-23（Asia/Taipei）。功能發布與執行版本各自以 GitHub 和 Streamlit 實際狀態為準。
+最後來源核對：2026-12-24（Asia/Taipei）。功能發布與執行版本各自以 GitHub 和 Streamlit 實際狀態為準。
 
 | 欄位 | 已核對內容 |
 | --- | --- |
 | 專案識別 | stock-app |
 | 主要倉庫 | TsunaXX/Stock-app |
 | 備份倉庫 | XTsunaX/Stock-app；本檔不代表備份已完成最新同步 |
-| 開發分支 | `main`（回退基準 `6fd483c`；前次回退分支 `backup/pre-intraday-p0p1` @ `20e3fcd`） |
-| 最近功能程式基準 | `f936efb`（PR #197 合併至 `main` `e359107`；策略標籤 `IG6-33c6aca0`） |
+| 開發分支 | `main`（回退基準 `54377e8`；前次回退分支 `backup/pre-intraday-p0p1` @ `20e3fcd`） |
+| 最近功能程式基準 | `f97fe32`（PR #198 合併至 `main` `c9c6161`；策略標籤維持 `IG6-33c6aca0`） |
 | 正式 Release | 本次未建立 Release |
-| 正式部署版本 | 未知／未核對。前次既有紀錄：[PR #185](https://github.com/TsunaXX/Stock-app/pull/185) 2026-12-20 12:13:02 合併，Apps Script 第 21 版 12:09 部署，Streamlit 12:13:06 更新。 |
+| 正式部署版本 | Streamlit Cloud 執行版本：未知／未核對（前次既有紀錄：2026-12-20 12:13:06 更新）。Apps Script 正式部署：第 21 版（`.../21`），2026-12-24 唯讀核對與倉庫 `c34ce4d` 一致且線上 `app_cache` 持續寫入 `model_day:20261224`／`dividend_calendar`。 |
 | 電腦本機版本／未提交修改 | 未知／未核對（此次已同步推送至 GitHub `main`） |
 
 ## 當前結果
