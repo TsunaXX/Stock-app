@@ -1,7 +1,10 @@
 """Pure helpers guarding stock cache trading-date precedence and stale intraday fields."""
+import copy
 from datetime import date, datetime
 from math import isfinite
 import re
+import threading
+import time
 
 import pandas as pd
 import pytz
@@ -198,3 +201,51 @@ def find_outdated_stock_rows(df, expected_day):
             stale_indices.append(idx)
             stale_dates.add(day.strftime('%Y/%m/%d'))
     return stale_indices, sorted(stale_dates)
+
+
+def compact_stock_candidates(candidates, max_upload=300):
+    """Keep all non-upload entries and at most the first max_upload upload entries in order."""
+    if not isinstance(candidates, (list, tuple)):
+        return []
+    upload_count = 0
+    compacted = []
+    for item in candidates:
+        is_upload = isinstance(item, (list, tuple)) and len(item) >= 3 and item[2] == 'upload'
+        if is_upload:
+            if upload_count >= max_upload:
+                continue
+            upload_count += 1
+        compacted.append(item)
+    return compacted
+
+
+class RemoteScopeCache:
+    """Thread-safe TTL cache for successful remote scope snapshots only (never caches errors)."""
+
+    def __init__(self, ttl=60.0, max_entries=24, clock=time.monotonic):
+        self._ttl = float(ttl)
+        self._max_entries = int(max_entries)
+        self._clock = clock
+        self._lock = threading.RLock()
+        self._entries = {}
+
+    def fetch(self, gsheet_api_url, scope, loader):
+        key = (str(gsheet_api_url or ''), str(scope or '').strip())
+        now = self._clock()
+        with self._lock:
+            cached = self._entries.get(key)
+            if cached is not None and cached[0] > now:
+                return copy.deepcopy(cached[1]), None
+        data, error = loader()
+        if error is None and isinstance(data, dict):
+            with self._lock:
+                if len(self._entries) >= self._max_entries and key not in self._entries:
+                    oldest = min(self._entries, key=lambda k: self._entries[k][0])
+                    self._entries.pop(oldest, None)
+                self._entries[key] = (self._clock() + self._ttl, copy.deepcopy(data))
+        return data, error
+
+    def clear(self):
+        with self._lock:
+            self._entries.clear()
+

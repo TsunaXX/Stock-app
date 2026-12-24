@@ -1,5 +1,18 @@
 # 股期戰略室維護參考
 
+## Google Sheet 股票還原／同步卡在 12/22 修復（2026-12-24）
+
+- Apps Script 核對：正式部署第 21 版（`.../21`）與倉庫 `google_apps_script.gs`（`c34ce4d`，PR #185）一致，線上 `app_cache`（4,178 列）確認 `dividend_calendar`（`2026-12-24T02:14:12+08:00`）與 `model_day:20261224`／`model_patch:20261224`／`model_index:202612`／`strategy_signals`（`2026-12-24T03:41:59+08:00`）持續正常寫入，**無須重新部署 Apps Script**。
+- 線上 `stock_strategy`（第 4161–4163 列）停留在 `2026-12-23T13:34:06+08:00`（`119,531` 字元，`all_candidates` 2,236 筆占 `73.8 KB`），內含 `2026/12/22` 股票快照、`2026-12-22` 當沖排名、`2026-12-18` 波段排名與 `2026/12/21` 注意／處置名單；`futures_strategy`（第 377 列）停留在 `2026-12-08T09:21:22+08:00`。
+- Python 端修復（新增 `compact_stock_candidates`、`RemoteScopeCache` 至 `stock_cache_guard.py`，接線至 `app.py`）：
+  - **逾時與 `busy` 重試**：`stock_strategy`／`futures_strategy` 讀取與寫入逾時放寬至 `18s`／`20s`／`25s`／`30s`；`_fetch_remote_scope` 對兩者支援最多 3 次嘗試（`timeout > 14` 時單次上限 `14s`）；`_save_remote_scope` 對兩者遇 `error_code == 'busy'` 自動重試最多 2 次（`0.75s`、`1.5s`）。
+  - **失敗不快取與退避縮短**：`_fetch_remote_scope_cached` 改用 `RemoteScopeCache` 僅快取成功結果（60s TTL），不再快取讀取錯誤；`dispatch_postclose_sync` 失敗退避由固定 `900s` 改為漸進式 `30s → 60s → 120s → 240s → 300s`。
+  - **負載瘦身**：`save_data_cache` 與 `merge_postclose_scope` 寫入雲端前移除 `_scope_updated_at` 並以 `compact_stock_candidates` 保留前 300 筆 `upload` 候補與全部 `search` 項目。
+  - **背景延遲升級與異動時間戳**：`restore_stock_quick_search` 於本機雖非空但雲端交易日／時間較新時升級還原，並於未替換表格時合併較新 `strategy_ranking_snapshots` 與 `market_risk_data`；刪除／復原忽略／清除或儲存手動備註補呼叫 `touch_stock_data_timestamp()`。
+  - **日 K 落後自動備援**：`fetch_stock_data_raw` 未指定 `strategy_target_date` 時改以 `latest_completed_stock_trading_date()` 檢查 `history_ready`，避免主來源僅回傳前一日時略過 `twstock`／Yahoo 備援。
+  - **手動還原與狀態顯示**：`render_stock_strategy_controls`（設定 `gsheet_api_url` 時）顯示策略日／來源／同步狀態，並提供「☁️ 從 Google Sheet 還原」與「☁️ 立即同步至 Google Sheet」。
+- 測試：`tests/test_stock_date_restore.py`。未更動 `google_apps_script.gs`、Google Sheet 結構或歷史交易資料；部署後須執行一次「📥 官方週轉率排行＋執行分析」（或「📊 重抓日 K 並計算策略指標」＋「☁️ 立即同步至 Google Sheet」）覆寫雲端 `2026/12/22` 快照。
+
 ## 微台短波 IG6 進場死鎖修復（2026-12-23）
 
 - 針對 PR #194（`IG6-22a67e3c`）上線後夜盤 `16:01–18:26+` 出現的「達點位未進場」與 86+ 分鐘無發布問題，修復 6 項根因（維持 `short_chase_r = 0.15` 不變，並隔離保留 `IG1`–`IG5` 與既有 `SD2`–`SD7`／`FD2`）：

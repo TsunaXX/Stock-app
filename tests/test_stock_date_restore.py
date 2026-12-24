@@ -295,3 +295,313 @@ def test_find_outdated_stock_rows_and_payload_date():
     indices, dates = find_outdated_stock_rows(df, date(2026, 12, 22))
     assert indices == [0] and dates == ['2026/12/18']
     assert stock_payload_strategy_date({'stock_data': df.to_dict('records')}) == date(2026, 12, 22)
+
+
+def test_remote_scope_cache_caches_success_and_never_caches_errors():
+    from stock_cache_guard import RemoteScopeCache
+
+    now = [100.0]
+    cache = RemoteScopeCache(ttl=60.0, max_entries=24, clock=lambda: now[0])
+    calls = []
+
+    def fail_then_succeed():
+        calls.append('call')
+        if len(calls) == 1:
+            return None, 'ReadTimeout'
+        return {'stock_data': [{'代號': '2330'}]}, None
+
+    assert cache.fetch('https://example.test', 'stock_strategy', fail_then_succeed) == (None, 'ReadTimeout')
+    assert len(calls) == 1
+
+    # Error must NOT be cached: next call retries immediately.
+    data1, err1 = cache.fetch('https://example.test', 'stock_strategy', fail_then_succeed)
+    assert err1 is None and data1 == {'stock_data': [{'代號': '2330'}]}
+    assert len(calls) == 2
+
+    # Mutating returned dict must not mutate cached copy.
+    data1['stock_data'].append({'代號': '2317'})
+    data2, err2 = cache.fetch('https://example.test', 'stock_strategy', fail_then_succeed)
+    assert err2 is None and data2 == {'stock_data': [{'代號': '2330'}]}
+    assert len(calls) == 2
+
+    # clear() forces a fresh read.
+    cache.clear()
+    data3, err3 = cache.fetch('https://example.test', 'stock_strategy', fail_then_succeed)
+    assert err3 is None and data3 == {'stock_data': [{'代號': '2330'}]}
+    assert len(calls) == 3
+
+    # After TTL expires, cache reloads.
+    now[0] += 61.0
+    data4, err4 = cache.fetch('https://example.test', 'stock_strategy', fail_then_succeed)
+    assert err4 is None and data4 == {'stock_data': [{'代號': '2330'}]}
+    assert len(calls) == 4
+
+
+def test_save_remote_scope_retries_busy_for_stock_and_futures():
+    import logging
+    from unittest.mock import patch
+    import requests
+
+    ns = load_app_symbols('_fetch_remote_scope', '_save_remote_scope', '_remote_scope_payload_matches')
+    cleared = []
+    sleeps = []
+    ns.update(
+        requests=requests,
+        logger=logging.getLogger('retry-test'),
+        _json_safe=lambda value: dict(value),
+        GOOGLE_SCOPE_FIBO='fibo_strategy',
+        _fetch_remote_scope_cached=SimpleNamespace(clear=lambda: cleared.append(True)),
+        time=SimpleNamespace(
+            sleep=lambda s: sleeps.append(s),
+            monotonic=lambda: 0.0,
+            time_ns=lambda: 12345,
+        ),
+    )
+    busy = SimpleNamespace(raise_for_status=lambda: None, json=lambda: {'success': False, 'error_code': 'busy'})
+    ok_post = SimpleNamespace(raise_for_status=lambda: None, json=lambda: {'success': True})
+    payload = {'stock_data': [{'代號': '2330'}]}
+    ok_get = SimpleNamespace(raise_for_status=lambda: None, json=lambda: {'success': True, 'data': dict(payload)})
+
+    for scope in ('stock_strategy', 'futures_strategy'):
+        sleeps.clear()
+        with patch('requests.post', side_effect=[busy, busy, ok_post]) as post, \
+             patch('requests.get', return_value=ok_get):
+            saved_ok, _ = ns['_save_remote_scope']('https://example.test', scope, payload, timeout=25)
+        assert saved_ok is True
+        assert post.call_count == 3
+        assert sleeps == [0.75, 1.5]
+
+    # _fetch_remote_scope gets 3 attempts on busy for stock_strategy within a generous timeout budget.
+    clock = [0.0]
+    ns['time'] = SimpleNamespace(
+        sleep=lambda s: None,
+        monotonic=lambda: (clock.__setitem__(0, clock[0] + 0.1) or clock[0]),
+        time_ns=lambda: int(clock[0] * 1e9),
+    )
+    with patch('requests.get', side_effect=[busy, busy, ok_get]) as get:
+        data, err = ns['_fetch_remote_scope']('https://example.test', 'stock_strategy', timeout=18)
+    assert err is None and data == payload
+    assert get.call_count == 3
+
+
+def test_compact_stock_candidates_and_cloud_payload_strip_scope_timestamp(tmp_path):
+    import json
+    from stock_cache_guard import compact_stock_candidates
+
+    uploads = [[f'{i:04d}', f'n{i}', 'upload', i] for i in range(2236)]
+    searches = [['2464', '盟立', 'search', 0]]
+    compacted = compact_stock_candidates(uploads + searches, max_upload=300)
+    assert len(compacted) == 301
+    assert compacted[:300] == uploads[:300]
+    assert compacted[-1] == searches[0]
+
+    small = uploads[:120] + searches
+    assert compact_stock_candidates(small, max_upload=300) == small
+
+    # Verify save_data_cache and merge_postclose_scope strip _scope_updated_at and compact all_candidates.
+    ns = _cache_ns()
+    path = tmp_path / 'stock.json'
+    remote = {
+        'stock_data': [{'代號': '2330', '_strategy_data_as_of': '2026/12/23'}],
+        'stock_data_updated_at': '2026-12-23T18:00:00+08:00',
+        'all_candidates': uploads + searches,
+        'stock_source_kind': 'official',
+        'stock_source_date': '2026-12-23',
+        'stock_source_updated_at': '2026-12-23T18:00:00+08:00',
+        '_scope_updated_at': '2026-12-23T18:00:00+08:00',
+    }
+    local = dict(remote)
+    merged_bg = ns['merge_postclose_scope'](remote, local, 'stock')
+    assert '_scope_updated_at' not in merged_bg
+    assert len(merged_bg['all_candidates']) == 301
+    assert merged_bg['all_candidates'][-1] == searches[0]
+
+    posted = []
+    state = {
+        '_stock_data_updated_at': '2026-12-23T18:05:00+08:00',
+        '_stock_source_kind': 'official',
+        '_stock_source_date': '2026-12-23',
+        '_stock_source_updated_at': '2026-12-23T18:05:00+08:00',
+    }
+    ns.update(
+        st=SimpleNamespace(session_state=state),
+        STOCK_STRATEGY_CACHE_FILE=path,
+        GOOGLE_SCOPE_STOCK='stock_strategy',
+        _RUNTIME_FILE_LOCK=threading.RLock(),
+        get_data_cache_sync_lock=lambda: threading.RLock(),
+        get_app_secret=lambda _: 'https://example.test',
+        _read_json_cache_file=lambda p: json.loads(p.read_text()) if p.exists() else {},
+        _write_json_atomic=lambda p, d, **kw: p.write_text(json.dumps(d, ensure_ascii=False)),
+        _fetch_remote_scope=lambda *a, **kw: (dict(remote), None),
+        _save_remote_scope=lambda url, scope, payload, **kw: (posted.append((payload, kw)) or (True, payload)),
+        dispatch_postclose_sync=lambda: None,
+    )
+    df = pd.DataFrame([{'代號': '2330', '_strategy_data_as_of': '2026/12/23', '收盤價': 1050.0}])
+    assert ns['save_data_cache'](df, set(), uploads + searches, sync_cloud=True) is True
+    assert len(posted) == 1
+    cloud_payload, kwargs = posted[0]
+    assert '_scope_updated_at' not in cloud_payload
+    assert len(cloud_payload['all_candidates']) == 301
+    assert cloud_payload['all_candidates'][-1] == searches[0]
+    assert kwargs['timeout'] == 25
+
+
+def test_dispatch_postclose_sync_uses_progressive_backoff_not_900s():
+    ns = load_app_symbols('dispatch_postclose_sync')
+    now = [100.0]
+    state = {'pending_sync': {'stock': 1}}
+    worker = {
+        'slot': threading.BoundedSemaphore(1),
+        'executor': SimpleNamespace(submit=lambda *a: SimpleNamespace(done=lambda: True, result=lambda: [])),
+    }
+    ns.update(
+        st=SimpleNamespace(session_state={'_postclose_maintenance': state}),
+        time=SimpleNamespace(monotonic=lambda: now[0]),
+        get_postclose_worker=lambda: worker,
+        get_app_secret=lambda _: 'https://example.test',
+        run_postclose_job=lambda *a: None,
+        sync_postclose_scopes=lambda *a: [],
+    )
+    expected_delays = [30, 60, 120, 240, 300, 300]
+    for idx, delay in enumerate(expected_delays, start=1):
+        state['sync_task'] = SimpleNamespace(done=lambda: True, result=lambda: [])
+        state['sync_versions'] = {'stock': 1}
+        ns['dispatch_postclose_sync']()
+        assert state['sync_failures'] == min(5, idx)
+        assert state['sync_retry_at'] == now[0] + delay
+        now[0] = state['sync_retry_at']
+        state.pop('sync_task', None)
+
+    # Success resets sync_failures and sync_retry_at.
+    state['sync_task'] = SimpleNamespace(done=lambda: True, result=lambda: ['stock'])
+    state['sync_versions'] = {'stock': 1}
+    ns['dispatch_postclose_sync']()
+    assert state['sync_failures'] == 0
+    assert state['sync_retry_at'] == 0
+
+    # Newer edit also resets backoff to 0.
+    state['sync_failures'] = 3
+    state['pending_sync'] = {'stock': 2}
+    state['sync_versions'] = {'stock': 1}
+    state['sync_task'] = SimpleNamespace(done=lambda: True, result=lambda: [])
+    ns['dispatch_postclose_sync']()
+    assert state['sync_failures'] == 0
+    assert state['sync_retry_at'] == 0
+
+
+def test_restore_stock_quick_search_upgrades_stale_local_session_to_newer_cloud_date(tmp_path):
+    import json
+    import logging
+
+    ns = load_app_symbols(
+        'restore_stock_quick_search', 'normalize_stock_quick_search_state',
+        'get_stock_quick_search_state', '_newer_timestamped_state', '_state_updated_at',
+        'merge_stock_preferences', '_parse_roc_trade_date',
+    )
+    path = tmp_path / 'stock.json'
+    path.write_text(json.dumps({
+        'stock_data': [{'代號': '2464', '_strategy_data_as_of': '2026/12/22'}],
+        'strategy_ranking_snapshots': {
+            'swing': {'target_date': '2026-12-18', 'updated_at': '2026-12-19T13:00:00+08:00', 'entries': []},
+        },
+        'market_risk_data': {'updated': '2026/12/21 14:00:00', 'errors': []},
+    }))
+    restored_calls = []
+    reruns = []
+    stale_df = pd.DataFrame([{'代號': '2464', '_strategy_data_as_of': '2026/12/22'}])
+    newer_remote = {
+        'stock_data': [{'代號': '2330', '_strategy_data_as_of': '2026/12/23'}],
+        'stock_data_updated_at': '2026-12-23T21:00:00+08:00',
+        'stock_source_kind': 'official',
+    }
+    state = {
+        'stock_data': stale_df,
+        '_stock_data_updated_at': '2026-12-23T08:53:06+08:00',
+        '_stock_source_kind': 'official',
+        '_stock_query_restore_pending': True,
+        '_postclose_maintenance': {
+            'query_restore_task': SimpleNamespace(done=lambda: True, result=lambda: (newer_remote, None)),
+        },
+    }
+    ns.update(
+        st=SimpleNamespace(session_state=state, rerun=lambda: reruns.append(True)),
+        STOCK_STRATEGY_CACHE_FILE=path,
+        GOOGLE_SCOPE_STOCK='stock_strategy',
+        _RUNTIME_FILE_LOCK=threading.RLock(),
+        logger=logging.getLogger('restore-upgrade-test'),
+        _read_json_cache_file=lambda p: json.loads(p.read_text()) if p.exists() else {},
+        _write_json_atomic=lambda p, d, **kw: p.write_text(json.dumps(d, ensure_ascii=False)),
+        restore_stock_cache_to_session=lambda res: restored_calls.append(res),
+    )
+    ns['restore_stock_quick_search']()
+    assert restored_calls == [(newer_remote, None)]
+    assert reruns == [True]
+
+    # When stock date is tied and local is newer/equal, keep session stock_data but merge newer swing & risk.
+    restored_calls.clear()
+    reruns.clear()
+    tied_remote = {
+        'stock_data': [{'代號': '2464', '_strategy_data_as_of': '2026/12/22'}],
+        'stock_data_updated_at': '2026-12-23T08:00:00+08:00',
+        'strategy_ranking_snapshots': {
+            'swing': {'target_date': '2026-12-22', 'updated_at': '2026-12-22T21:10:00+08:00', 'entries': [{'code': '2464'}]},
+        },
+        'market_risk_data': {'updated': '2026/12/22 15:00:00', 'errors': []},
+    }
+    state['_postclose_maintenance'] = {
+        'query_restore_task': SimpleNamespace(done=lambda: True, result=lambda: (tied_remote, None)),
+    }
+    state['_stock_query_restore_pending'] = True
+    state['stock_strategy_ranking_snapshots'] = {
+        'swing': {'target_date': '2026-12-18', 'updated_at': '2026-12-19T13:00:00+08:00', 'entries': []},
+    }
+    state['risk_filter_market_data'] = {'updated': '2026/12/21 14:00:00', 'errors': []}
+    ns['restore_stock_quick_search']()
+    assert restored_calls == []
+    assert reruns == [True]
+    assert state['stock_strategy_ranking_snapshots']['swing']['target_date'] == '2026-12-22'
+    assert state['risk_filter_market_data']['updated'] == '2026/12/22 15:00:00'
+    saved = json.loads(path.read_text())
+    assert saved['strategy_ranking_snapshots']['swing']['target_date'] == '2026-12-22'
+    assert saved['market_risk_data']['updated'] == '2026/12/22 15:00:00'
+
+
+def test_fetch_stock_data_raw_falls_back_when_primary_provider_returns_stale_date():
+    ns = load_app_symbols('fetch_stock_data_raw', 'taiwan_yahoo_candidates', '_safe_number')
+    stale_hist = pd.DataFrame(
+        {'Open': [100.0], 'High': [102.0], 'Low': [99.0], 'Close': [101.0], 'Volume': [1000]},
+        index=pd.to_datetime(['2026-12-22']),
+    )
+    fresh_hist = pd.DataFrame(
+        {'Open': [101.0], 'High': [105.0], 'Low': [100.0], 'Close': [104.0], 'Volume': [2000]},
+        index=pd.to_datetime(['2026-12-23']),
+    )
+    yf_calls = []
+
+    def fake_ticker(symbol):
+        yf_calls.append(symbol)
+        return SimpleNamespace(history=lambda **kwargs: fresh_hist if symbol == '2330.TW' else pd.DataFrame())
+
+    stale_tw = SimpleNamespace(date=pd.Timestamp('2026-12-22'), open=100, high=102, low=99, close=101, capacity=1000)
+    captured = {}
+
+    def stop_at_completed(frame, asof):
+        captured['dates'] = list(frame.index.date)
+        return pd.DataFrame(), date(2026, 12, 23)
+
+    ns.update(
+        latest_completed_stock_trading_date=lambda *a, **kw: date(2026, 12, 23),
+        fetch_shioaji_data=lambda *a, **kw: stale_hist,
+        twstock=SimpleNamespace(
+            codes={'2330': SimpleNamespace(market='上市')},
+            Stock=lambda code: SimpleNamespace(fetch_from=lambda *a: [vars(stale_tw)]),
+        ),
+        si=None,
+        yf=SimpleNamespace(Ticker=fake_ticker),
+        completed_stock_strategy_history=stop_at_completed,
+    )
+    result = ns['fetch_stock_data_raw']('2330', sj_logged_in=True, sj_api=object(), include_live_quote=False)
+    assert result is None
+    assert yf_calls == ['2330.TW']
+    assert captured['dates'] == [date(2026, 12, 23)]
+
