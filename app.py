@@ -30093,6 +30093,318 @@ if tab1.open and stock_strategy_tab.open:
 
                 render_stock_independent_table()
 
+def _render_swing_profit_tab(trading_costs):
+    with st.container():
+        c2_1, c2_2, c2_5 = st.columns(3)
+        with c2_1:
+            swing_calc_price = st.number_input("基準價格", min_value=0.01, value=None, step=0.5, format="%.12g", key="input_swing_base_price", placeholder="請輸入...")
+        with c2_2: swing_shares = st.number_input("股數", min_value=1, value=trading_costs['stock_shares'], step=1000, key="swing_shares")
+        swing_discount = trading_costs['stock_discount']
+        swing_min_fee = trading_costs['stock_min_fee']
+        with c2_5: swing_tick_count = st.number_input("顯示檔數 (檔)", value=10, min_value=1, max_value=50, step=1, key="swing_tick_count")
+    
+        def sync_swing_credit_defaults():
+            selected_type = st.session_state.get('swing_type', '個股')
+            if selected_type == '融資(多)':
+                st.session_state.margin_ratio = 60.0
+                st.session_state.annual_rate = 6.25
+                st.session_state.short_fee_rate = 0.0
+            elif selected_type == '融券(空)':
+                st.session_state.margin_ratio = 90.0
+                st.session_state.annual_rate = 0.2
+                st.session_state.short_fee_rate = 8.0
+            else:
+                st.session_state.margin_ratio = 0.0
+                st.session_state.annual_rate = 0.0
+                st.session_state.short_fee_rate = 0.0
+
+        c2_type, c2_margin, c2_rate, c2_days, c2_fee_rate = st.columns(5)
+        with c2_type:
+            swing_type = st.selectbox(
+                "交易選項", ["個股", "融資(多)", "融券(空)"], key="swing_type",
+                on_change=sync_swing_credit_defaults,
+            )
+        if any(key not in st.session_state for key in ('margin_ratio', 'annual_rate', 'short_fee_rate')):
+            saved_credit_values = {key: st.session_state[key] for key in ('margin_ratio', 'annual_rate', 'short_fee_rate')
+                                   if key in st.session_state}
+            sync_swing_credit_defaults()
+            st.session_state.update(saved_credit_values)
+        with c2_margin:
+            margin_ratio = st.number_input("融資/券成數(%)", min_value=0.0, max_value=100.0, step=10.0, key="margin_ratio")
+        with c2_rate:
+            annual_rate = st.number_input("年利率(%)", min_value=0.0, step=0.1, key="annual_rate")
+        with c2_days:
+            swing_date_range = st.date_input("選擇區間", value=(datetime.now(tz_tw).date(), datetime.now(tz_tw).date() + timedelta(days=1)), key="swing_date_range")
+            if isinstance(swing_date_range, tuple) and len(swing_date_range) == 2:
+                swing_days = (swing_date_range[1] - swing_date_range[0]).days
+                if swing_days < 1: swing_days = 1
+            else:
+                swing_days = 1
+            st.caption(f"總天數: {swing_days} 天")
+        with c2_fee_rate:
+            short_fee_rate = st.number_input("借券費率(‱)", min_value=0.0, step=1.0, key="short_fee_rate")
+
+        swing_stop_col1, swing_stop_col2, _ = st.columns([1, 1, 3])
+        with swing_stop_col1:
+            swing_stop_loss_percent = st.number_input(
+                "停損幅度 (%)", value=5.0, min_value=0.0, max_value=100.0,
+                step=0.5, format="%.12g", key="swing_stop_loss_percent"
+            )
+        with swing_stop_col2:
+            swing_is_long = swing_type != "融券(空)"
+            swing_stop_price = (
+                calculate_stop_loss_price(swing_calc_price, swing_stop_loss_percent, swing_is_long)
+                if swing_calc_price is not None else 0.0
+            )
+            swing_stop_delta = -swing_stop_loss_percent if swing_is_long else swing_stop_loss_percent
+            st.metric(
+                "停損價", fmt_price(swing_stop_price) if swing_calc_price is not None else "—",
+                f"{swing_stop_delta:+g}%", delta_color="inverse"
+            )
+
+        # --- 目標價快速試算區 ---
+        st.markdown("##### 🎯 目標價快速試算")
+        col_st1, col_st2 = st.columns([1, 4])
+        with col_st1:
+            swing_target_p = st.number_input("輸入目標價", min_value=0.01, value=None, step=0.5, format="%.12g", key="swing_target_price", placeholder="請輸入...")
+        with col_st2:
+            if swing_calc_price is not None and swing_target_p is not None:
+                s_base_p = swing_calc_price
+                s_fee_rate = 0.001425; s_tax_rate = 0.003
+            
+                t_buy_price = s_base_p if swing_type in ["個股", "融資(多)"] else swing_target_p
+                t_sell_price = swing_target_p if swing_type in ["個股", "融資(多)"] else s_base_p
+            
+                t_buy_fee = max(swing_min_fee, math.floor(t_buy_price * swing_shares * s_fee_rate * (swing_discount/10)))
+                t_sell_fee = max(swing_min_fee, math.floor(t_sell_price * swing_shares * s_fee_rate * (swing_discount/10)))
+                t_tax = math.floor(t_sell_price * swing_shares * s_tax_rate)
+                t_total_fee = t_buy_fee + t_sell_fee
+            
+                t_stock_value_buy = t_buy_price * swing_shares
+                t_stock_value_sell = t_sell_price * swing_shares
+            
+                t_profit = 0
+                t_interest = 0
+                t_borrow_fee = 0
+                t_roi = 0
+                t_maintenance_ratio = 0.0
+                t_call_price = 0.0
+            
+                if swing_type == "個股":
+                    t_cost = t_stock_value_buy + t_buy_fee
+                    t_income = t_stock_value_sell - t_sell_fee - t_tax
+                    t_profit = t_income - t_cost
+                    t_roi = (t_profit / t_cost * 100) if t_cost > 0 else 0
+                elif swing_type == "融資(多)":
+                    t_margin_loan = math.floor(t_stock_value_buy * (margin_ratio/100) / 1000) * 1000
+                    t_self_prepare = t_stock_value_buy - t_margin_loan + t_buy_fee
+                    t_interest = round(t_margin_loan * (annual_rate/100) * (swing_days/365))
+                    t_net_sell = t_stock_value_sell - t_sell_fee - t_tax - t_margin_loan - t_interest
+                    t_profit = t_net_sell - t_self_prepare
+                    t_maintenance_ratio = (t_stock_value_sell / t_margin_loan) * 100 if t_margin_loan > 0 else 0
+                    t_call_price = (t_margin_loan * 1.3) / swing_shares if t_margin_loan > 0 else 0
+                    t_roi = (t_profit / t_self_prepare * 100) if t_self_prepare > 0 else 0
+                elif swing_type == "融券(空)":
+                    t_margin_deposit = math.ceil(t_stock_value_sell * (margin_ratio/100) / 100) * 100
+                    t_borrow_fee = math.floor(t_stock_value_sell * (short_fee_rate/10000))
+                    t_sell_guaranty = t_stock_value_sell - t_sell_fee - t_tax - t_borrow_fee
+                    t_interest = round((t_margin_deposit + t_sell_guaranty) * (annual_rate/100) * (swing_days/365))
+                    t_buy_cost = t_stock_value_buy + t_buy_fee
+                    t_refund = t_margin_deposit + t_sell_guaranty + t_interest - t_buy_cost
+                    t_profit = t_refund - t_margin_deposit
+                    t_maintenance_ratio = ((t_margin_deposit + t_sell_guaranty) / t_stock_value_buy) * 100 if t_stock_value_buy > 0 else 0
+                    t_call_price = (t_margin_deposit + t_sell_guaranty) / (1.3 * swing_shares) if swing_shares > 0 else 0
+                    t_roi = (t_profit / t_margin_deposit * 100) if t_margin_deposit > 0 else 0
+
+                t_color = "#ff4b4b" if t_profit > 0 else ("#00e676" if t_profit < 0 else "white")
+                t_diff_val = swing_target_p - s_base_p
+                t_diff_color = "#ff4b4b" if t_diff_val > 0 else ("#00e676" if t_diff_val < 0 else "white")
+            
+                swing_html_str = (
+                    f"<div style='font-size: 16px; display: flex; flex-wrap: wrap; gap: 15px; padding: 10px; background-color: rgba(255,255,255,0.05); border-radius: 8px; margin-top: 28px;'>"
+                    f"<div>預估損益: <span style='color: {t_color}; font-weight: bold;'>{int(t_profit):,} ({_format_compact_number(t_roi, 2, signed=True)}%)</span></div>"
+                    f"<div>手續費總和: <span style='color: #cccccc;'>{int(t_total_fee):,}</span></div>"
+                    f"<div>交易稅: <span style='color: #cccccc;'>{int(t_tax):,}</span></div>"
+                )
+                if swing_type in ["融資(多)", "融券(空)"]:
+                    swing_html_str += f"<div>利息: <span style='color: #cccccc;'>{int(t_interest):,}</span></div>"
+                    maintenance_color = '#ff4b4b' if t_maintenance_ratio >= 166 else ('#ffd166' if t_maintenance_ratio >= 130 else '#00e676')
+                    swing_html_str += (
+                        f"<div>維持率: <span style='color: {maintenance_color}; font-weight: bold;'>"
+                        f"{_format_compact_number(t_maintenance_ratio, 1)}%</span></div>"
+                        f"<div>強制回補價: <span style='color: #ffd166; font-weight: bold;'>"
+                        f"{_format_compact_number(t_call_price, 2)}</span></div>"
+                    )
+                    if swing_type == "融券(空)":
+                        swing_html_str += f"<div>借券費: <span style='color: #cccccc;'>{int(t_borrow_fee):,}</span></div>"
+                swing_html_str += f"<div>價差: <span style='color: {t_diff_color}; font-weight: bold;'>{_format_compact_number(t_diff_val, 2, signed=True)}</span></div></div>"
+                st.markdown(swing_html_str, unsafe_allow_html=True)
+            else:
+                st.markdown(f"""
+                <div style="font-size: 16px; display: flex; flex-wrap: wrap; gap: 15px; padding: 10px; background-color: rgba(255,255,255,0.05); border-radius: 8px; margin-top: 28px;">
+                    <div>預估損益: <span style="color: white; font-weight: bold;">0 (+0.00%)</span></div>
+                    <div>手續費總和: <span style="color: #cccccc;">0</span></div>
+                    <div>交易稅: <span style="color: #cccccc;">0</span></div>
+                    <div>價差: <span style="color: white; font-weight: bold;">+0.00</span></div>
+                </div>
+                """, unsafe_allow_html=True)
+        st.markdown("---")
+        swing_target_tick_price = apply_tick_rules(swing_target_p) if swing_target_p is not None else None
+        previous_swing_target = st.session_state.get('_swing_table_target')
+        if swing_target_tick_price is not None and (
+            previous_swing_target is None
+            or not math.isclose(float(previous_swing_target), float(swing_target_tick_price))
+        ):
+            st.session_state.swing_view_price = swing_target_tick_price
+        st.session_state['_swing_table_target'] = swing_target_tick_price
+
+        if swing_calc_price is not None:
+            if swing_calc_price != st.session_state.get('swing_base_price', 0):
+                st.session_state.swing_base_price = swing_calc_price
+                st.session_state.swing_view_price = apply_tick_rules(swing_calc_price)
+
+            swing_limit_up, swing_limit_down = calculate_limits(st.session_state.swing_base_price)
+            sb1, sb2, _ = st.columns([1, 1, 6])
+            with sb1:
+                if st.button("🔽 向下", key="swing_btn_down", width='stretch'):
+                    if 'swing_view_price' not in st.session_state: st.session_state.swing_view_price = st.session_state.swing_base_price
+                    st.session_state.swing_view_price = move_tick(st.session_state.swing_view_price, -swing_tick_count)
+                    st.rerun()
+            with sb2:
+                if st.button("🔼 向上", key="swing_btn_up", width='stretch'):
+                    if 'swing_view_price' not in st.session_state: st.session_state.swing_view_price = st.session_state.swing_base_price
+                    st.session_state.swing_view_price = move_tick(st.session_state.swing_view_price, swing_tick_count)
+                    st.rerun()
+
+            swing_ticks_range = range(swing_tick_count, -(swing_tick_count + 1), -1)
+            swing_calc_data = []
+            s_base_p = st.session_state.swing_base_price
+            if 'swing_view_price' not in st.session_state: st.session_state.swing_view_price = s_base_p
+            s_view_p = st.session_state.swing_view_price
+            s_fee_rate = 0.001425; s_tax_rate = 0.003
+        
+            for i in swing_ticks_range:
+                p = move_tick(s_view_p, i)
+            
+                buy_price = s_base_p if swing_type in ["個股", "融資(多)"] else p
+                sell_price = p if swing_type in ["個股", "融資(多)"] else s_base_p
+            
+                buy_fee = max(swing_min_fee, math.floor(buy_price * swing_shares * s_fee_rate * (swing_discount/10)))
+                sell_fee = max(swing_min_fee, math.floor(sell_price * swing_shares * s_fee_rate * (swing_discount/10)))
+                tax = math.floor(sell_price * swing_shares * s_tax_rate)
+                total_fee = buy_fee + sell_fee
+            
+                stock_value_buy = buy_price * swing_shares
+                stock_value_sell = sell_price * swing_shares
+            
+                profit = 0
+                interest = 0
+                borrow_fee = 0
+                maintenance_ratio = 0.0
+                call_price = 0.0
+            
+                if swing_type == "個股":
+                    cost = stock_value_buy + buy_fee
+                    income = stock_value_sell - sell_fee - tax
+                    profit = income - cost
+                    roi = (profit / cost * 100) if cost > 0 else 0
+                elif swing_type == "融資(多)":
+                    margin_loan = math.floor(stock_value_buy * (margin_ratio/100) / 1000) * 1000
+                    self_prepare = stock_value_buy - margin_loan + buy_fee
+                    interest = round(margin_loan * (annual_rate/100) * (swing_days/365))
+                    net_sell = stock_value_sell - sell_fee - tax - margin_loan - interest
+                    profit = net_sell - self_prepare
+                    maintenance_ratio = (stock_value_sell / margin_loan) * 100 if margin_loan > 0 else 0
+                    call_price = (margin_loan * 1.3) / swing_shares if margin_loan > 0 else 0
+                    roi = (profit / self_prepare * 100) if self_prepare > 0 else 0
+                elif swing_type == "融券(空)":
+                    margin_deposit = math.ceil(stock_value_sell * (margin_ratio/100) / 100) * 100
+                    borrow_fee = math.floor(stock_value_sell * (short_fee_rate/10000))
+                    sell_guaranty = stock_value_sell - sell_fee - tax - borrow_fee
+                    interest = round((margin_deposit + sell_guaranty) * (annual_rate/100) * (swing_days/365))
+                    buy_cost = stock_value_buy + buy_fee
+                    refund = margin_deposit + sell_guaranty + interest - buy_cost
+                    profit = refund - margin_deposit
+                    maintenance_ratio = ((margin_deposit + sell_guaranty) / stock_value_buy) * 100 if stock_value_buy > 0 else 0
+                    call_price = (margin_deposit + sell_guaranty) / (1.3 * swing_shares) if swing_shares > 0 else 0
+                    roi = (profit / margin_deposit * 100) if margin_deposit > 0 else 0
+
+                diff = p - s_base_p
+                diff_str = f"{diff:+.2f}".rstrip('0').rstrip('.') if diff != 0 else "0"
+                if diff > 0 and not diff_str.startswith('+'): diff_str = "+" + diff_str
+            
+                is_base = (abs(p - s_base_p) < 0.001)
+                is_target = swing_target_tick_price is not None and abs(p - swing_target_tick_price) < 0.001
+            
+                row_data = {
+                    "成交價": fmt_price(p), "漲跌": diff_str, "預估損益": int(profit), "報酬率%": f"{_format_compact_number(roi, 2, signed=True)}%",
+                    "手續費": int(total_fee), "交易稅": int(tax)
+                }
+                if swing_type in ["融資(多)", "融券(空)"]:
+                    if swing_type == "融券(空)":
+                        row_data["借券費"] = int(borrow_fee)
+                    row_data["利息"] = int(interest)
+                    row_data["維持率%"] = f"{_format_compact_number(maintenance_ratio, 1)}%" if maintenance_ratio > 0 else "-"
+                    row_data["強制回補價"] = _format_compact_number(call_price, 2) if call_price > 0 else "-"
+                
+                row_data["_profit"] = profit
+                row_data["_is_base"] = is_base
+                row_data["_is_target"] = is_target
+                if swing_type in ["融資(多)", "融券(空)"]:
+                    row_data["_call"] = True if maintenance_ratio > 0 and maintenance_ratio < 130 else False
+                else:
+                    row_data["_call"] = False
+
+                swing_calc_data.append(row_data)
+
+            df_swing_calc = pd.DataFrame(swing_calc_data)
+        
+            def style_swing_row(row):
+                is_base = row['_is_base']
+                is_target = row['_is_target']
+                prof = row['_profit']
+                is_call = row['_call']
+            
+                if is_base: return ['background-color: #ffffcc; color: black; font-weight: bold; border: 2px solid #ffd700;'] * len(row)
+                if is_target: return ['background-color: #123b52; color: #40c4ff; font-weight: bold; border: 2px solid #40c4ff;'] * len(row)
+                if is_call: return ['background-color: #ffcccc; color: #ff0000; font-weight: bold'] * len(row)
+                if prof > 0: return ['color: #ff4b4b; font-weight: bold'] * len(row) 
+                if prof < 0: return ['color: #00cc00; font-weight: bold'] * len(row) 
+                return ['color: gray'] * len(row)
+
+            if not df_swing_calc.empty:
+                swing_column_widths = {
+                    "成交價": 78, "漲跌": 66, "預估損益": 94, "報酬率%": 84,
+                    "手續費": 72, "交易稅": 72, "借券費": 72, "利息": 68,
+                    "維持率%": 84, "強制回補價": 104,
+                }
+                visible_swing_columns = [
+                    column for column in df_swing_calc.columns if not column.startswith('_')
+                ]
+                swing_table_width = sum(
+                    swing_column_widths.get(column, 84) for column in visible_swing_columns
+                ) + 6
+                st.dataframe(
+                    df_swing_calc.style.apply(style_swing_row, axis=1), 
+                    width=swing_table_width,
+                    hide_index=True, 
+                    height=(len(df_swing_calc) + 1) * 35,
+                    column_config={
+                        "成交價": st.column_config.TextColumn(width=78),
+                        "漲跌": st.column_config.TextColumn(width=66),
+                        "預估損益": st.column_config.NumberColumn(width=94),
+                        "報酬率%": st.column_config.TextColumn(width=84),
+                        "手續費": st.column_config.NumberColumn(width=72),
+                        "交易稅": st.column_config.NumberColumn(width=72),
+                        "借券費": st.column_config.NumberColumn(width=72),
+                        "利息": st.column_config.NumberColumn(width=68),
+                        "維持率%": st.column_config.TextColumn(width=84),
+                        "強制回補價": st.column_config.TextColumn(width=104),
+                        "_profit": None, "_is_base": None, "_is_target": None, "_call": None
+                    }
+                )
+
+
 with tab2:
     trading_costs = load_model_tracking_costs()
     model_tab, tab2_1, tab2_2, tab2_3, tab_costs = st.tabs(
@@ -30291,314 +30603,7 @@ with tab2:
 
     with tab2_2:
         if tab2.open and tab2_2.open:
-            c2_1, c2_2, c2_5 = st.columns(3)
-            with c2_1:
-                swing_calc_price = st.number_input("基準價格", min_value=0.01, value=None, step=0.5, format="%.12g", key="input_swing_base_price", placeholder="請輸入...")
-            with c2_2: swing_shares = st.number_input("股數", min_value=1, value=trading_costs['stock_shares'], step=1000, key="swing_shares")
-            swing_discount = trading_costs['stock_discount']
-            swing_min_fee = trading_costs['stock_min_fee']
-            with c2_5: swing_tick_count = st.number_input("顯示檔數 (檔)", value=10, min_value=1, max_value=50, step=1, key="swing_tick_count")
-        
-            def sync_swing_credit_defaults():
-                selected_type = st.session_state.get('swing_type', '個股')
-                if selected_type == '融資(多)':
-                    st.session_state.margin_ratio = 60.0
-                    st.session_state.annual_rate = 6.25
-                    st.session_state.short_fee_rate = 0.0
-                elif selected_type == '融券(空)':
-                    st.session_state.margin_ratio = 90.0
-                    st.session_state.annual_rate = 0.2
-                    st.session_state.short_fee_rate = 8.0
-                else:
-                    st.session_state.margin_ratio = 0.0
-                    st.session_state.annual_rate = 0.0
-                    st.session_state.short_fee_rate = 0.0
-
-            c2_type, c2_margin, c2_rate, c2_days, c2_fee_rate = st.columns(5)
-            with c2_type:
-                swing_type = st.selectbox(
-                    "交易選項", ["個股", "融資(多)", "融券(空)"], key="swing_type",
-                    on_change=sync_swing_credit_defaults,
-                )
-            if any(key not in st.session_state for key in ('margin_ratio', 'annual_rate', 'short_fee_rate')):
-                saved_credit_values = {key: st.session_state[key] for key in ('margin_ratio', 'annual_rate', 'short_fee_rate')
-                                       if key in st.session_state}
-                sync_swing_credit_defaults()
-                st.session_state.update(saved_credit_values)
-            with c2_margin:
-                margin_ratio = st.number_input("融資/券成數(%)", min_value=0.0, max_value=100.0, step=10.0, key="margin_ratio")
-            with c2_rate:
-                annual_rate = st.number_input("年利率(%)", min_value=0.0, step=0.1, key="annual_rate")
-            with c2_days:
-                swing_date_range = st.date_input("選擇區間", value=(datetime.now(tz_tw).date(), datetime.now(tz_tw).date() + timedelta(days=1)), key="swing_date_range")
-                if isinstance(swing_date_range, tuple) and len(swing_date_range) == 2:
-                    swing_days = (swing_date_range[1] - swing_date_range[0]).days
-                    if swing_days < 1: swing_days = 1
-                else:
-                    swing_days = 1
-                st.caption(f"總天數: {swing_days} 天")
-            with c2_fee_rate:
-                short_fee_rate = st.number_input("借券費率(‱)", min_value=0.0, step=1.0, key="short_fee_rate")
-
-            swing_stop_col1, swing_stop_col2, _ = st.columns([1, 1, 3])
-            with swing_stop_col1:
-                swing_stop_loss_percent = st.number_input(
-                    "停損幅度 (%)", value=5.0, min_value=0.0, max_value=100.0,
-                    step=0.5, format="%.12g", key="swing_stop_loss_percent"
-                )
-            with swing_stop_col2:
-                swing_is_long = swing_type != "融券(空)"
-                swing_stop_price = (
-                    calculate_stop_loss_price(swing_calc_price, swing_stop_loss_percent, swing_is_long)
-                    if swing_calc_price is not None else 0.0
-                )
-                swing_stop_delta = -swing_stop_loss_percent if swing_is_long else swing_stop_loss_percent
-                st.metric(
-                    "停損價", fmt_price(swing_stop_price) if swing_calc_price is not None else "—",
-                    f"{swing_stop_delta:+g}%", delta_color="inverse"
-                )
-
-            # --- 目標價快速試算區 ---
-            st.markdown("##### 🎯 目標價快速試算")
-            col_st1, col_st2 = st.columns([1, 4])
-            with col_st1:
-                swing_target_p = st.number_input("輸入目標價", min_value=0.01, value=None, step=0.5, format="%.12g", key="swing_target_price", placeholder="請輸入...")
-            with col_st2:
-                if swing_calc_price is not None and swing_target_p is not None:
-                    s_base_p = swing_calc_price
-                    s_fee_rate = 0.001425; s_tax_rate = 0.003
-                
-                    t_buy_price = s_base_p if swing_type in ["個股", "融資(多)"] else swing_target_p
-                    t_sell_price = swing_target_p if swing_type in ["個股", "融資(多)"] else s_base_p
-                
-                    t_buy_fee = max(swing_min_fee, math.floor(t_buy_price * swing_shares * s_fee_rate * (swing_discount/10)))
-                    t_sell_fee = max(swing_min_fee, math.floor(t_sell_price * swing_shares * s_fee_rate * (swing_discount/10)))
-                    t_tax = math.floor(t_sell_price * swing_shares * s_tax_rate)
-                    t_total_fee = t_buy_fee + t_sell_fee
-                
-                    t_stock_value_buy = t_buy_price * swing_shares
-                    t_stock_value_sell = t_sell_price * swing_shares
-                
-                    t_profit = 0
-                    t_interest = 0
-                    t_borrow_fee = 0
-                    t_roi = 0
-                    t_maintenance_ratio = 0.0
-                    t_call_price = 0.0
-                
-                    if swing_type == "個股":
-                        t_cost = t_stock_value_buy + t_buy_fee
-                        t_income = t_stock_value_sell - t_sell_fee - t_tax
-                        t_profit = t_income - t_cost
-                        t_roi = (t_profit / t_cost * 100) if t_cost > 0 else 0
-                    elif swing_type == "融資(多)":
-                        t_margin_loan = math.floor(t_stock_value_buy * (margin_ratio/100) / 1000) * 1000
-                        t_self_prepare = t_stock_value_buy - t_margin_loan + t_buy_fee
-                        t_interest = round(t_margin_loan * (annual_rate/100) * (swing_days/365))
-                        t_net_sell = t_stock_value_sell - t_sell_fee - t_tax - t_margin_loan - t_interest
-                        t_profit = t_net_sell - t_self_prepare
-                        t_maintenance_ratio = (t_stock_value_sell / t_margin_loan) * 100 if t_margin_loan > 0 else 0
-                        t_call_price = (t_margin_loan * 1.3) / swing_shares if t_margin_loan > 0 else 0
-                        t_roi = (t_profit / t_self_prepare * 100) if t_self_prepare > 0 else 0
-                    elif swing_type == "融券(空)":
-                        t_margin_deposit = math.ceil(t_stock_value_sell * (margin_ratio/100) / 100) * 100
-                        t_borrow_fee = math.floor(t_stock_value_sell * (short_fee_rate/10000))
-                        t_sell_guaranty = t_stock_value_sell - t_sell_fee - t_tax - t_borrow_fee
-                        t_interest = round((t_margin_deposit + t_sell_guaranty) * (annual_rate/100) * (swing_days/365))
-                        t_buy_cost = t_stock_value_buy + t_buy_fee
-                        t_refund = t_margin_deposit + t_sell_guaranty + t_interest - t_buy_cost
-                        t_profit = t_refund - t_margin_deposit
-                        t_maintenance_ratio = ((t_margin_deposit + t_sell_guaranty) / t_stock_value_buy) * 100 if t_stock_value_buy > 0 else 0
-                        t_call_price = (t_margin_deposit + t_sell_guaranty) / (1.3 * swing_shares) if swing_shares > 0 else 0
-                        t_roi = (t_profit / t_margin_deposit * 100) if t_margin_deposit > 0 else 0
-
-                    t_color = "#ff4b4b" if t_profit > 0 else ("#00e676" if t_profit < 0 else "white")
-                    t_diff_val = swing_target_p - s_base_p
-                    t_diff_color = "#ff4b4b" if t_diff_val > 0 else ("#00e676" if t_diff_val < 0 else "white")
-                
-                    swing_html_str = (
-                        f"<div style='font-size: 16px; display: flex; flex-wrap: wrap; gap: 15px; padding: 10px; background-color: rgba(255,255,255,0.05); border-radius: 8px; margin-top: 28px;'>"
-                        f"<div>預估損益: <span style='color: {t_color}; font-weight: bold;'>{int(t_profit):,} ({_format_compact_number(t_roi, 2, signed=True)}%)</span></div>"
-                        f"<div>手續費總和: <span style='color: #cccccc;'>{int(t_total_fee):,}</span></div>"
-                        f"<div>交易稅: <span style='color: #cccccc;'>{int(t_tax):,}</span></div>"
-                    )
-                    if swing_type in ["融資(多)", "融券(空)"]:
-                        swing_html_str += f"<div>利息: <span style='color: #cccccc;'>{int(t_interest):,}</span></div>"
-                        maintenance_color = '#ff4b4b' if t_maintenance_ratio >= 166 else ('#ffd166' if t_maintenance_ratio >= 130 else '#00e676')
-                        swing_html_str += (
-                            f"<div>維持率: <span style='color: {maintenance_color}; font-weight: bold;'>"
-                            f"{_format_compact_number(t_maintenance_ratio, 1)}%</span></div>"
-                            f"<div>強制回補價: <span style='color: #ffd166; font-weight: bold;'>"
-                            f"{_format_compact_number(t_call_price, 2)}</span></div>"
-                        )
-                        if swing_type == "融券(空)":
-                            swing_html_str += f"<div>借券費: <span style='color: #cccccc;'>{int(t_borrow_fee):,}</span></div>"
-                    swing_html_str += f"<div>價差: <span style='color: {t_diff_color}; font-weight: bold;'>{_format_compact_number(t_diff_val, 2, signed=True)}</span></div></div>"
-                    st.markdown(swing_html_str, unsafe_allow_html=True)
-                else:
-                    st.markdown(f"""
-                    <div style="font-size: 16px; display: flex; flex-wrap: wrap; gap: 15px; padding: 10px; background-color: rgba(255,255,255,0.05); border-radius: 8px; margin-top: 28px;">
-                        <div>預估損益: <span style="color: white; font-weight: bold;">0 (+0.00%)</span></div>
-                        <div>手續費總和: <span style="color: #cccccc;">0</span></div>
-                        <div>交易稅: <span style="color: #cccccc;">0</span></div>
-                        <div>價差: <span style="color: white; font-weight: bold;">+0.00</span></div>
-                    </div>
-                    """, unsafe_allow_html=True)
-            st.markdown("---")
-            swing_target_tick_price = apply_tick_rules(swing_target_p) if swing_target_p is not None else None
-            previous_swing_target = st.session_state.get('_swing_table_target')
-            if swing_target_tick_price is not None and (
-                previous_swing_target is None
-                or not math.isclose(float(previous_swing_target), float(swing_target_tick_price))
-            ):
-                st.session_state.swing_view_price = swing_target_tick_price
-            st.session_state['_swing_table_target'] = swing_target_tick_price
-
-            if swing_calc_price is not None:
-                if swing_calc_price != st.session_state.get('swing_base_price', 0):
-                    st.session_state.swing_base_price = swing_calc_price
-                    st.session_state.swing_view_price = apply_tick_rules(swing_calc_price)
-
-                swing_limit_up, swing_limit_down = calculate_limits(st.session_state.swing_base_price)
-                sb1, sb2, _ = st.columns([1, 1, 6])
-                with sb1:
-                    if st.button("🔽 向下", key="swing_btn_down", width='stretch'):
-                        if 'swing_view_price' not in st.session_state: st.session_state.swing_view_price = st.session_state.swing_base_price
-                        st.session_state.swing_view_price = move_tick(st.session_state.swing_view_price, -swing_tick_count)
-                        st.rerun()
-                with sb2:
-                    if st.button("🔼 向上", key="swing_btn_up", width='stretch'):
-                        if 'swing_view_price' not in st.session_state: st.session_state.swing_view_price = st.session_state.swing_base_price
-                        st.session_state.swing_view_price = move_tick(st.session_state.swing_view_price, swing_tick_count)
-                        st.rerun()
-
-                swing_ticks_range = range(swing_tick_count, -(swing_tick_count + 1), -1)
-                swing_calc_data = []
-                s_base_p = st.session_state.swing_base_price
-                if 'swing_view_price' not in st.session_state: st.session_state.swing_view_price = s_base_p
-                s_view_p = st.session_state.swing_view_price
-                s_fee_rate = 0.001425; s_tax_rate = 0.003
-            
-                for i in swing_ticks_range:
-                    p = move_tick(s_view_p, i)
-                
-                    buy_price = s_base_p if swing_type in ["個股", "融資(多)"] else p
-                    sell_price = p if swing_type in ["個股", "融資(多)"] else s_base_p
-                
-                    buy_fee = max(swing_min_fee, math.floor(buy_price * swing_shares * s_fee_rate * (swing_discount/10)))
-                    sell_fee = max(swing_min_fee, math.floor(sell_price * swing_shares * s_fee_rate * (swing_discount/10)))
-                    tax = math.floor(sell_price * swing_shares * s_tax_rate)
-                    total_fee = buy_fee + sell_fee
-                
-                    stock_value_buy = buy_price * swing_shares
-                    stock_value_sell = sell_price * swing_shares
-                
-                    profit = 0
-                    interest = 0
-                    borrow_fee = 0
-                    maintenance_ratio = 0.0
-                    call_price = 0.0
-                
-                    if swing_type == "個股":
-                        cost = stock_value_buy + buy_fee
-                        income = stock_value_sell - sell_fee - tax
-                        profit = income - cost
-                        roi = (profit / cost * 100) if cost > 0 else 0
-                    elif swing_type == "融資(多)":
-                        margin_loan = math.floor(stock_value_buy * (margin_ratio/100) / 1000) * 1000
-                        self_prepare = stock_value_buy - margin_loan + buy_fee
-                        interest = round(margin_loan * (annual_rate/100) * (swing_days/365))
-                        net_sell = stock_value_sell - sell_fee - tax - margin_loan - interest
-                        profit = net_sell - self_prepare
-                        maintenance_ratio = (stock_value_sell / margin_loan) * 100 if margin_loan > 0 else 0
-                        call_price = (margin_loan * 1.3) / swing_shares if margin_loan > 0 else 0
-                        roi = (profit / self_prepare * 100) if self_prepare > 0 else 0
-                    elif swing_type == "融券(空)":
-                        margin_deposit = math.ceil(stock_value_sell * (margin_ratio/100) / 100) * 100
-                        borrow_fee = math.floor(stock_value_sell * (short_fee_rate/10000))
-                        sell_guaranty = stock_value_sell - sell_fee - tax - borrow_fee
-                        interest = round((margin_deposit + sell_guaranty) * (annual_rate/100) * (swing_days/365))
-                        buy_cost = stock_value_buy + buy_fee
-                        refund = margin_deposit + sell_guaranty + interest - buy_cost
-                        profit = refund - margin_deposit
-                        maintenance_ratio = ((margin_deposit + sell_guaranty) / stock_value_buy) * 100 if stock_value_buy > 0 else 0
-                        call_price = (margin_deposit + sell_guaranty) / (1.3 * swing_shares) if swing_shares > 0 else 0
-                        roi = (profit / margin_deposit * 100) if margin_deposit > 0 else 0
-
-                    diff = p - s_base_p
-                    diff_str = f"{diff:+.2f}".rstrip('0').rstrip('.') if diff != 0 else "0"
-                    if diff > 0 and not diff_str.startswith('+'): diff_str = "+" + diff_str
-                
-                    is_base = (abs(p - s_base_p) < 0.001)
-                    is_target = swing_target_tick_price is not None and abs(p - swing_target_tick_price) < 0.001
-                
-                    row_data = {
-                        "成交價": fmt_price(p), "漲跌": diff_str, "預估損益": int(profit), "報酬率%": f"{_format_compact_number(roi, 2, signed=True)}%",
-                        "手續費": int(total_fee), "交易稅": int(tax)
-                    }
-                    if swing_type in ["融資(多)", "融券(空)"]:
-                        if swing_type == "融券(空)":
-                            row_data["借券費"] = int(borrow_fee)
-                        row_data["利息"] = int(interest)
-                        row_data["維持率%"] = f"{_format_compact_number(maintenance_ratio, 1)}%" if maintenance_ratio > 0 else "-"
-                        row_data["強制回補價"] = _format_compact_number(call_price, 2) if call_price > 0 else "-"
-                    
-                    row_data["_profit"] = profit
-                    row_data["_is_base"] = is_base
-                    row_data["_is_target"] = is_target
-                    if swing_type in ["融資(多)", "融券(空)"]:
-                        row_data["_call"] = True if maintenance_ratio > 0 and maintenance_ratio < 130 else False
-                    else:
-                        row_data["_call"] = False
-
-                    swing_calc_data.append(row_data)
-
-                df_swing_calc = pd.DataFrame(swing_calc_data)
-            
-                def style_swing_row(row):
-                    is_base = row['_is_base']
-                    is_target = row['_is_target']
-                    prof = row['_profit']
-                    is_call = row['_call']
-                
-                    if is_base: return ['background-color: #ffffcc; color: black; font-weight: bold; border: 2px solid #ffd700;'] * len(row)
-                    if is_target: return ['background-color: #123b52; color: #40c4ff; font-weight: bold; border: 2px solid #40c4ff;'] * len(row)
-                    if is_call: return ['background-color: #ffcccc; color: #ff0000; font-weight: bold'] * len(row)
-                    if prof > 0: return ['color: #ff4b4b; font-weight: bold'] * len(row) 
-                    if prof < 0: return ['color: #00cc00; font-weight: bold'] * len(row) 
-                    return ['color: gray'] * len(row)
-
-                if not df_swing_calc.empty:
-                    swing_column_widths = {
-                        "成交價": 78, "漲跌": 66, "預估損益": 94, "報酬率%": 84,
-                        "手續費": 72, "交易稅": 72, "借券費": 72, "利息": 68,
-                        "維持率%": 84, "強制回補價": 104,
-                    }
-                    visible_swing_columns = [
-                        column for column in df_swing_calc.columns if not column.startswith('_')
-                    ]
-                    swing_table_width = sum(
-                        swing_column_widths.get(column, 84) for column in visible_swing_columns
-                    ) + 6
-                    st.dataframe(
-                        df_swing_calc.style.apply(style_swing_row, axis=1), 
-                        width=swing_table_width,
-                        hide_index=True, 
-                        height=(len(df_swing_calc) + 1) * 35,
-                        column_config={
-                            "成交價": st.column_config.TextColumn(width=78),
-                            "漲跌": st.column_config.TextColumn(width=66),
-                            "預估損益": st.column_config.NumberColumn(width=94),
-                            "報酬率%": st.column_config.TextColumn(width=84),
-                            "手續費": st.column_config.NumberColumn(width=72),
-                            "交易稅": st.column_config.NumberColumn(width=72),
-                            "借券費": st.column_config.NumberColumn(width=72),
-                            "利息": st.column_config.NumberColumn(width=68),
-                            "維持率%": st.column_config.TextColumn(width=84),
-                            "強制回補價": st.column_config.TextColumn(width=104),
-                            "_profit": None, "_is_base": None, "_is_target": None, "_call": None
-                        }
-                    )
+            _render_swing_profit_tab(trading_costs)
 
     with tab2_3:
         options_profit_active = bool(tab2.open and tab2_3.open)
