@@ -1,5 +1,12 @@
 # Stock-app 專案狀態
 
+## 2026-12-24 Streamlit 經常性崩潰穩定化（PR #199）
+
+- 程式基準：`114f708`（PR #199，自 `main` `a3baa00` 分支）；合併 commit `340eeb7`（2026-12-24 11:46 Asia/Taipei）。
+- 內容：重型模組延遲載入（yfinance/twstock/pdfplumber/fitz）、隱藏分頁以 `.open` 閘控、快取與共享暫存設上限、突發執行緒池限縮、Pandas 3 `resample('M')`→`'ME'`、Shioaji callback 例外隔離、ModelTracker SQLite WAL 定期 checkpoint 與字典上限、websocket 壓縮。未變更交易／策略邏輯、`google_apps_script.gs` 與 Google Sheet。
+- 驗證：CI run 51501920280 Python 3.12（9m12s）／3.14（8m34s）全數通過；AppTest 未登入 Tab1 四次重跑 RSS 約 363–497 MB → 272–355 MB、耗時減 45–64%、執行緒 15→6。新增 `tests/test_streamlit_stability.py`。
+- 狀態：Streamlit Cloud 重新部署與實機穩定度 待部署／待驗收。
+
 ## 2026-12-24 Google Sheet 股票還原／同步卡在 12/22 修復
 
 - 功能程式基準 `f97fe32`，基準 `main` `54377e8`；前次回退分支 `backup/pre-intraday-p0p1`（`20e3fcd`）保留不變。未更動 `google_apps_script.gs`、Google Sheet 結構／歷史交易資料、`index_policy.json`（維持 `IG6-33c6aca0`）或策略進出場邏輯。

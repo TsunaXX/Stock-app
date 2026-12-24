@@ -778,3 +778,11 @@ python -m pytest -q
 - **短暫監控逾時防護與恢復保利（P1）**：
   - `held_model_quotes` 與 `model_tracking_samples` 於連線健康、訂閱活躍且今日無新成交逾 30 秒時送出 `等待新成交` 心跳（不偽造成交、不推進游標），維持 `index_monitors` 租約；後續真實成交依 `volume_delta` 判定是否缺漏。
   - 針對 `SD7` 與 `IG6` 新版持倉，缺口後恢復的連續成交所算出之 `恢復參考保價` 會實際執行保護出場（標記 `恢復保利出場=True` 且仍保留 `資料缺口=True` 以排除正式績效）；`SD2`–`SD6` 與 `IG1`–`IG5` 維持既有只供查看行為。
+
+## 2026-12-24 Streamlit 經常性崩潰穩定化（PR #199）
+
+- 程式基準：`114f708`（PR #199，自 `main` `a3baa00` 分支）；合併 commit `340eeb7`（2026-12-24 11:46 Asia/Taipei）。
+- 內容：重型模組延遲載入（yfinance/twstock/pdfplumber/fitz）、隱藏分頁以 `.open` 閘控、快取與共享暫存設上限、突發執行緒池限縮、Pandas 3 `resample('M')`→`'ME'`、Shioaji callback 例外隔離、ModelTracker SQLite WAL 定期 checkpoint 與字典上限、websocket 壓縮。未變更交易／策略邏輯、`google_apps_script.gs` 與 Google Sheet。
+- 驗證：CI run 51501920280 Python 3.12（9m12s）／3.14（8m34s）全數通過；AppTest 未登入 Tab1 四次重跑 RSS 約 363–497 MB → 272–355 MB、耗時減 45–64%、執行緒 15→6。新增 `tests/test_streamlit_stability.py`。
+- 狀態：Streamlit Cloud 重新部署與實機穩定度 待部署／待驗收。
+
