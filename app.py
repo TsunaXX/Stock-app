@@ -12567,7 +12567,7 @@ def load_futures_strategy_state(sync_cloud=True):
         gsheet_api_url = get_app_secret('gsheet_api_url')
         if gsheet_api_url:
             remote_state, remote_error = _fetch_remote_scope_cached(
-                gsheet_api_url, GOOGLE_SCOPE_FUTURES, timeout=6,
+                gsheet_api_url, GOOGLE_SCOPE_FUTURES, timeout=18,
             )
             if isinstance(remote_state, dict):
                 cloud_state = remote_state
@@ -12711,7 +12711,7 @@ def save_futures_strategy_state(
         if gsheet_api_url and sync_cloud:
             with get_data_cache_sync_lock():
                 remote_state, read_error = _fetch_remote_scope(
-                    gsheet_api_url, GOOGLE_SCOPE_FUTURES, timeout=8,
+                    gsheet_api_url, GOOGLE_SCOPE_FUTURES, timeout=20,
                 )
                 sync_ok = False
                 if not read_error:
@@ -12721,7 +12721,7 @@ def save_futures_strategy_state(
                         GOOGLE_SCOPE_FUTURES,
                         cloud_state,
                         updated_at=cloud_state.get('updated_at'),
-                        timeout=8,
+                        timeout=25,
                         verify=True,
                     )
                     if sync_ok:
@@ -14721,14 +14721,15 @@ def _fetch_remote_scope(gsheet_api_url, scope, timeout=8):
         return None, '未指定 Google Sheet scope'
 
     deadline = time.monotonic() + timeout
-    attempts = 3 if scope in ('fibo_strategy', 'company_events') else 2
+    attempts = 3 if scope in ('fibo_strategy', 'company_events', 'stock_strategy', 'futures_strategy') else 2
     for attempt in range(attempts):
         try:
+            remaining = max(0.1, deadline - time.monotonic())
+            request_timeout = min(14, remaining) if (attempts == 3 and timeout > 14) else remaining
             response = requests.get(
                 gsheet_api_url, params={'scope': scope, '_ts': time.time_ns()},
                 headers={'Cache-Control': 'no-cache, no-store, max-age=0', 'Pragma': 'no-cache'},
-                timeout=min(14, max(0.1, deadline - time.monotonic())) if attempts == 3
-                else max(0.1, deadline - time.monotonic()),
+                timeout=request_timeout,
             )
             response.raise_for_status()
             payload = response.json()
@@ -14765,10 +14766,18 @@ def _fetch_remote_scope(gsheet_api_url, scope, timeout=8):
     return data, None
 
 
-@st.cache_data(ttl=60, max_entries=24, show_spinner=False)
-def _fetch_remote_scope_cached(gsheet_api_url, scope, timeout=6):
-    """Share one recent Google Sheet snapshot across phone/desktop reruns."""
-    return _fetch_remote_scope(gsheet_api_url, scope, timeout=timeout)
+from stock_cache_guard import RemoteScopeCache as _RemoteScopeCache
+_REMOTE_SCOPE_CACHE = _RemoteScopeCache(ttl=60.0, max_entries=24)
+
+
+def _fetch_remote_scope_cached(gsheet_api_url, scope, timeout=18):
+    """Share one recent successful Google Sheet snapshot across reruns; never cache errors."""
+    return _REMOTE_SCOPE_CACHE.fetch(
+        gsheet_api_url, scope, lambda: _fetch_remote_scope(gsheet_api_url, scope, timeout=timeout),
+    )
+
+
+_fetch_remote_scope_cached.clear = _REMOTE_SCOPE_CACHE.clear
 
 
 def _save_remote_scope(gsheet_api_url, scope, payload, updated_at=None, timeout=8, verify=True):
@@ -14799,22 +14808,29 @@ def _save_remote_scope(gsheet_api_url, scope, payload, updated_at=None, timeout=
         if not isinstance(result, dict):
             return False, None
         if result.get('success') is not True:
-            if scope not in ('fibo_strategy', 'company_events') or result.get('error_code') != 'busy':
+            retryable_busy_scopes = ('fibo_strategy', 'company_events', 'stock_strategy', 'futures_strategy')
+            if scope not in retryable_busy_scopes or result.get('error_code') != 'busy':
                 return False, None
-            time.sleep(0.75)
-            try:
-                response = requests.post(gsheet_api_url, json=request_payload, timeout=timeout)
-                response.raise_for_status()
-                result = response.json()
-            except requests.RequestException as exc:
-                if not sheet_transport_is_retryable(exc):
+            for retry_idx in range(2):
+                time.sleep(0.75 * (retry_idx + 1))
+                try:
+                    response = requests.post(gsheet_api_url, json=request_payload, timeout=timeout)
+                    response.raise_for_status()
+                    result = response.json()
+                except requests.RequestException as exc:
+                    if not sheet_transport_is_retryable(exc):
+                        return False, None
+                    if not verify:
+                        return False, None
+                    result = {'success': True}
+                    break
+                except (ValueError, TypeError):
                     return False, None
-                if not verify:
+                if isinstance(result, dict) and result.get('success') is True:
+                    break
+                if not isinstance(result, dict) or result.get('error_code') != 'busy':
                     return False, None
-                result = {'success': True}
-            except (ValueError, TypeError):
-                return False, None
-            if not isinstance(result, dict) or result.get('success') is not True:
+            else:
                 return False, None
         if not verify:
             _fetch_remote_scope_cached.clear()
@@ -15237,6 +15253,13 @@ def _stock_snapshot_matches(saved_payload, expected_payload):
     return _stock_rows_signature(saved_payload) == _stock_rows_signature(expected_payload)
 
 
+def touch_stock_data_timestamp():
+    """Advance the stock snapshot timestamp on explicit user edits without rebuilding rankings."""
+    timestamp = datetime.now(pytz.timezone('Asia/Taipei')).isoformat()
+    st.session_state['_stock_data_updated_at'] = timestamp
+    return timestamp
+
+
 def mark_stock_data_updated():
     """Mark only real stock-data refreshes as a newer snapshot than the cloud copy."""
     timestamp = datetime.now(pytz.timezone('Asia/Taipei')).isoformat()
@@ -15647,7 +15670,7 @@ def save_data_cache(
         if gsheet_api_url and sync_cloud:
             with get_data_cache_sync_lock():
                 remote_payload, read_error = _fetch_remote_scope(
-                    gsheet_api_url, GOOGLE_SCOPE_STOCK, timeout=8,
+                    gsheet_api_url, GOOGLE_SCOPE_STOCK, timeout=20,
                 )
                 sync_ok = False
                 if not read_error:
@@ -15658,13 +15681,19 @@ def save_data_cache(
                         replace_stock_data=replace_stock_data,
                     )
                     cloud_payload.pop('postclose_sync_pending', None)
+                    cloud_payload.pop('_scope_updated_at', None)
+                    if 'all_candidates' in cloud_payload:
+                        from stock_cache_guard import compact_stock_candidates
+                        cloud_payload['all_candidates'] = compact_stock_candidates(
+                            cloud_payload.get('all_candidates', [])
+                        )
                     sync_ok, _ = (
                         _save_remote_scope(
                             gsheet_api_url,
                             GOOGLE_SCOPE_STOCK,
                             cloud_payload,
                             updated_at=cloud_payload.get('updated_at'),
-                            timeout=8,
+                            timeout=25,
                             verify=True,
                         )
                     )
@@ -15819,7 +15848,7 @@ def load_data_cache(remote_result=None):
             _fetch_remote_scope_cached(
                 gsheet_api_url,
                 GOOGLE_SCOPE_STOCK,
-                timeout=6,
+                timeout=18,
             )
         )
 
@@ -16797,6 +16826,7 @@ def render_stock_strategy_controls():
                 st.session_state.ignored_stocks = selected_codes
                 if restored:
                     st.session_state.pending_unignore = restored
+                touch_stock_data_timestamp()
                 save_data_cache(
                     st.session_state.stock_data, st.session_state.ignored_stocks,
                     st.session_state.all_candidates, st.session_state.saved_notes,
@@ -16811,6 +16841,7 @@ def render_stock_strategy_controls():
             if st.button("♻️ 全部復原", width='stretch', key='restore_all_stocks'):
                 st.session_state.pending_unignore = set(st.session_state.ignored_stocks)
                 st.session_state.ignored_stocks.clear()
+                touch_stock_data_timestamp()
                 save_data_cache(
                     st.session_state.stock_data, st.session_state.ignored_stocks,
                     st.session_state.all_candidates, st.session_state.saved_notes,
@@ -16841,6 +16872,94 @@ def render_stock_strategy_controls():
                     clear_stock_data=True, replace_ignored=True,
                 )
                 st.rerun()
+        get_secret_fn = globals().get('get_app_secret')
+        if callable(get_secret_fn) and (cloud_url := get_secret_fn('gsheet_api_url')):
+            from stock_cache_guard import stock_payload_strategy_date
+            stock_rows_list = (
+                st.session_state.stock_data.to_dict('records')
+                if isinstance(st.session_state.get('stock_data'), pd.DataFrame)
+                else []
+            )
+            current_day = stock_payload_strategy_date({'stock_data': stock_rows_list})
+            source_labels = {
+                'google_sheet': 'Google Sheet',
+                'local_newer': '本機較新',
+                'local': '本機快取',
+                'default': '尚未載入',
+            }
+            sync_labels = {
+                'ok': '已同步',
+                'pending': '待同步',
+                'local_only': '僅本機',
+            }
+            source_label = source_labels.get(st.session_state.get('_data_cache_source', 'default'), '本機快取')
+            sync_label = sync_labels.get(st.session_state.get('_data_cache_sync_status', ''), '未確認')
+            remote_error = str(st.session_state.get('_data_cache_remote_error', '') or '').strip()
+            status_parts = [
+                f"策略日：{current_day:%Y/%m/%d}" if current_day else "策略日：—",
+                f"來源：{source_label}",
+                f"同步：{sync_label}",
+            ]
+            if remote_error:
+                status_parts.append(remote_error)
+            st.caption('｜'.join(status_parts))
+            cloud_restore_col, cloud_sync_col = st.columns(2)
+            with cloud_restore_col:
+                if st.button("☁️ 從 Google Sheet 還原", width='stretch', key='reload_stock_strategy_from_cloud'):
+                    _fetch_remote_scope_cached.clear()
+                    with st.spinner("正在從 Google Sheet 讀取股票快照..."):
+                        remote, error = _fetch_remote_scope(cloud_url, GOOGLE_SCOPE_STOCK, timeout=25)
+                    if error:
+                        st.session_state['_stock_cloud_restore_notice'] = f'Google Sheet 還原失敗（{error}），保留目前表格。'
+                    else:
+                        restore_stock_cache_to_session((remote, None))
+                        st.session_state.stock_strategy_editor_revision += 1
+                        restored_rows = (
+                            st.session_state.stock_data.to_dict('records')
+                            if isinstance(st.session_state.get('stock_data'), pd.DataFrame)
+                            else []
+                        )
+                        restored_day = stock_payload_strategy_date({'stock_data': restored_rows})
+                        remote_day = stock_payload_strategy_date(remote)
+                        expected_day = latest_completed_stock_trading_date()
+                        if st.session_state.get('_data_cache_source') == 'local_newer':
+                            remote_label = f"{remote_day:%Y/%m/%d}" if remote_day else "較舊或無日期"
+                            restored_label = f"{restored_day:%Y/%m/%d}" if restored_day else "目前資料"
+                            st.session_state['_stock_cloud_restore_notice'] = (
+                                f"Google Sheet 目前為 {remote_label}，較本機舊；已保留較新的本機資料（{restored_label}）。"
+                            )
+                        elif restored_day is not None and expected_day is not None and restored_day < expected_day:
+                            st.session_state['_stock_cloud_restore_notice'] = (
+                                f"已從 Google Sheet 還原，但雲端目前仍為 {restored_day:%Y/%m/%d}（早於 {expected_day:%Y/%m/%d}）；"
+                                "請按「📥 官方週轉率排行＋執行分析」或「📊 重抓日 K 並計算策略指標」更新。"
+                            )
+                        elif restored_day is not None:
+                            st.session_state['_stock_cloud_restore_notice'] = (
+                                f"已從 Google Sheet 還原 {restored_day:%Y/%m/%d} 快照。"
+                            )
+                        else:
+                            st.session_state['_stock_cloud_restore_notice'] = "已從 Google Sheet 還原最新快照。"
+                    st.rerun()
+            with cloud_sync_col:
+                if st.button("☁️ 立即同步至 Google Sheet", width='stretch', key='sync_stock_strategy_to_cloud'):
+                    with st.spinner("正在寫入並回讀確認 Google Sheet..."):
+                        sync_ok = save_data_cache(
+                            st.session_state.stock_data, st.session_state.ignored_stocks,
+                            st.session_state.all_candidates, st.session_state.saved_notes,
+                            replace_stock_data=True, verify_stock_data=True, sync_cloud=True,
+                        )
+                    if sync_ok:
+                        maintenance = st.session_state.setdefault('_postclose_maintenance', {})
+                        maintenance.setdefault('pending_sync', {}).pop('stock', None)
+                        maintenance['sync_failures'] = 0
+                        maintenance['sync_retry_at'] = 0
+                        st.session_state['_stock_cloud_restore_notice'] = '✅ 已同步至 Google Sheet 並完成回讀確認。'
+                    else:
+                        st.session_state['_stock_cloud_restore_notice'] = '⚠️ Google Sheet 尚未回讀確認，已保留本機並排入背景重試。'
+                    st.rerun()
+            notice = st.session_state.pop('_stock_cloud_restore_notice', '')
+            if notice:
+                st.info(notice)
         st.info("在股票表格左側勾選「刪除」，會立即隱藏並自動遞補下一檔。")
 
     return hide_non_stock, show_3d_hilo
@@ -22606,16 +22725,24 @@ def fetch_stock_data_raw(
     live_quote_price = live_quote_rate = live_quote_bid = live_quote_ask = None
     live_quote_time = None
     
+    expected_history_date = None
+    if strategy_target_date:
+        expected_history_date = pd.Timestamp(strategy_target_date).date()
+    else:
+        latest_day_fn = globals().get('latest_completed_stock_trading_date')
+        if callable(latest_day_fn):
+            expected_history_date = latest_day_fn()
+
     def history_ready(frame):
         if frame.empty:
             return False
-        if not strategy_target_date:
+        if not expected_history_date:
             return True
         # A non-empty provider response may still be one trading day behind.
         index = pd.DatetimeIndex(frame.index)
         if index.tz is not None:
             index = index.tz_convert('Asia/Taipei')
-        return pd.Timestamp(strategy_target_date).date() in index.date
+        return expected_history_date in index.date
 
     # 優先使用永豐 API 擷取昨日/歷史日 K 線資料
     if sj_logged_in and sj_api is not None:
@@ -26141,12 +26268,16 @@ def merge_postclose_scope(remote, local, asset):
                 new['errors'], market_by_code=new.get('market_by_code'), attempted_at=new.get('last_attempt'),
             )
         merged['market_risk_data'] = selected
+        if 'all_candidates' in merged:
+            from stock_cache_guard import compact_stock_candidates
+            merged['all_candidates'] = compact_stock_candidates(merged.get('all_candidates', []))
     elif asset == 'futures':
         selection = _prefer_futures_state_section(remote, local, 'selection_updated_at')
         for key in ('manual', 'ignored', 'selection_updated_at'):
             if key in selection:
                 merged[key] = selection[key]
     merged.pop('postclose_sync_pending', None)
+    merged.pop('_scope_updated_at', None)
     merged['updated_at'] = pd.Timestamp.now(tz='Asia/Taipei').isoformat()
     return merged
 
@@ -26163,12 +26294,12 @@ def sync_postclose_scopes(cloud_url, assets):
                 with _RUNTIME_FILE_LOCK:
                     with open(path, encoding='utf-8') as file:
                         local = json.load(file)
-                remote, error = _fetch_remote_scope(cloud_url, scope, timeout=8)
+                remote, error = _fetch_remote_scope(cloud_url, scope, timeout=25)
                 if error:
                     break
                 merged = merge_postclose_scope(remote, local, asset)
                 ok, _ = _save_remote_scope(cloud_url, scope, merged,
-                                          updated_at=merged.get('updated_at'), timeout=8, verify=True)
+                                          updated_at=merged.get('updated_at'), timeout=30, verify=True)
                 if ok:
                     with _RUNTIME_FILE_LOCK:
                         with open(path, encoding='utf-8') as file:
@@ -26195,7 +26326,13 @@ def dispatch_postclose_sync():
             completed = []
         newer_edits = any(state.get('pending_sync', {}).get(asset) != version
                           for asset, version in state.get('sync_versions', {}).items())
-        state['sync_retry_at'] = 0 if newer_edits or set(completed) == set(state.get('sync_versions', {})) else time.monotonic() + 900
+        if newer_edits or set(completed) == set(state.get('sync_versions', {})):
+            state['sync_failures'] = 0
+            state['sync_retry_at'] = 0
+        else:
+            failures = min(5, int(state.get('sync_failures', 0) or 0) + 1)
+            state['sync_failures'] = failures
+            state['sync_retry_at'] = time.monotonic() + min(300, 30 * (2 ** (failures - 1)))
         for asset in completed:
             if state.get('sync_versions', {}).get(asset) == state.get('pending_sync', {}).get(asset):
                 state['pending_sync'].pop(asset, None)
@@ -27389,17 +27526,36 @@ def restore_stock_quick_search():
         state.pop('query_restore_task')
         state['query_restore_retry_at'] = time.monotonic() + 60
         try:
+            from stock_cache_guard import merge_market_risk_payload, prefer_local_stock_payload
             remote, error = task.result()
             if error:
                 return
             stock_rows = st.session_state.get('stock_data')
-            if (isinstance(stock_rows, pd.DataFrame) and stock_rows.empty
-                    and (not st.session_state.get('_stock_data_updated_at')
-                         or (st.session_state.get('_stock_source_kind') in ('', 'legacy')
-                             and not st.session_state.get('ignored_stocks') and not st.session_state.get('all_candidates')))
-                    and st.session_state.get('_stock_source_kind') != 'none'
-                    and isinstance((remote or {}).get('stock_data'), list)
-                    and (remote['stock_data'] or remote.get('stock_source_kind') == 'none')):
+            remote_has_stock = (
+                isinstance((remote or {}).get('stock_data'), list)
+                and (bool(remote['stock_data']) or remote.get('stock_source_kind') == 'none')
+            )
+            cold_empty_session = (
+                isinstance(stock_rows, pd.DataFrame) and stock_rows.empty
+                and (not st.session_state.get('_stock_data_updated_at')
+                     or (st.session_state.get('_stock_source_kind') in ('', 'legacy')
+                         and not st.session_state.get('ignored_stocks') and not st.session_state.get('all_candidates')))
+                and st.session_state.get('_stock_source_kind') != 'none'
+            )
+            remote_beats_session = False
+            if remote_has_stock and not cold_empty_session and isinstance(stock_rows, pd.DataFrame):
+                session_payload = {
+                    'stock_data': stock_rows.to_dict('records'),
+                    'stock_data_updated_at': st.session_state.get('_stock_data_updated_at', ''),
+                    'stock_source_kind': st.session_state.get('_stock_source_kind', 'legacy'),
+                    'ignored_stocks': list(st.session_state.get('ignored_stocks', ()) or ()),
+                    'all_candidates': list(st.session_state.get('all_candidates', ()) or ()),
+                }
+                prefer_local, _ = prefer_local_stock_payload(
+                    remote, session_payload, prefer_local_on_tie=True,
+                )
+                remote_beats_session = not prefer_local
+            if remote_has_stock and (cold_empty_session or remote_beats_session):
                 restore_stock_cache_to_session((remote, None))
                 st.rerun()
                 return
@@ -27413,9 +27569,40 @@ def restore_stock_quick_search():
                 ))
                 latest.update(merge_stock_preferences(remote, latest))
                 latest['quick_search_state'] = selected
+                remote_rankings = (remote or {}).get('strategy_ranking_snapshots') if isinstance((remote or {}).get('strategy_ranking_snapshots'), dict) else {}
+                latest_rankings = latest.get('strategy_ranking_snapshots') if isinstance(latest.get('strategy_ranking_snapshots'), dict) else {}
+                session_rankings = st.session_state.get('stock_strategy_ranking_snapshots') if isinstance(st.session_state.get('stock_strategy_ranking_snapshots'), dict) else {}
+                ranking_keys = set(remote_rankings) | set(latest_rankings) | set(session_rankings)
+                merged_rankings = None
+                if ranking_keys:
+                    merged_rankings = {
+                        key: _newer_timestamped_state(
+                            _newer_timestamped_state(remote_rankings.get(key), latest_rankings.get(key)),
+                            session_rankings.get(key),
+                        )
+                        for key in ranking_keys
+                    }
+                    latest['strategy_ranking_snapshots'] = merged_rankings
+                remote_risk = (remote or {}).get('market_risk_data') if isinstance((remote or {}).get('market_risk_data'), dict) else {}
+                latest_risk = latest.get('market_risk_data') if isinstance(latest.get('market_risk_data'), dict) else {}
+                session_risk = st.session_state.get('risk_filter_market_data') if isinstance(st.session_state.get('risk_filter_market_data'), dict) else {}
+                merged_risk = None
+                if remote_risk or latest_risk or session_risk:
+                    merged_risk = merge_market_risk_payload(
+                        remote_risk, latest_risk, _newer_timestamped_state, globals().get('merge_market_risk_refresh'),
+                    )
+                    merged_risk = merge_market_risk_payload(
+                        merged_risk, session_risk, _newer_timestamped_state, globals().get('merge_market_risk_refresh'),
+                    )
+                    if merged_risk:
+                        latest['market_risk_data'] = merged_risk
                 _write_json_atomic(STOCK_STRATEGY_CACHE_FILE, latest, indent=2)
             st.session_state['_stock_quick_search_state'] = selected
             st.session_state['_stock_display_settings'] = latest.get('display_settings', {})
+            if merged_rankings is not None:
+                st.session_state['stock_strategy_ranking_snapshots'] = merged_rankings
+            if merged_risk:
+                st.session_state['risk_filter_market_data'] = merged_risk
             st.session_state['_stock_query_restore_pending'] = False
         except Exception as exc:
             logger.warning('Stock query restore failed: %s', type(exc).__name__)
@@ -29140,6 +29327,7 @@ if tab1.open and stock_strategy_tab.open:
 
                             # 🚀 關鍵修改：立刻儲存並 Rerun，讓畫面「瞬間」移除該行，
                             # 把耗時的遞補抓取動作交給最下方的區塊去處理，避免畫面卡死！
+                            touch_stock_data_timestamp()
                             save_data_cache(st.session_state.stock_data, st.session_state.ignored_stocks, st.session_state.all_candidates, st.session_state.saved_notes)
                             st.session_state.stock_strategy_editor_revision += 1
                             st.rerun()
@@ -29307,6 +29495,7 @@ if tab1.open and stock_strategy_tab.open:
                              clean_note, _ = generate_note_from_points(points, "", show_3d_hilo)
                              st.session_state.stock_data.at[idx, '戰略備註'] = clean_note
                              if '_auto_note' in st.session_state.stock_data.columns: st.session_state.stock_data.at[idx, '_auto_note'] = clean_note
+                    touch_stock_data_timestamp()
                     save_data_cache(st.session_state.stock_data, st.session_state.ignored_stocks, st.session_state.all_candidates, st.session_state.saved_notes)
                     st.session_state.stock_strategy_editor_revision += 1
                     st.rerun()
@@ -29330,6 +29519,7 @@ if tab1.open and stock_strategy_tab.open:
                                 st.session_state.saved_notes[code] = n_note[len(b_auto):] if b_auto and n_note.startswith(b_auto) else f"[M]{n_note}"
                             st.session_state.stock_data.at[i, '戰略備註'] = new_note
                         st.session_state.stock_data.at[i, '狀態'] = recalculate_row(st.session_state.stock_data.iloc[i], points_map)
+                     touch_stock_data_timestamp()
                      save_data_cache(st.session_state.stock_data, st.session_state.ignored_stocks, st.session_state.all_candidates, st.session_state.saved_notes)
                      st.session_state.stock_strategy_editor_revision += 1
                      st.rerun()
