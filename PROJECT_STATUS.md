@@ -1,5 +1,13 @@
 # Stock-app 專案狀態
 
+## 2026-12-25 補齊 IG7 15 分 K 虧損側「縮減風險」跨裝置事件還原
+
+- 功能程式基準 `217a891`，基準 `main` `66baf9e`（PR #202 合併 commit）；功能分支 `fix/ig7-15m-loss-floor-restore`。未更動 `index_policy.json`（維持 `IG7-bb7c16f9`）、`google_apps_script.gs`、Google Sheet 結構或任何策略進出場條件。
+- **修復（`model_tracking.py`、`tests/test_index_ig7.py`）**：
+  - `event`（L422）與 `restore_profit_protection`（L622）補上 IG7 15 分 K 判斷（`計畫類型 == '日線／15分K'` 且 `revision >= 7`），確保 15 分 K 反向收緊寫入 `縮減風險` 事件時同步保存 `保利價` 等保護欄位，且跨裝置重載後還原為 `保利狀態 = '縮減風險'` 而非誤顯為 `保利中`。
+  - 於 `test_15m_reversal_tightens_profit_and_loss_side_without_widening_stop` 補上事件快照與 `restore_profit_protection` 回歸斷言。
+- 驗證：`python3 -m py_compile model_tracking.py tests/test_index_ig7.py` 與 `ruff check model_tracking.py tests/test_index_ig7.py --select=E9,F63,F7,F82` 通過（本機環境未安裝 `pandas`／`pytest`，定向及完整 `pytest` 交由 PR GitHub Actions CI）；正式環境部署與實測待驗收。
+
 ## 2026-12-25 短波 5 分 K 移動保利隨卡片一併隱藏與精簡模型勝率追蹤選單
 
 - 功能程式基準 `7158426`，基準 `main` `f719f16`（PR #201 合併 commit）；功能分支 `fix/wave-card-and-model-menu`。未更動策略邏輯、`index_policy.json`（維持 `IG7-bb7c16f9`）、`google_apps_script.gs` 或 Google Sheet 結構／歷史交易資料。
