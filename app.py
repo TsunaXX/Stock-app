@@ -9170,12 +9170,6 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
         return
     if option_page:
         st.session_state.pop('_index_trade_plan_auto_retry', None)
-    if not option_page:
-        _, refresh_col = st.columns([5, 2])
-        with refresh_col:
-            if st.button("↻ 即時更新", key="refresh_trade_plan_live", width='stretch'):
-                st.session_state['_index_refresh_generation'] = st.session_state.get('_index_refresh_generation', 0) + 1
-                st.rerun()
     index_item, futures_item = snapshot['index_item'], snapshot['futures_item']
     live_snapshot, live_price, live_change = (snapshot[key] for key in ('live_snapshot', 'live_price', 'live_change'))
     intraday_state, trade_state = snapshot['intraday_state'], snapshot['trade_state']
@@ -9243,10 +9237,10 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
                     st.caption(f"{item['名稱']}｜模擬{extra}")
         if lifecycle and short_model and short_model.get('狀態') in ('已平倉', '訊號失效'):
             short_model = None  # History and toasts remain available in short_summary.
-        short_protection = index_plan_protection_card(short_model)
         recorded_short = short_model and short_model.get('狀態') in ('等待進場', '模擬持倉', '監控中斷', '資料不足')
         held_short = recorded_short and short_model.get('模擬進場價') is not None
         recorded_short = recorded_short and (lifecycle or held_short or short_model.get('方向') == short_wave_direction)
+        short_protection = index_plan_protection_card(short_model) if recorded_short else None
         if (recorded_short and short_wave) or (lifecycle and short_model):
             short_wave_direction = short_model['方向']
             is_long = short_wave_direction == '偏多'
@@ -31470,8 +31464,18 @@ with tab_fibo:
                 if not persist_shared_display_setting('auto_update_settings', values, updated_keys=[timer_room]):
                     st.warning('更新間隔已套用，儲存設定失敗。')
 
-            seconds = st.number_input('自動更新間隔（秒）', minimum_seconds, 300,
-                                      key=timer_key, on_change=save_operation_seconds)
+            if option_page:
+                seconds = st.number_input('自動更新間隔（秒）', minimum_seconds, 300,
+                                          key=timer_key, on_change=save_operation_seconds)
+            else:
+                timer_col, refresh_col, _ = st.columns([3, 2, 5], vertical_alignment='bottom', gap='small')
+                with timer_col:
+                    seconds = st.number_input('自動更新間隔（秒）', minimum_seconds, 300,
+                                              key=timer_key, on_change=save_operation_seconds)
+                with refresh_col:
+                    if st.button("↻ 即時更新", key="refresh_trade_plan_live", width='stretch'):
+                        st.session_state['_index_refresh_generation'] = st.session_state.get('_index_refresh_generation', 0) + 1
+                        st.rerun()
             seconds = seconds if seconds is not None else max(minimum_seconds, int(saved_seconds))
             interval = intraday_auto_interval('options' if option_page else 'index', True, seconds)
             seed_date = _post_close_target_date()[1]
