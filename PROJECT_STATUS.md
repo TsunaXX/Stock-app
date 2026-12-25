@@ -1,5 +1,16 @@
 # Stock-app 專案狀態
 
+## 2026-12-25 短波 5 分 K 移動保利隨卡片一併隱藏與精簡模型勝率追蹤選單
+
+- 功能程式基準 `7158426`，基準 `main` `f719f16`（PR #201 合併 commit）；功能分支 `fix/wave-card-and-model-menu`。未更動策略邏輯、`index_policy.json`（維持 `IG7-bb7c16f9`）、`google_apps_script.gs` 或 Google Sheet 結構／歷史交易資料。
+- **介面調整（`app.py`）**：
+  - 「短波當沖（5 分 K）」恢復 `short_protection = index_plan_protection_card(short_model)`，並移除 `if not short_wave:` 單獨繪製 `移動保利` 卡片的區塊，使 `移動保利` 在未出 5 分 K 計畫時隨其他 5 分 K 卡片一併隱藏，不再單獨隱藏或單獨顯示。
+  - 精簡「模型勝率追蹤」選單：移除已由 `A2` 取代的舊版 `股票當沖｜攤平與加碼模擬 A1` 摺疊選單（`render_model_tracking_room` 僅保留 `A2`；底層 `stock_add_comparison` 函式維持相容）。
+- **測試補強（`tests/test_index_ig7.py`、`tests/test_model_tracking.py`、`tests/test_market_automation.py`）**：
+  - 更新 UI 結構斷言與 `test_model_tracking.py` 之 `A1`／`A2` expander 檢查。
+  - 補齊 `tests/test_market_automation.py` mock tracker 缺少的 `index_recent_trades` 並對齊 IG7 新增 `類型` 欄位後的索引（修正 PR #200／#201 CI `StopIteration`）。
+- 驗證：`python -m py_compile`、`ruff check --select=E9,F63,F7,F82` 與 UI 結構斷言通過（本機未安裝 `pandas`／`streamlit`，完整 `pytest` 交由 PR GitHub Actions CI）；正式環境重新部署與畫面實測待驗收。
+
 ## 2026-12-25 指數操作計畫即時更新鈕位置調整與未出 5 分 K 隱藏移動保利
 
 - 功能程式基準 `f5183c9`，基準 `main` `c3e5508`；功能分支 `fix/index-ui-refresh-and-trailing-card`。未更動策略邏輯、`index_policy.json`（維持 `IG7-bb7c16f9`）、`google_apps_script.gs` 或 Google Sheet 結構／歷史交易資料。
