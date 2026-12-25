@@ -34,7 +34,8 @@ def test_direct_trend_entry_identical_and_two_adverse_ticks(kind, sign):
         if s == delay+1:
             assert row['狀態'] == '模擬持倉'
     assert row['出場原因'] == '突破失敗'
-    assert legacy['狀態'] == '模擬持倉'
+    # The legacy 5-minute row has its own 60-second breakout-failure rule (IG7 delays are longer).
+    assert legacy['狀態'] == ('已平倉' if kind == policy.KINDS[0] and delay >= 60 else '模擬持倉')
 
 
 @pytest.mark.parametrize('sign', [1, -1])
@@ -61,7 +62,10 @@ def test_trend_trail_never_recedes(kind, sign):
     row = step(row, 3, fill + sign*below)
     assert row.get('保利價') is None
     row = step(row, 4, fill + sign*2*risk)
-    expected = (2 - policy.current()['night_trail_r']) if kind == policy.KINDS[0] else (2 - policy.current()['trend_trail_r'])
+    cfg = policy.current()
+    trail = ((cfg['trend_short_trail_r'] if cfg.get('revision', 0) >= 7 else cfg['night_trail_r'])
+             if kind == policy.KINDS[0] else cfg['trend_trail_r'])
+    expected = 2 - trail
     old = row['保利價']
     assert expected*risk - .01 <= sign*(old-fill) <= expected*risk+1
     assert step(row, 5, fill + sign*1.5*risk)['保利價'] == old

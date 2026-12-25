@@ -1,5 +1,16 @@
 # Stock-app 專案狀態
 
+## 2026-12-25 指數操作計畫升版 IG7 與操作介面精簡
+
+- 基準 `main` `b8ac9b9`；功能分支 `feat/ig7-index-policy`，策略標籤 `IG7-bb7c16f9`。未更動 `google_apps_script.gs`、Google Sheet 結構／歷史交易資料，既有 `IG1`–`IG6`／`SD2`–`SD7`／`FD2` 行為以 `revision >= 7` 隔離。
+- **策略升版（`index_policy.json`、`index_policy.py`、`short_wave_v4.py`、`app.py`、`model_tracking.py`）**：
+  - 動態短波停損上限（日 ATR × `0.12`，夾於 `45`–`90` 點）與三週期共振放量動能通道（量比 ≥ `1.3` 且 15 分同向突破時：延伸 `1.6 ATR`、追價 `0.25R`、發布偏離 `0.75R`）。
+  - 60 日費波極值突破或原點不可達時，由 20 日費波／盤中結構（`vwap`、`opening_high`、`opening_low`）接手（保留 `1.5 ATR` 禁追與反向急變暫停）。
+  - 快砍秒數放寬為 `[90, 180, 360]`、短波突破失敗 `120s`／EMA5 失守 `180s`；共振短波目標上限放寬至 `2.4R`（同步更新 `snapshot['short_wave']` 顯示副本）與移動保利新階梯（`0.5R` 減風險、`0.7R` 保本、`1R→0.4R`、`1.4R→0.8R`、`1.75R+` 留 `0.6R`）。
+  - 15 分 K 持倉遇盤中反向突破主動收緊保護（浮盈收緊至保本價與前 15 分樞紐較嚴格者並標記 `反向收緊保利`；未浮盈於不擴大原停損前提下縮減風險並維持停損計列）。
+- **介面精簡（`app.py`、`model_tracking.py`）**：移除「穩健（完整確認）」切換固定採 `積極（提早確認）`、非選擇權頁移除重複「來源時間」；新增 `ModelTracker.index_recent_trades` 並將「最近三筆短波模型交易」改為「最近五筆模型交易」移至 `預計進場口數` 下方。
+- 驗證（定向，未跑全套 pytest）：`py_compile`、`ruff check --select=E9,F63,F7,F82` 通過；`tests/test_index_ig7.py`、`tests/test_index_ig6.py`、`tests/test_index_policy.py`、`tests/test_index_background.py`、`tests/test_operation_model_tracking.py` 共 `118 passed`。全套測試交由 PR GitHub Actions CI；正式環境重新部署與盤中實測待驗收。
+
 ## 2026-12-24 Streamlit 經常性崩潰穩定化（PR #199）
 
 - 程式基準：`114f708`（PR #199，自 `main` `a3baa00` 分支）；合併 commit `340eeb7`（2026-12-24 11:46 Asia/Taipei）。

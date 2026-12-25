@@ -5175,6 +5175,7 @@ def get_futures_intraday_state(api, direction, logged_in=None, product='TXF'):
         'bullish_break': False, 'bearish_break': False,
         'vwap': None, 'opening_high': None, 'opening_low': None, 'latest': None,
         'ema_fast': None, 'ema_slow': None, 'trend_direction': None,
+        'last_high': None, 'last_low': None,
     }
     if api is None or not (st.session_state.get('sj_logged_in', False) if logged_in is None else logged_in):
         return empty_state
@@ -5249,6 +5250,7 @@ def get_futures_intraday_state(api, direction, logged_in=None, product='TXF'):
             'bullish_break': bullish_break, 'bearish_break': bearish_break,
             'vwap': vwap, 'opening_high': opening_high, 'opening_low': opening_low, 'latest': latest,
             'ema_fast': ema15_fast, 'ema_slow': ema15_slow, 'trend_direction': trend_direction,
+            'last_high': float(last['High']), 'last_low': float(last['Low']),
         }
     except Exception:
         return empty_state
@@ -5322,6 +5324,69 @@ def evaluate_trade_entry_state(
         result['reward_points'] = reward
         result['rr_ratio'] = (reward / risk) if risk > 0 else None
         return result
+
+    def secondary_structure_entry():
+        """IG7: when the 60-day Fibonacci entry is out of reach, rebuild a reachable retest point."""
+        live = float(live_price)
+        sign = 1 if direction == '偏多' else -1
+        reach = max(250.0, atr * 0.65)
+        extreme = ((plan.get('swing_high') is not None and live > float(plan['swing_high']))
+                   if sign > 0 else (plan.get('swing_low') is not None and live < float(plan['swing_low'])))
+        if not (extreme or abs(live - float(plan['entry_level'])) > reach):
+            return None
+        low20, high20 = plan.get('swing20_low'), plan.get('swing20_high')
+        rng = (float(high20) - float(low20)) if low20 is not None and high20 is not None else 0.0
+        entry = stop = target = None
+        source = ''
+        if rng > 0:
+            levels = [float(low20) + r * rng for r in (0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0)]
+            if sign > 0:
+                below = [x for x in levels if x <= live]
+                cand = max(below) if below else None
+                if cand is not None and live - cand <= reach:
+                    lower = [x for x in levels if x < cand]
+                    entry = cand
+                    stop = max(lower) if lower else cand - max(float(plan['zone_points']), atr * 0.5)
+                    above = [x for x in levels if x > live]
+                    target = min(above) if above else live + rng * 0.272
+            else:
+                above = [x for x in levels if x >= live]
+                cand = min(above) if above else None
+                if cand is not None and cand - live <= reach:
+                    higher = [x for x in levels if x > cand]
+                    entry = cand
+                    stop = min(higher) if higher else cand + max(float(plan['zone_points']), atr * 0.5)
+                    below = [x for x in levels if x < live]
+                    target = max(below) if below else live - rng * 0.272
+            if entry is not None:
+                source = '20日'
+        if entry is None:
+            values = []
+            for key in ('vwap', 'opening_high', 'opening_low'):
+                try:
+                    value = float(intraday_state.get(key))
+                    if value > 0 and math.isfinite(value):
+                        values.append(value)
+                except (TypeError, ValueError):
+                    pass
+            pool = [x for x in values if (x <= live if sign > 0 else x >= live)]
+            if not pool:
+                return None
+            entry = max(pool) if sign > 0 else min(pool)
+            if abs(live - entry) > reach:
+                return None
+            stop = entry - sign * atr * 0.45
+            if vwap is not None and vwap > 0 and sign * (entry - vwap) > 0:
+                stop = min(stop, vwap) if sign > 0 else max(stop, vwap)
+            risk = abs(entry - stop)
+            target = entry + sign * risk * 1.3
+            source = '盤中'
+        risk = abs(entry - stop)
+        if risk <= 0:
+            return None
+        target = entry + sign * max(sign * (target - entry), risk * 1.3)
+        return {'entry_level': entry, 'invalidation': stop, 'target': target, 'source': source,
+                'near': abs(live - entry) <= zone_tolerance and abs(live - entry) <= reach}
 
     # A large move against the lagging daily regime takes priority over every
     # continuation signal. It prevents an oversold rebound from being sold only
@@ -5400,6 +5465,26 @@ def evaluate_trade_entry_state(
         else:
             state.update(stage='區間盤整', reason='價格未在區間邊緣形成確認，區間中段不建立方向部位。')
         return finalize(state)
+
+    try:
+        import index_policy
+        ig7 = (index_policy.current() or {}).get('revision', 0) >= 7
+    except Exception:
+        ig7 = False
+    if ig7:
+        long_ok = direction == '偏多' and shock_ratio < 1.5 and not bearish_break and bullish_live
+        short_ok = direction == '偏空' and shock_ratio > -1.5 and not bullish_break and bearish_live
+        secondary = secondary_structure_entry() if long_ok or short_ok else None
+        if secondary and secondary['near']:
+            stage = f"極值突破接手（{secondary['source']}結構）"
+            state.update(
+                stage=stage, permission='允許小部位進場', can_enter=True,
+                color='#ff4b4b' if long_ok else '#00c853', execution_direction=direction,
+                entry_level=secondary['entry_level'], invalidation=secondary['invalidation'],
+                target=secondary['target'],
+                reason=f"{stage}：原費波進場點不可達，改以次級結構回測位進場並同向確認。",
+            )
+            return finalize(state)
 
     if direction == '偏多':
         if shock_ratio >= 1.5 or float(live_price) > float(plan['resistance']) + atr * 0.5:
@@ -5747,6 +5832,7 @@ def calculate_short_wave_plan(api, direction, precise=False):
         return {
             'latest': latest, 'entry': entry, 'stop': stop, 'target': target,
             'zone': zone, 'risk': abs(entry - stop), 'reward': abs(target - entry),
+            **({'raw_target': raw_target} if precise else {}),
             'rr': (abs(target - entry) / abs(entry - stop)) if entry != stop else None,
             'trigger': trigger, 'momentum_ready': momentum_ready,
             'ema_fast': ema_fast, 'ema_slow': ema_slow, 'volume_ratio': volume_ratio,
@@ -8543,10 +8629,19 @@ def prepare_short_wave_spec(specs, active, snapshot, cursors, enabled):
                     return None
         if cfg.get('revision', 0) >= 6:
             risk = abs(draft['進場價'] - draft['停損價'])
-            if risk > cfg['max_short_risk_points']:
+            risk_cap = cfg['max_short_risk_points']
+            if cfg.get('revision', 0) >= 7:
+                daily_atr = _safe_number((snapshot.get('plan') or {}).get('atr'))
+                if daily_atr and daily_atr > 0:
+                    risk_cap = min(cfg['max_short_risk_cap_points'],
+                                   max(risk_cap, round(daily_atr * cfg['max_short_risk_daily_atr'])))
+            if risk > risk_cap:
                 snapshot['short_wave_permission'] = f"短波停損 {risk:g} 點過寬，等待波動收斂"
                 return None
-            if risk > 0 and sign * (price - draft['進場價']) >= risk * 0.50:
+            publish_max_r = 0.50
+            if cfg.get('revision', 0) >= 7 and (draft.get('條件快照') or {}).get('動能通道'):
+                publish_max_r = cfg['breakout_publish_max_r']
+            if risk > 0 and sign * (price - draft['進場價']) >= risk * publish_max_r:
                 snapshot['short_wave_permission'] = '候選已大幅偏離進場點，等回測或新 5 分 K'
                 return None
     previous = cursors.get('_short_wave_direction', {})
@@ -8581,6 +8676,21 @@ def prepare_short_wave_spec(specs, active, snapshot, cursors, enabled):
                 previous['reset'] = True
     snapshot['short_wave_permission'] = ''
     version = '-r2-n30-短波鎖定5' if v5 else '-短波鎖定4'
+    cfg7 = (draft.get('條件快照') or {}).get('指數規則') or {}
+    raw_target = _safe_number(wave.get('raw_target'))
+    if v5 and cfg7.get('revision', 0) >= 7 and context.get('短波共振') and raw_target is not None:
+        # IG7: a three-timeframe resonant plan may run to a wider single target.
+        sign = 1 if direction == '偏多' else -1
+        risk = abs(draft['進場價'] - draft['停損價'])
+        max_reward = math.ceil(risk * cfg7['short_trend_max_target_r']) if risk > 0 else None
+        reward = sign * (raw_target - draft['進場價'])
+        if max_reward and reward > 0:
+            new_target = draft['進場價'] + sign * min(reward, max_reward)
+            if sign * (new_target - draft['目標價']) > 0:
+                new_reward = abs(new_target - draft['進場價'])
+                draft = {**draft, '目標價': new_target}
+                snapshot['short_wave'] = {**wave, 'target': new_target, 'reward': new_reward,
+                                          'rr': (new_reward / risk) if risk > 0 else None}
     return {**draft, **context, '策略版本': draft['策略版本'] + version, '短波鎖定': True, '短波管理': True}
 
 
@@ -8625,11 +8735,9 @@ def index_operation_snapshot(seed_data, seconds, *, is_visible=True):
     if api is not None and _stream_state(api).get('auth_error'):
         check_shioaji_connection(api)
         st.rerun()
-    profile = st.session_state.get('trade_plan_entry_profile', st.session_state.get('_index_entry_profile', '積極（提早確認）'))
+    profile = '積極（提早確認）'  # IG7 removed the conservative profile; the signature stays for old tests.
     quantity = st.session_state.get('trade_plan_position_count', st.session_state.get('_index_position_count', 1))
     st.session_state['_index_entry_profile'], st.session_state['_index_position_count'] = profile, quantity
-    if 'trade_plan_entry_profile' not in st.session_state:
-        st.session_state['trade_plan_entry_profile'] = profile
     if 'trade_plan_position_count' not in st.session_state:
         st.session_state['trade_plan_position_count'] = quantity
     seed_data = seed_data or st.session_state.get('_index_operation_seed', [])
@@ -8896,16 +9004,6 @@ def render_short_wave_status(summary, snapshot, current):
         f"（缺口合計 {summary.get('gaps', 0)}）{notice}</div></div>",
         unsafe_allow_html=True,
     )
-    if summary.get('recent'):
-        with st.expander('最近三筆短波模型交易'):
-            st.dataframe(pd.DataFrame([{
-                '計畫': (row.get('原始計畫ID') or '')[:10], '方向': row['方向'],
-                '進場時間': _model_time_text(row.get('進場時間')),
-                '出場時間': (_model_time_text(row.get('結案時間')) or '—') if row.get('模擬出場價') is not None else '—',
-                '模擬進場': row.get('模擬進場價'),
-                '模擬出場': row.get('模擬出場價'), '狀態': row.get('出場原因') or row['狀態'],
-                '缺口': bool(row.get('資料缺口')),
-            } for row in summary['recent']]), hide_index=True, width='stretch')
 
 
 def resolve_main_index_plan_display(plan, trade_state, main_model, position_recommendation, position_color, confirmation_text):
@@ -9050,7 +9148,7 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
     """Render the latest snapshot; only the option page keeps its existing foreground flow."""
     api = st.session_state.get('sj_api')
     option_model_specs = []
-    entry_profile = st.session_state.get('trade_plan_entry_profile', '積極（提早確認）')
+    entry_profile = '積極（提早確認）'
     if option_page:
         if api is not None:
             contracts = [get_near_futures_contract(api, product) for product in ('TMF', 'TXF')]
@@ -9072,17 +9170,8 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
         return
     if option_page:
         st.session_state.pop('_index_trade_plan_auto_retry', None)
-    entry_profile = st.session_state.get('trade_plan_entry_profile', '積極（提早確認）')
     if not option_page:
-        profile_col, refresh_col = st.columns([6, 1])
-        with profile_col:
-            entry_profile = st.radio(
-                "進場靈敏度",
-                ["積極（提早確認）", "穩健（完整確認）"],
-                horizontal=True,
-                key="trade_plan_entry_profile",
-                help="積極模式會擴大費波觀察區，並允許即時價站穩／跌破 VWAP 後提早小部位進場；過熱與反向急漲跌保護仍保留。",
-            )
+        _, refresh_col = st.columns([5, 2])
         with refresh_col:
             if st.button("↻ 即時更新", key="refresh_trade_plan_live", width='stretch'):
                 st.session_state['_index_refresh_generation'] = st.session_state.get('_index_refresh_generation', 0) + 1
@@ -9092,10 +9181,8 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
     intraday_state, trade_state = snapshot['intraday_state'], snapshot['trade_state']
     short_wave_direction, short_direction_note, short_wave = (snapshot[key] for key in
         ('short_wave_direction', 'short_direction_note', 'short_wave'))
-    if live_snapshot:
+    if option_page and live_snapshot:
         st.caption('來源時間：' + _stream_datetime(live_snapshot['updated']).strftime('%Y/%m/%d %H:%M:%S'))
-    elif not option_page:
-        st.caption('來源時間：等待最新串流')
     if not option_page:
         position_count = st.selectbox(
             "預計進場口數",
@@ -9106,6 +9193,29 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
         )
         kinds = ('短波5分K', '日線／15分K', '日線／60分K')
         model_keys = [f"{live_snapshot['contract_code']}|{kind}" for kind in kinds] if live_snapshot else []
+        if model_keys and st.session_state.get('sj_logged_in', False):
+            recent_tracker = get_model_tracker(get_app_secret('gsheet_api_url') or '')
+            if hasattr(recent_tracker, 'index_recent_trades'):
+                recent_day = snapshot.get('short_wave_trading_day') or get_futures_trading_date(
+                    datetime.now(pytz.timezone('Asia/Taipei'))).date().isoformat()
+                recent_identity = (id(recent_tracker), recent_tracker.revision, tuple(model_keys), recent_day)
+                recent_cached = st.session_state.get('_index_recent_panel', {})
+                if recent_cached.get('identity') != recent_identity:
+                    recent_cached = {'identity': recent_identity,
+                                     'rows': recent_tracker.index_recent_trades(model_keys, recent_day, 5)}
+                    st.session_state['_index_recent_panel'] = recent_cached
+                if recent_cached['rows']:
+                    type_names = {'短波5分K': '5分K', '日線／15分K': '15分K', '日線／60分K': '60分K'}
+                    with st.expander('最近五筆模型交易'):
+                        st.dataframe(pd.DataFrame([{
+                            '類型': type_names.get(row.get('計畫類型'), row.get('計畫類型')),
+                            '計畫': (row.get('原始計畫ID') or '')[:10], '方向': row['方向'],
+                            '進場時間': _model_time_text(row.get('進場時間')),
+                            '出場時間': (_model_time_text(row.get('結案時間')) or '—') if row.get('模擬出場價') is not None else '—',
+                            '模擬進場': row.get('模擬進場價'),
+                            '模擬出場': row.get('模擬出場價'), '狀態': row.get('出場原因') or row['狀態'],
+                            '缺口': bool(row.get('資料缺口')),
+                        } for row in recent_cached['rows']]), hide_index=True, width='stretch')
         if snapshot.get('policy_error'):
             st.warning(snapshot['policy_error'])
         lifecycle = snapshot.get('short_wave_lifecycle')
@@ -9222,7 +9332,17 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
                     '短波風險點數', '短波盈利點數', short_protection,
                 )
                 policy_cfg = snapshot.get('index_policy') or {}
-                if policy_cfg.get('revision', 0) >= 6:
+                if policy_cfg.get('revision', 0) >= 7:
+                    policy_note = (
+                        f"日夜盤同標準（IG7）：停損上限依日 ATR×{policy_cfg.get('max_short_risk_daily_atr', .12):g} 動態放寬"
+                        f"（{policy_cfg.get('max_short_risk_points', 45):g}～{policy_cfg.get('max_short_risk_cap_points', 90):g} 點）。"
+                        f"三週期共振且量比≥{policy_cfg.get('breakout_volume_ratio', 1.3):g}、15 分同向突破時啟用動能通道"
+                        f"（延伸 {policy_cfg.get('breakout_extension_atr', 1.6):g} ATR、追價 {policy_cfg.get('breakout_chase_r', .25):g}R、發布偏離 {policy_cfg.get('breakout_publish_max_r', .75):g}R）。"
+                        f"共振單目標上限 {policy_cfg.get('short_trend_max_target_r', 2.4):g}R，0.5R 減風險、0.7R 保本、1R→0.4R／1.4R→0.8R／1.75R+ 留 {policy_cfg.get('trend_short_trail_r', .6):g}R。"
+                        f"快砍 {'/'.join(str(x) for x in policy_cfg.get('failure_seconds', []))} 秒；短波突破失敗 {policy_cfg.get('short_weak_break_seconds', 120)} 秒、EMA5 失守 {policy_cfg.get('short_weak_ema_seconds', 180)} 秒。"
+                        f"60 日極值突破時改由 20 日／盤中結構接手；15 分持倉遇反向突破即收緊保護。新計畫 {policy_cfg.get('tag', '—')}。"
+                    )
+                elif policy_cfg.get('revision', 0) >= 6:
                     policy_note = (
                         f"日夜盤同標準（IG6）：需 5/15 分同向且站離 EMA5（≥{policy_cfg.get('ema_clear_atr', .08):.2f} ATR），"
                         f"停損上限 {policy_cfg.get('max_short_risk_points', 45):g} 點，追價上限 {policy_cfg.get('short_chase_r', .15):g}R，目標上限 {policy_cfg.get('short_max_target_r', 1.8):g}R。"
@@ -9911,7 +10031,9 @@ def calculate_index_trade_plan(index_df, index_result, futures_df, futures_resul
         short_strike = long_strike = None
     risk_points = max(0.0, abs(entry_level - invalidation))
     reward_points = max(0.0, abs(target - entry_level)) if direction != '觀望' else 0.0
+    recent20 = data.tail(20)
     return {
+        'swing20_low': float(recent20['Low'].min()), 'swing20_high': float(recent20['High'].max()),
         'market_label': market_label, 'alignment_note': alignment_note,
         'direction': direction, 'action': action, 'action_color': action_color,
         'latest': latest, 'swing_low': swing_low, 'swing_high': swing_high,
@@ -24812,6 +24934,16 @@ def record_operation_models(source, specs, api, seconds, tracker=None, cursors=N
             for tick in quote['成交證據']:
                 if tick.get('來源時間') < quote['來源時間'] and old.get('條件快照'):
                     tick['條件快照'] = old['條件快照']
+        intraday = short_context.get('intraday_state') or {}
+        for key, quote in quotes.items():
+            if quote.get('計畫類型') == '日線／15分K' or key.endswith('|日線／15分K'):
+                # IG7: background reversal evidence for held 15-minute plans.
+                background = {'15分多頭突破': bool(intraday.get('bullish_break')),
+                              '15分空頭突破': bool(intraday.get('bearish_break')),
+                              '前15分高': intraday.get('last_high'), '前15分低': intraday.get('last_low')}
+                quote.update(background)
+                if quote.get('成交證據'):
+                    quote['成交證據'][-1].update(background)
     if (since := cursors.get('_record_from')):
         # Keep buffered ticks for continuity without admitting entries during the pause.
         resumed_at = datetime.fromisoformat(since)

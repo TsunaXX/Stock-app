@@ -51,6 +51,20 @@ def _read(path, window):
             and 15 <= settings['max_short_risk_points'] <= 100
             and 1.2 <= settings['short_max_target_r'] <= 3.0):
         raise ValueError('invalid IG6 policy')
+    if settings['revision'] >= 7 and not (
+            0 < settings['max_short_risk_daily_atr'] <= .5
+            and settings['max_short_risk_points'] <= settings['max_short_risk_cap_points'] <= 150
+            and 1 <= settings['breakout_volume_ratio'] <= 3
+            and .05 <= settings['short_chase_r'] <= settings['breakout_chase_r'] <= .5
+            and .5 <= settings['breakout_publish_max_r'] <= 1.5
+            and settings['extension_atr'] <= settings['breakout_extension_atr'] <= 3
+            and settings['short_max_target_r'] <= settings['short_trend_max_target_r'] <= 4
+            and .3 <= settings['trend_short_trail_r'] <= 1
+            and type(settings['short_weak_break_seconds']) is int
+            and 30 <= settings['short_weak_break_seconds'] <= 600
+            and type(settings['short_weak_ema_seconds']) is int
+            and 30 <= settings['short_weak_ema_seconds'] <= 600):
+        raise ValueError('invalid IG7 policy')
     digest = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:8]
     return dict(settings, tag=f"IG{settings['revision']}-{digest}")
 
@@ -88,6 +102,15 @@ def attach(specs, snapshot, settings):
                else intraday.get('completed_bar_end') if kind == KINDS[1] else hourly.get('source_time'))
         spec['條件快照'] = dict(spec['條件快照'], 指數規則=settings, 逆勢=opposite in peers,
                             趨勢共振=aligned, 結構時間=str(bar or ''))
+        channel = False
+        if settings['revision'] >= 7 and kind == KINDS[0]:
+            wave = snapshot.get('short_wave') or {}
+            brk = intraday.get('bullish_break') if direction == '偏多' else intraday.get('bearish_break')
+            channel = bool(aligned and (wave.get('volume_ratio') or 0) >= settings['breakout_volume_ratio'] and brk)
+            if channel:
+                spec['條件快照']['動能通道'] = True
+            else:
+                spec['條件快照'].pop('動能通道', None)
         if settings['revision'] >= 2:
             # A shared fast observation measures extension even for a slower plan.
             wave = snapshot.get('short_wave') or {}
@@ -95,7 +118,8 @@ def attach(specs, snapshot, settings):
             sign = 1 if direction == '偏多' else -1
             if ema and atr and atr > 0 and spec.get('進場價'):
                 # Evaluate at the observed price; a distant daily level alone is not an extension.
-                spec['條件快照']['延伸'] = sign*((snapshot.get('live_price') or spec['進場價']) - ema) >= settings['extension_atr']*atr
+                limit_atr = settings['breakout_extension_atr'] if channel else settings['extension_atr']
+                spec['條件快照']['延伸'] = sign * ((snapshot.get('live_price') or spec['進場價']) - ema) >= limit_atr * atr
         if settings['revision'] >= 5 and kind == KINDS[0]:
             live = snapshot.get('live_price')
             sign = 1 if direction == '偏多' else -1
@@ -237,8 +261,15 @@ def short_v6(row):
     return cfg if cfg and cfg.get('revision', 0) >= 6 else None
 
 
+def short_v7(row):
+    cfg = short_rules(row)
+    return cfg if cfg and cfg.get('revision', 0) >= 7 else None
+
+
 def short_chase_limit(row):
     cfg = short_v5(row)
+    if short_v7(row) and (row.get('條件快照') or {}).get('動能通道'):
+        return cfg['breakout_chase_r']
     return cfg['short_chase_r'] if cfg else .25
 
 
@@ -255,6 +286,18 @@ def short_floor(row, peak, risk, cost, tick):
     if not cfg or risk <= 0:
         return None
     base = cost + tick
+    if cfg.get('revision', 0) >= 7 and row.get('進場共振'):
+        if peak < .50 * risk:
+            return None
+        if peak < .70 * risk:
+            return -0.45 * risk
+        if peak < 1.00 * risk:
+            return base
+        if peak < 1.40 * risk:
+            return max(base, 0.40 * risk)
+        if peak < 1.75 * risk:
+            return max(base, 0.80 * risk)
+        return max(base, 0.80 * risk, peak - cfg['trend_short_trail_r'] * risk)
     if cfg.get('revision', 0) >= 6:
         if row.get('進場共振'):
             if peak < cfg['short_reduce_r'] * risk:

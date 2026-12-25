@@ -174,10 +174,14 @@ def weakness(row, quote, ts, price, sign):
     age = (ts - local(row['進場時間'])).total_seconds()
     peak = row['MFE(R)']
     row['動能偏弱'] = age >= 30 and peak < .25
-    if age >= 60 and peak < .25 and sign * (price - row['進場價']) < 0:
+    cfg = (row.get('條件快照') or {}).get('指數規則') or {}
+    v7 = cfg.get('revision', 0) >= 7
+    break_s = cfg['short_weak_break_seconds'] if v7 else 60
+    ema_s = cfg['short_weak_ema_seconds'] if v7 else 120
+    if age >= break_s and peak < .25 and sign * (price - row['進場價']) < 0:
         return '突破失敗'
     ema = quote.get('短波EMA5')
-    if age >= 120 and peak < .5 and ema is not None and sign * (price - ema) < 0:
+    if age >= ema_s and peak < .5 and ema is not None and sign * (price - ema) < 0:
         return '跌破EMA5' if sign > 0 else '升破EMA5'
     return ''
 
