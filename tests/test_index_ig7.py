@@ -276,7 +276,13 @@ def test_ui_refresh_button_next_to_interval_and_hides_unissued_short_protection(
     start = source.index('def render_operation_plan(')
     body = source[start:source.index('\ndef ', start + 10)]
     assert 'refresh_trade_plan_live' not in body
-    assert 'short_protection = index_plan_protection_card(short_model) if recorded_short else None' in body
+    assert 'short_protection = index_plan_protection_card(short_model)' in body
+    assert 'if recorded_short else None' not in body
+    assert 'render_compact_metric_card_grid([short_protection]' not in body
     active_block = source[source.index('if active_plan:'):source.index('with tab_fibo_thermometer:')]
     assert active_block.index("key=timer_key, on_change=save_operation_seconds") < active_block.index('key="refresh_trade_plan_live"')
+    tracking_start = source.index('def render_model_tracking_room(')
+    tracking_body = source[tracking_start:source.index('\n@st.cache_resource', tracking_start)]
+    assert '股票當沖｜攤平與加碼模擬 A1' not in tracking_body
+    assert '股期與指數｜攤平與加碼模擬 A2' in tracking_body
 

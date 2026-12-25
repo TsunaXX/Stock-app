@@ -9240,7 +9240,7 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
         recorded_short = short_model and short_model.get('狀態') in ('等待進場', '模擬持倉', '監控中斷', '資料不足')
         held_short = recorded_short and short_model.get('模擬進場價') is not None
         recorded_short = recorded_short and (lifecycle or held_short or short_model.get('方向') == short_wave_direction)
-        short_protection = index_plan_protection_card(short_model) if recorded_short else None
+        short_protection = index_plan_protection_card(short_model)
         if (recorded_short and short_wave) or (lifecycle and short_model):
             short_wave_direction = short_model['方向']
             is_long = short_wave_direction == '偏多'
@@ -9369,8 +9369,6 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
                 st.info("5 分 K 資料尚未就緒，暫不提供短波點位；目前僅有觀察方向，不代表進場條件已通過。")
             else:
                 st.info("尚未形成可辨識的盤中方向；短波暫不啟用，避免在區間中段雙向追價。")
-            if not short_wave:
-                render_compact_metric_card_grid([short_protection], columns=4)
         st.divider()
         confirmation_text = intraday_state['confirmation_text']
         display_direction, direction_color = {
@@ -25844,7 +25842,7 @@ def render_model_tracking_room():
             from daily_review import render_review
             render_review(st, records)
         from model_tracking import reference_performance_rows, stock_add_comparison
-        for add_version, title in [('A2', '股期與指數｜攤平與加碼模擬 A2'), ('A1', '股票當沖｜攤平與加碼模擬 A1')]:
+        for add_version, title in [('A2', '股期與指數｜攤平與加碼模擬 A2')]:
             comparison = stock_add_comparison(records, add_version)
             with st.expander(title):
                 st.caption('同量一次，扣除成本。A2 攤平可提前防守出場。僅比較同步且無缺口的結案配對，不計正式勝率。跳價仍可能超過估損。')

@@ -531,7 +531,16 @@ def short_wave_summary(key, day):
             'current': {'資料缺口':True,'狀態':'資料不足','方向':'偏空',
                         '短波鎖定':True,'原始計畫ID':'test-plan-id','代碼':'TMF',
                         '進場價':19985,'停損價':20036,'目標價':19875}}
-get_model_tracker = lambda *a: SimpleNamespace(revision=0, protection_plans=protection_plans, short_wave_summary=short_wave_summary)
+def index_recent_trades(keys, day, limit=5):
+    assert keys[0] == 'TMF|短波5分K' and day == '2026-10-06' and limit == 5
+    return [{'計畫類型':'短波5分K', '原始計畫ID':'test-plan-id', '方向':'偏空', '狀態':'已平倉',
+             '進場時間':'2026-10-06T01:01:02Z', '結案時間':'2026-10-06T01:03:04Z',
+             '模擬進場價':19985, '模擬出場價':19980},
+            {'計畫類型':'短波5分K', '原始計畫ID':'test-plan-id', '方向':'偏多', '狀態':'模擬持倉',
+             '進場時間':'2026-10-06T01:05:06Z'}]
+get_model_tracker = lambda *a: SimpleNamespace(revision=0, protection_plans=protection_plans,
+                                               short_wave_summary=short_wave_summary,
+                                               index_recent_trades=index_recent_trades)
 def record_operation_models(source, specs, api, seconds, **kw):
     st.session_state['model_plan_source'] = source
     st.session_state['model_plan_count'] = len([spec for spec in specs if spec])
@@ -578,8 +587,8 @@ def record_operation_models(source, specs, api, seconds, **kw):
         hourly = next(i for i, value in enumerate(sections) if '60 分 K 風險點數' in value)
         assert short < main < hourly
         recent = next(df.value for df in app.dataframe if '出場時間' in df.value.columns)
-        assert list(recent.columns)[2:4] == ['進場時間', '出場時間']
-        assert recent.iloc[0, 2:4].tolist() == ['2026/10/06 09:01:02', '2026/10/06 09:03:04']
+        assert list(recent.columns)[3:5] == ['進場時間', '出場時間']
+        assert recent.iloc[0, 3:5].tolist() == ['2026/10/06 09:01:02', '2026/10/06 09:03:04']
         assert recent.iloc[1]['出場時間'] == '—'
         assert '移動保利' in sections[short] and '保 —' in sections[short] and '等待成交證據' in sections[short]
         assert '移動保利' in sections[main] and '保 19876' in sections[main] and '保利中' in sections[main]

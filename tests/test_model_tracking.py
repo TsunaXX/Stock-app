@@ -419,7 +419,7 @@ with outer:
     assert comparison['績效範圍'].tolist()==['完整驗證','缺口參考','合併參考']
     assert comparison.loc[comparison['績效範圍']=='缺口參考','交易數'].iloc[0]==1
     assert any(e.label=='缺口參考交易明細' for e in app.expander)
-    assert any(e.label=='股票當沖｜攤平與加碼模擬 A1' for e in app.expander)
+    assert not any(e.label=='股票當沖｜攤平與加碼模擬 A1' for e in app.expander)
     assert any(e.label=='股期與指數｜攤平與加碼模擬 A2' for e in app.expander)
     assert app.number_input(key='model_gap_page').value==1
     assert str(app.date_input(key='model_period').value[-1]) == '2026-10-12'
