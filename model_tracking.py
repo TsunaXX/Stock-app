@@ -419,7 +419,8 @@ def event(record, state, ts, reason='', evidence=None, *, quote_context=None):
             causes.append(reason)
     if state in ('監控中斷', '資料不足') and record.get('模擬進場價') is None:
         record['未進場分類'] = '成交證據不足' if record.get('資料缺口') else '暖機等待'
-    protection = {key: record[key] for key in ('保利價', '保利淨額', '保利最大浮盈', '初始風險') if key in record} if reason.startswith('保利') or (reason == '縮減風險' and (stock_day.enabled(record) or futures_day.enabled(record) or index_policy.short_v6(record))) else {}
+    is_ig7_15m = record.get('計畫類型') == '日線／15分K' and (index_policy.policy(record) or {}).get('revision', 0) >= 7
+    protection = {key: record[key] for key in ('保利價', '保利淨額', '保利最大浮盈', '初始風險') if key in record} if reason.startswith('保利') or (reason == '縮減風險' and (stock_day.enabled(record) or futures_day.enabled(record) or index_policy.short_v6(record) or is_ig7_15m)) else {}
     identity = '|'.join([record['交易ID'], state, ts, reason]) + (json.dumps(protection, sort_keys=True) if protection else '')
     if evidence:
         identity += json.dumps(evidence, ensure_ascii=False, sort_keys=True)
@@ -618,7 +619,8 @@ def restore_profit_protection(row):
     if row.get('保利價') is not None or row.get('保利淨額') is not None:
         row['保利狀態'] = ('縮減風險' if wave4.enabled(row) and not wave4.night(row) and
                          row.get('保利最大浮盈', 0) < row.get('初始風險', 0) else '保利中')
-    if ((stock_day.enabled(row) or futures_day.enabled(row) or index_policy.short_v6(row)) and row.get('保利價') is not None
+    is_ig7_15m = row.get('計畫類型') == '日線／15分K' and (index_policy.policy(row) or {}).get('revision', 0) >= 7
+    if ((stock_day.enabled(row) or futures_day.enabled(row) or index_policy.short_v6(row) or is_ig7_15m) and row.get('保利價') is not None
             and row.get('模擬進場價') is not None
             and (row['保利價'] - row['模擬進場價']) * (1 if row['方向'] in ('多頭','偏多') else -1) < 0):
         row['保利狀態'] = '縮減風險'

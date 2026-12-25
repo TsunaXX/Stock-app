@@ -7,6 +7,7 @@ import pytest
 
 import index_policy as policy
 import short_wave_v4 as wave4
+import model_tracking as mt
 from model_tracking import ModelTracker, PROTECTION_POLICY, advance, new_trade
 from test_core_calculations import load_app_symbols
 from test_index_policy import plan
@@ -231,6 +232,11 @@ def test_15m_reversal_tightens_profit_and_loss_side_without_widening_stop(sign):
     out = step(loss_row, 2, price, **evidence(sign, **{pivot_key: pivot}))
     assert out['保利狀態'] == '縮減風險' and out['保利價'] == pivot
     assert sign * (out['保利價'] - stop) > 0 and out['停損價'] == stop
+    assert out['事件'][-1]['原因'] == '縮減風險' and out['事件'][-1].get('保利價') == pivot
+    restored = {key: value for key, value in out.items()
+                if key not in ('保利價', '保利狀態', '保利啟動時間', '保利更新時間')}
+    mt.restore_profit_protection(restored)
+    assert restored['保利價'] == pivot and restored['保利狀態'] == '縮減風險'
     stopped = step(out, 3, pivot - sign)
     assert stopped['出場原因'] == '停損'
     far = step(held_15m(sign), 2, price, **evidence(sign, **{pivot_key: stop - sign * 20}))
