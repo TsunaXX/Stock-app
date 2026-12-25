@@ -733,6 +733,60 @@ def update_profit_protection(row, price, text, pnl=None):
               '保利啟動' if old is None else '保利移動')
 
 
+def tighten_index_protection(row, quote, price, text, sign, slip):
+    """IG7: tighten a held 15-minute plan when the intraday background reverses against it."""
+    cfg = index_policy.policy(row) or {}
+    if (row.get('計畫類型') != '日線／15分K' or cfg.get('revision', 0) < 7 or row.get('狀態') != '模擬持倉'
+            or row.get('資料缺口') or row.get('保利規則') != PROTECTION_POLICY or row.get('選擇權腿')):
+        return
+    if not (quote.get('15分空頭突破') if sign > 0 else quote.get('15分多頭突破')):
+        return
+    entry, stop, tick = row['模擬進場價'], row['停損價'], row['跳動點']
+    pivot = number(quote.get('前15分低') if sign > 0 else quote.get('前15分高'))
+    if pivot is not None and sign * (price - pivot) <= 0:
+        pivot = None
+    old = row.get('保利價')
+    new = status = None
+    if sign * (price - entry) > 0:
+        at_price = trade_pnl(row, price - sign * slip)
+        if at_price is None:
+            return
+        if at_price['模擬損益'] >= 0:
+            lo, hi = 0., sign * (price - entry)
+            for _ in range(40):
+                distance = (lo + hi) / 2
+                result = trade_pnl(row, entry + sign * (distance - slip))
+                if result is None:
+                    return
+                if result['模擬損益'] >= 0:
+                    hi = distance
+                else:
+                    lo = distance
+            breakeven = entry + sign * hi
+            if sign * (price - breakeven) > 0:
+                candidates = [breakeven + sign * tick]
+                if pivot is not None:
+                    candidates.append(pivot)
+                new = max(candidates) if sign > 0 else min(candidates)
+                status = '反向收緊保利'
+    if new is None:
+        if pivot is None or sign * (pivot - stop) <= 0:
+            return
+        new, status = pivot, '縮減風險'
+    step = Decimal(str(protection_tick(row, new)))
+    new = float((Decimal(str(new)) / step).to_integral_value(rounding=ROUND_CEILING if sign > 0 else ROUND_FLOOR) * step)
+    if sign * (price - new) <= 0:
+        return
+    new = new if old is None else (max(old, new) if sign > 0 else min(old, new))
+    if new != old or status == '反向收緊保利':
+        row['保利狀態'] = status
+    if new != old:
+        row['保利價'] = new
+        row.setdefault('保利啟動時間', text)
+        row['保利更新時間'] = text
+        event(row, '模擬持倉', text, '縮減風險' if status == '縮減風險' else '保利移動')
+
+
 SHORT_WAVE_CHECKPOINTS = (3, 5, 10)
 
 
@@ -1230,6 +1284,10 @@ def advance(record, quote):
     early = ''
     if (stock_day.enabled(row) or futures_day.enabled(row)) and protected and (stopped or sign * (active_floor - fill) < 0):
         stopped, protected = True, False
+    if (protected and not option_legs and row.get('計畫類型') == '日線／15分K'
+            and (index_policy.policy(row) or {}).get('revision', 0) >= 7
+            and active_floor is not None and sign * (active_floor - fill) < 0):
+        stopped, protected = True, False  # A loss-side floor is still the original stop, never a profit lock.
     if wave4.enabled(row):
         loss_floor = (active_floor is not None and sign * (active_floor - fill) < 0) if index_policy.short_v6(row) else (row.get('保利狀態') == '縮減風險')
         if protected and (stopped or loss_floor):
@@ -1295,6 +1353,8 @@ def advance(record, quote):
                 row['恢復參考保價'] = shadow['保利價']
         else:
             update_profit_protection(row, price, text, pnl)
+            if not option_legs:
+                tighten_index_protection(row, quote, price, text, sign, slip)
     return row
 
 
@@ -2058,6 +2118,23 @@ class ModelTracker:
                             next((row for row in rows if row['狀態'] in ACTIVE), rows[0] if rows else None)),
 
         }
+
+    def index_recent_trades(self, keys, day, limit=5):
+        """Newest entered index-plan trades across the 5/15/60 minute models for one trading day."""
+        if not keys or not day:
+            return []
+        rows = []
+        with closing(self.db()) as db:
+            for key in keys:
+                prefix = key + '|期貨|當沖|'
+                rows.extend(json.loads(body) for body, in db.execute(
+                    """SELECT json_remove(body,'$.事件') FROM trades WHERE slot>=? AND slot<?
+                    AND json_extract(body,'$.交易日')=? AND json_extract(body,'$.計畫來源')='指數操作計畫'
+                    AND json_extract(body,'$.模擬進場價') IS NOT NULL""",
+                    (prefix, prefix + '\uffff', day)))
+        rows.sort(key=lambda row: str(row.get('結案時間') or row.get('訊號失效時間')
+                                      or row.get('進場時間') or row.get('建立時間') or ''), reverse=True)
+        return rows[:limit]
 
     def protection_plans(self, market, keys, mode, day, source=None, display_day=None):
         """Bounded current-plan reads by indexed instrument, without loading performance history."""

@@ -13,6 +13,16 @@
   - **手動還原與狀態顯示**：`render_stock_strategy_controls`（設定 `gsheet_api_url` 時）顯示策略日／來源／同步狀態，並提供「☁️ 從 Google Sheet 還原」與「☁️ 立即同步至 Google Sheet」。
 - 測試：`tests/test_stock_date_restore.py`。未更動 `google_apps_script.gs`、Google Sheet 結構或歷史交易資料；部署後須執行一次「📥 官方週轉率排行＋執行分析」（或「📊 重抓日 K 並計算策略指標」＋「☁️ 立即同步至 Google Sheet」）覆寫雲端 `2026/12/22` 快照。
 
+## 指數操作計畫 IG7 與介面精簡（2026-12-25）
+
+- `index_policy.json` 升版 `revision: 7`（`IG7-bb7c16f9`），所有新邏輯以 `revision >= 7` 隔離，保留 `IG1`–`IG6`／`SD2`–`SD7`／`FD2`、`google_apps_script.gs` 與 Google Sheet 結構。
+  - **動態短波停損上限與動能通道**（`index_policy.py`、`app.py`）：停損上限為 `min(90, max(45, round(daily_atr * 0.12)))`；`短波5分K` 三週期共振、量比 ≥ `1.3` 且 15 分同向突破時標記 `動能通道=True`，放寬延伸至 `1.6 ATR`、發布前偏離至 `0.75R`、追價上限至 `0.25R`（`short_chase_distance` 下限仍為 `3 * tick`）。
+  - **60 日極值突破次級結構接手**（`app.py:calculate_index_trade_plan`、`evaluate_trade_entry_state`）：附加 `swing20_low`/`swing20_high`；未觸發 `1.5 ATR` 禁追與反向急變暫停時，若越過 60 日極值或距原進場點超過 `max(250, 0.65*ATR)`，依序改採 20 日費波回測位或盤中 `vwap`/`opening_high`/`opening_low` 支撐壓力（目標 ≥ `1.3R`），並保留獨立載入 `evaluate_trade_entry_state`（內嵌 helper）。
+  - **快砍秒數、共振目標與移動保利**（`short_wave_v4.weakness`、`index_policy.short_floor`、`app.py:prepare_short_wave_spec`）：`failure_seconds` 改為 `[90, 180, 360]`，短波突破失敗 `120s`／EMA5 失守 `180s`；IG7 共振短波目標放寬至 `2.4R`（同步複製更新 `snapshot['short_wave']` 的 `target`/`reward`/`rr`）；階梯調整為 `0.5R → -0.45R`、`0.7R → cost+tick`、`1.0R → 0.4R`、`1.4R → 0.8R`、`1.75R+ → peak - 0.60R`。
+  - **15 分 K 反向突破收緊保護**（`app.py:get_futures_intraday_state`／`record_operation_models`、`model_tracking.tighten_index_protection`）：背景狀態輸出 `last_high`/`last_low` 並寫入 `日線／15分K` 的 `quote` 與最後一筆 `成交證據`；`advance` 在 `update_profit_protection` 之後收緊保護，已達保本浮盈標記 `反向收緊保利`，未達保本則僅在優於原停損時 `縮減風險`（觸價記為 `停損`）。
+  - **介面精簡與查詢**（`app.py`、`model_tracking.index_recent_trades`）：移除「穩健（完整確認）」與非選擇權頁重複「來源時間」；「最近三筆短波模型交易」改為跨 5/15/60 分 K 的「最近五筆模型交易」並移至 `預計進場口數` 下方。
+- 測試：`tests/test_index_ig7.py`（IG6 改以固定 `IG6_POLICY` fixture 鎖定於 `tests/test_index_ig6.py`）。
+
 ## 微台短波 IG6 進場死鎖修復（2026-12-23）
 
 - 針對 PR #194（`IG6-22a67e3c`）上線後夜盤 `16:01–18:26+` 出現的「達點位未進場」與 86+ 分鐘無發布問題，修復 6 項根因（維持 `short_chase_r = 0.15` 不變，並隔離保留 `IG1`–`IG5` 與既有 `SD2`–`SD7`／`FD2`）：

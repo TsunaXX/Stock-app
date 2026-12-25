@@ -19,9 +19,11 @@ from test_core_calculations import load_app_symbols
 from test_index_policy import at, plan, step
 
 
+IG6_POLICY = {"revision": 6, "ema_clear_atr": 0.08, "same_dir_cooldown_seconds": 180, "short_chase_r": 0.15, "published_chase_ticks": 2, "short_reduce_r": 0.5, "short_min_confirm_seconds": 2, "max_short_risk_points": 45, "short_max_target_r": 1.8, "early_cover_r": 0.4, "retry_seconds": 180, "retry_radius_r": 0.5, "extension_atr": 1.25, "failure_window": 600, "fast_loss_r": 0.35, "fast_peak_r": 0.12, "weak_floor_r": 0.45, "hold_seconds": 5, "failure_seconds": [30, 90, 360], "weak_peak_r": 0.15, "failure_loss_r": 0.25, "night_start_r": 0.7, "night_trail_r": 0.45, "trend_trail_r": 1.2, "reset_r": 0.15, "tag": "IG6-33c6aca0"}
+
+
 def _ig6_settings(**overrides):
-    cfg = dict(policy.current())
-    assert cfg['revision'] == 6
+    cfg = dict(IG6_POLICY)  # Frozen IG6 fixture; index_policy.json is now IG7.
     cfg.update(overrides)
     return cfg
 
@@ -39,7 +41,7 @@ def _held_ig6(sign, aligned=True, settings=None):
 
 
 def test_ig6_policy_validation(tmp_path, monkeypatch):
-    cfg = policy.current()
+    cfg = _ig6_settings()
     assert cfg['revision'] == 6
     assert cfg['tag'].startswith('IG6-')
     assert cfg['night_start_r'] == 0.7

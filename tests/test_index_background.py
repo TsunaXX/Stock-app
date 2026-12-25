@@ -144,7 +144,7 @@ def test_setting_changes_reuse_cursors_and_release_only_the_old_scope():
             assert finish.wait(2)
             return calculate(*args, **kwargs)
         ns['calculate_operation_snapshot'] = blocked
-        session['trade_plan_entry_profile'] = '穩健（完整確認）'
+        session['trade_plan_position_count'] = 2
         pending = ns['index_operation_snapshot']([], .03)
         assert not pending['trade_state']['can_enter']
         finish.set()
@@ -152,11 +152,10 @@ def test_setting_changes_reuse_cursors_and_release_only_the_old_scope():
         assert session['_index_operation_cursors'] is old_cursor and old_cursor['kept']
         assert len([codes for codes in subscriptions.values() if codes]) == 1
         current = worker.jobs['index_plan']
-        session.pop('trade_plan_entry_profile')
         session.pop('trade_plan_position_count')
         ns['index_operation_snapshot']([], .03)
         assert worker.jobs['index_plan'] is current
-        assert session['trade_plan_entry_profile'] == '穩健（完整確認）'
+        assert session['_index_entry_profile'] == '積極（提早確認）' and 'trade_plan_entry_profile' not in session
     finally:
         finish.set()
         worker.close()

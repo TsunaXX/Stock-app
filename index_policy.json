@@ -1,5 +1,5 @@
 {
-  "revision": 6,
+  "revision": 7,
   "ema_clear_atr": 0.08,
   "same_dir_cooldown_seconds": 180,
   "short_chase_r": 0.15,
@@ -17,11 +17,25 @@
   "fast_peak_r": 0.12,
   "weak_floor_r": 0.45,
   "hold_seconds": 5,
-  "failure_seconds": [30, 90, 360],
+  "failure_seconds": [
+    90,
+    180,
+    360
+  ],
   "weak_peak_r": 0.15,
   "failure_loss_r": 0.25,
   "night_start_r": 0.7,
   "night_trail_r": 0.45,
   "trend_trail_r": 1.2,
-  "reset_r": 0.15
+  "reset_r": 0.15,
+  "max_short_risk_daily_atr": 0.12,
+  "max_short_risk_cap_points": 90,
+  "breakout_volume_ratio": 1.3,
+  "breakout_chase_r": 0.25,
+  "breakout_publish_max_r": 0.75,
+  "breakout_extension_atr": 1.6,
+  "short_trend_max_target_r": 2.4,
+  "trend_short_trail_r": 0.6,
+  "short_weak_break_seconds": 120,
+  "short_weak_ema_seconds": 180
 }
