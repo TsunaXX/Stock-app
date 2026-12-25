@@ -268,3 +268,15 @@ def test_ui_has_no_conservative_profile_duplicate_source_time_and_recent_five_be
     assert body.count("st.caption('來源時間：'") == 1 and 'if option_page and live_snapshot:' in body
     assert body.index('"預計進場口數"') < body.index("st.expander('最近五筆模型交易')")
     assert "最近三筆短波模型交易" not in source
+
+
+def test_ui_refresh_button_next_to_interval_and_hides_unissued_short_protection():
+    from pathlib import Path
+    source = Path(__file__).resolve().parents[1].joinpath('app.py').read_text(encoding='utf8')
+    start = source.index('def render_operation_plan(')
+    body = source[start:source.index('\ndef ', start + 10)]
+    assert 'refresh_trade_plan_live' not in body
+    assert 'short_protection = index_plan_protection_card(short_model) if recorded_short else None' in body
+    active_block = source[source.index('if active_plan:'):source.index('with tab_fibo_thermometer:')]
+    assert active_block.index("key=timer_key, on_change=save_operation_seconds") < active_block.index('key="refresh_trade_plan_live"')
+

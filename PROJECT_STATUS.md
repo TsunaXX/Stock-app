@@ -1,5 +1,13 @@
 # Stock-app 專案狀態
 
+## 2026-12-25 指數操作計畫即時更新鈕位置調整與未出 5 分 K 隱藏移動保利
+
+- 功能程式基準 `f5183c9`，基準 `main` `c3e5508`；功能分支 `fix/index-ui-refresh-and-trailing-card`。未更動策略邏輯、`index_policy.json`（維持 `IG7-bb7c16f9`）、`google_apps_script.gs` 或 Google Sheet 結構／歷史交易資料。
+- **介面調整（`app.py`、`tests/test_index_ig7.py`）**：
+  - 將「指數操作計畫」的 `↻ 即時更新` 按鈕（`refresh_trade_plan_live`）從 `render_operation_plan` 移至 `自動更新間隔（秒）`（`index_scenario_seconds`）選擇秒數 `-`／`+` 右方（採 `st.columns([3, 2, 5], vertical_alignment='bottom', gap='small')` 對齊）。
+  - 「短波當沖（5 分 K）」在未出 5 分 K 計畫（`recorded_short` 為否或無有效 5 分 K 計畫）時，`short_protection` 設為 `None`，隱藏 `移動保利` 卡片。
+- 驗證：`python -m py_compile app.py tests/test_index_ig7.py` 與 `ruff check app.py tests/test_index_ig7.py --select=E9,F63,F7,F82` 通過，並通過新增 UI 結構斷言 `test_ui_refresh_button_next_to_interval_and_hides_unissued_short_protection`（本機未安裝 `pandas`／`streamlit`，完整 `pytest` 交由 PR GitHub Actions CI）；正式環境重新部署與畫面實測待驗收。
+
 ## 2026-12-25 指數操作計畫升版 IG7 與操作介面精簡
 
 - 基準 `main` `b8ac9b9`；功能分支 `feat/ig7-index-policy`，策略標籤 `IG7-bb7c16f9`。未更動 `google_apps_script.gs`、Google Sheet 結構／歷史交易資料，既有 `IG1`–`IG6`／`SD2`–`SD7`／`FD2` 行為以 `revision >= 7` 隔離。
