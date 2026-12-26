@@ -8,7 +8,7 @@
   - 依 `stock_app.md` 清理過時說明與註解：`indep_strategy_mode` help、`_is_opening_micro_window` docstring、`calculate_daytrade_metrics` 預設 `interval_label` 統一改為 `1 分 K` 口徑，釐清累積量比較為含當日共三日（對比前兩日）；更新 `Goodinfo` 說明、`process_stock_task` 間隔註解、TPEx 解析／日 K 指標／選擇權保證金註解，並更新 `add_simulation.py` 之 `IG6+ (IG6/IG7)` 註解。
   - 額外更新過時 UI 說明：`🎯 日線費波撐壓 × 15 分 K 確認` 說明、`_model_column_config`（`保利價`、`保利狀態`、`保利規則`、`可執行進場區間`）與 `📘 模型勝率追蹤使用說明`（補齊 IG7 規則、60 日極值突破由 20 日／盤中結構接手、`反向收緊保利`），以及費波圖表字體設定提示；同步更新 `docs/MAINTENANCE_REFERENCE.md`。
   - **刻意保留**：`calculate_risk_filter_result` 與 `calculate_daytrade_filter_result` 原 docstring（避免變動 `get_strategy_model_version` 的 `inspect.getsource` 策略指紋）及 `disposition_tomorrow_codes` 舊鍵名註解。
-- 驗證：`python3 -m py_compile app.py add_simulation.py tests/test_stock_signal_help.py`、`ruff check app.py add_simulation.py tests/test_stock_signal_help.py --select=E9,F63,F7,F82` 與 `pytest -q tests/test_stock_signal_help.py`（`2 passed`）通過；完整 `pytest` 交由 PR GitHub Actions CI。正式環境部署後桌面版與 `<700px` 手機版懸停／點擊問號實測待驗收。
+- 驗證：`python3 -m py_compile app.py add_simulation.py tests/test_stock_signal_help.py`、`ruff check app.py add_simulation.py tests/test_stock_signal_help.py --select=E9,F63,F7,F82` 與 `pytest -q tests/test_stock_signal_help.py`（`2 passed`）通過。[PR #204](https://github.com/TsunaXX/Stock-app/pull/204) 於 2026-12-26 11:01:40（Asia/Taipei）合併至 `main` `43eecb4`；[CI](https://github.com/TsunaXX/Stock-app/actions/runs/51886445544) Python 3.12（`1211 passed in 547.03s`，job `9m41s`）、3.14（`1211 passed in 416.30s`，job `7m35s`）與 `mirror`（`7s`）全數通過。正式環境部署後桌面版與 `<700px` 手機版懸停／點擊問號實測待驗收。
 
 ## 2026-12-25 補齊 IG7 15 分 K 虧損側「縮減風險」跨裝置事件還原
 
