@@ -9497,7 +9497,7 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
             f"#### 🎯 日線費波撐壓 × 15 分 K 確認 <span style='font-size:15px;color:{main_display['header_color']};font-weight:700'>　{main_display['header_text']}</span>",
             unsafe_allow_html=True,
         )
-        st.caption("以微台日線費波支撐／壓力與微台 15 分 K 確認；達 1R 後移動保護，保留 1R 回撤。防＝減損、本＝預估保本、保＝保護獲利。")
+        st.caption("以微台日線費波（60 日極值突破時由 20 日／盤中結構接手）與微台 15 分 K 確認；達 1R 後移動保護（保留 1R 回撤，共振留 1.2R），持倉遇盤中反向突破會主動收緊保護。防＝減損、本＝預估保本、保＝保護獲利。")
         st.info(f"**進場確認：** {main_display['trigger_text']}")
         entry_round, stop_round = ((math.floor, math.ceil) if execution_direction == '偏空'
                                   else (math.ceil, math.floor))
@@ -16944,7 +16944,7 @@ def render_stock_external_resources():
             help="由你的瀏覽器完成 Goodinfo 驗證；載入排行後使用網站的匯出功能下載 CSV。",
             width='stretch'
         )
-        st.caption("Goodinfo 不再由雲端伺服器爬取；需要比對時由瀏覽器開啟，或下載後回到「本機」上傳。")
+        st.caption("需與 Goodinfo 比對時可由瀏覽器開啟，或匯出 CSV 後回到「本機」上傳。")
 
 
 def ignored_stock_labels(codes, local_names, candidates, stock_rows):
@@ -19815,7 +19815,7 @@ def fetch_market_risk_lists():
         except Exception as exc:
             errors.append(f'上市注意累計異常解析失敗: {exc}')
 
-    # TPEx 三個 API 維持原本解析方式。
+    # 解析櫃買中心（TPEx）注意、累計注意與處置清單。
     for name, is_accumulated_note in [
         ('上櫃注意', False),
         ('上櫃注意累計異常', True),
@@ -21513,12 +21513,12 @@ DAYTRADE_REQUIRED_COLUMNS = [
 
 
 def _is_opening_micro_window(now_tw=None):
-    """09:00–09:15 使用快照與 1 分 K，之後再採完整 5 分 K。"""
+    """09:00–09:15 為早盤微結構形成期（快照＋1 分 K），09:15 後採完整 1 分 K 與固定開盤區間。"""
     current = now_tw or datetime.now(pytz.timezone('Asia/Taipei'))
     return dt_time(9, 0) <= current.time() < dt_time(9, 15)
 
 
-def calculate_daytrade_metrics(intraday_df, live_snapshot=None, now_tw=None, interval_label='5 分 K'):
+def calculate_daytrade_metrics(intraday_df, live_snapshot=None, now_tw=None, interval_label='1 分 K'):
     """計算當沖指標；開盤前 15 分鐘可直接使用即時快照與 1 分 K。"""
     required_columns = {'High', 'Low', 'Close', 'Volume'}
     current = now_tw or datetime.now(pytz.timezone('Asia/Taipei'))
@@ -21612,7 +21612,7 @@ def calculate_daytrade_metrics(intraday_df, live_snapshot=None, now_tw=None, int
         data_time = quote_time.strftime('%Y/%m/%d %H:%M:%S')
         source = 'Shioaji 串流＋快取分 K' if getattr(live_snapshot, 'source', '') == 'stream' else source
 
-    # 以最近三個交易日相同的盤中截止時間比較累積量，避免直接拿全天量誤判。
+    # 取含當日在內的最近三個交易日，與前兩個交易日相同的盤中截止時間比較累積量，避免直接拿全天量誤判。
     daily_volume_to_cutoff = []
     recent_volumes = {}
     minute = pd.Timestamp(datetime.combine(current.date(), cutoff_time)).floor('min')
@@ -23111,7 +23111,7 @@ def fetch_stock_data_raw(
 
     hist_strat = hist.copy()
 
-    # 風險篩選預覽所需指標：只沿用已取得的日 K，不增加任何資料請求。
+    # 風險篩選與策略分析所需日 K 指標：只沿用已取得的日 K，不增加任何資料請求。
     risk_atr14 = risk_ma20 = risk_ma20_slope = risk_close_position = None
     risk_prev_high = risk_prev_low = None
     plan_prev_high = plan_prev_low = None
@@ -24527,6 +24527,27 @@ def stock_status_help(rows):
     return base
 
 
+def format_stock_signal_help(risk_data, risk_ready_count, daytrade_ready_count, total_count):
+    """整理股票戰略室「訊號變化提醒」問號提示，將注意／處置名單更新時間置頂。"""
+    risk_data = risk_data if isinstance(risk_data, dict) else {}
+    risk_updated = str(risk_data.get('updated') or '').strip()
+    risk_last_attempt = str(risk_data.get('last_attempt') or '').strip()
+    if risk_updated:
+        if risk_data.get('errors'):
+            risk_updated += '（沿用上次成功資料／來源未完整）' if risk_data.get('using_last_success') else '（來源未完整）'
+    elif risk_last_attempt:
+        suffix = '／來源未完整' if risk_data.get('errors') else ''
+        risk_updated = f'尚未取得完整名單（最後嘗試：{risk_last_attempt}{suffix}）'
+    else:
+        risk_updated = '尚未更新'
+    return (
+        f'上市／上櫃注意與處置名單更新：{risk_updated}'
+        f'\n\n日 K：{risk_ready_count}/{total_count} 檔可計算｜當沖：{daytrade_ready_count}/{total_count} 檔可計算（盤前／試撮僅供參考）'
+        '\n\n狀態：補齊中＝補抓分 K；待新成交＝訂閱正常逾 30 秒無新成交；缺資料＝資料不足，暫停新訊號（只補分析，不補認成交）。'
+        '\n\n策略：量弱＝量能不足；低分＝信心不足；待價＝價位／風報不符。保≈為 1R 估值，復撮與缺棒參考須重驗量價與風控。'
+    )
+
+
 def apply_model_protection(rows, stock, mode, room=None):
     """Show confirmed model state and price plans without advancing the simulator."""
     if rows.empty or not st.session_state.get('sj_logged_in', False):
@@ -25476,18 +25497,18 @@ def _model_history_overview(frame):
 def _model_column_config(frame):
     descriptions = {
         '停損淨額差異': '實際模擬淨損益減原訂停損淨損益；負數代表比計畫多虧，兩者均含成本。',
-        '保利價': '微台 IG6 短波取消兩筆 0.4R 護本，共振 0.5R 縮減風險、0.7R 起保本、0.85R→0.3R、1.1R→0.6R、1.35R+ 留 0.45R 回撤，非共振 0.45R 起護本、0.7R→0.25R、0.95R→0.55R、1.25R+ 留 0.45R 回撤；IG5／IG4 與舊倉沿用發布版本。股票當沖 SD3～SD5 在 0.5R 縮減風險，於 0.5～0.65R 嘗試保本；SD6 與期貨 FD2 在 0.45R 縮減風險、達門檻保本、0.85R 鎖 +0.40R、1.15R 鎖 +0.70R、1.45R 起留 0.45R 回撤；SD7 新增 0.70R 鎖 +0.20R。其餘達 1R 後移動保護。',
+        '保利價': '微台 IG7 短波共振 0.5R 縮減風險、0.7R 起保本、1R→0.4R、1.4R→0.8R、1.75R+ 留 0.6R 回撤，非共振沿用 IG6（0.45R 起護本、0.7R→0.25R、0.95R→0.55R、1.25R+ 留 0.45R 回撤）；IG7 15 分 K 持倉遇盤中反向突破會收緊保利或縮減風險；IG6～IG4 與舊倉沿用發布版本。股票當沖 SD3～SD5 在 0.5R 縮減風險，於 0.5～0.65R 嘗試保本；SD6 與期貨 FD2 在 0.45R 縮減風險、達門檻保本、0.85R 鎖 +0.40R、1.15R 鎖 +0.70R、1.45R 起留 0.45R 回撤；SD7 新增 0.70R 鎖 +0.20R。其餘達 1R 後移動保護。',
         '保利淨額': '選擇權以實際各腿權利金計算的淨損益保護下限（元），不是指數點位。',
-        '保利狀態': '未啟動、縮減風險、保利中、保利出場、恢復保利出場或資料待確認。',
+        '保利狀態': '未啟動、縮減風險、保利中、反向收緊保利、保利出場、恢復保利出場或資料待確認。',
         '初始風險': '進場時固定的 1R；股期／指數為點位距離，選擇權為實際建倉最大風險金額。',
         '初始風險單位': '股期／指數使用點位；選擇權使用實際建倉最大風險金額（元）。',
         '保利最大浮盈(R)': '保利規則使用的最大浮盈倍數；選擇權以各腿扣除費用後的淨浮盈計算。',
         'MFE(R)': '原有標的點位最大浮盈倍數；選擇權的現金保利倍數另見保利最大浮盈(R)。',
-        '保利規則': '股票當沖 SD2～SD7、期貨當沖 FD2 和短波鎖定4、5（IG4～IG6）採分段保護，其餘均衡移動達 1R 啟動。',
+        '保利規則': '股票當沖 SD2～SD7、期貨當沖 FD2 和短波鎖定4、5（IG4～IG7）採分段保護，IG7 15 分 K 另含反向收緊保護，其餘均衡移動達 1R 啟動。',
         '原始RR': '原計畫目標距離／停損距離；股票當沖兩根同向分 K 確認後最低 1.2，其餘股期當沖 1.3。',
         '淨RR': '發布時依相同成本與雙邊滑價計算的淨報酬／淨風險，至少 1；實際成交再驗證。',
         '計畫可執行性': '按原進場價成交是否通過成本檢查；不代表已成交。',
-        '可執行進場區間': '在原觸發方向與 0.25R 限制內通過扣成本檢查的參考報價區間。',
+        '可執行進場區間': '在原觸發方向與策略追價上限（一般 0.25R、短波 0.15R／動能通道 0.25R）內通過扣成本檢查的參考報價區間。',
         '新訊號觸發狀態': '失效後等待解除、已解除或再次成立；新計畫獨立紀錄。',
         '未建立原因': '候選未正式發布的當次原因；本機狀態改變才增加診斷計數。',
         '進場等待原因': '新版當沖在模擬成交前檢查追價與扣除雙邊成本後的空間；等待不算已成交。',
@@ -25707,8 +25728,8 @@ def render_model_tracking_room():
 - **查交易**　預設查今天。夜盤開盤後可在「日期區間」選「明天（下個開盤日）」，再依來源、版本和商品篩選。展開歷史明細可查進出場時間與原因。
 - **看績效**　完整驗證只計入證據齊全、已確認的平倉交易。缺口參考另列有進出場與損益的缺口交易，合併參考包含兩組。
 - **股票當沖 SD7（承接 SD6）／期貨 FD2**　支援 VWAP 回測轉折／承接、開盤假突破反轉與期貨 12 分鐘壓縮突破。進場後 120 秒內浮盈不足 0.15R 且連續兩筆逆走達 0.55R 觸發假突破快砍；0.45R 減風險、達門檻保本、0.70R 鎖 +0.20R（SD7）、0.85R 鎖 +0.40R、1.15R 鎖 +0.70R、1.45R 起留 0.45R 回撤。SD7 失敗出場（停損／突破未守穩／假突破快砍／動能反轉）冷卻 180 秒（連敗 300 秒）重驗結構，不設當日同向次數上限；回測／反轉型避免 1～3 跳雜訊洗出，並於缺口恢復後執行保利。舊版 SD2～SD6 與舊期貨交易沿用原規則。
-- **獨立模擬 A2**　可加碼／可攤平為候選，5 秒內下一筆連續成交再確認。已加碼／已攤平顯示同量一次後的均價。微台 IG6 短波停用攤平並須 ≥1R 才可順勢加碼。選擇權以淨權利金計，負值代表收取。原交易及正式勝率不變。
-- **看保價**　1R 是進場時的風險。微台 IG6 短波取消兩筆 0.4R 護本，共振 0.5R 縮減風險、0.7R 起保本、0.85R→0.3R、1.1R→0.6R、1.35R+ 留 0.45R 回撤，非共振 0.45R 起護本、0.7R→0.25R、0.95R→0.55R、1.25R+ 留 0.45R 回撤；IG5／IG4 與舊倉沿用發布版本。股票當沖 SD3～SD5 達 0.5R 減風險，逆勢或 12:30 後 0.5R、一般 0.55R、順勢放量 0.65R 嘗試保本、1R 保護至少 0.3R、1.3R 起跟隨高點保留 0.7R 回撤。SD7／SD6 與期貨 FD2 見上方說明。其他策略沿用均衡保利。SD7 與 IG6 缺口恢復後仍執行保護（維持缺口標記），其餘舊版恢復參考保價只供查看。
+- **獨立模擬 A2**　可加碼／可攤平為候選，5 秒內下一筆連續成交再確認。已加碼／已攤平顯示同量一次後的均價。微台 IG6／IG7 短波停用攤平並須 ≥1R 才可順勢加碼。選擇權以淨權利金計，負值代表收取。原交易及正式勝率不變。
+- **看保價**　1R 是進場時的風險。微台 IG7 短波共振 0.5R 縮減風險、0.7R 起保本、1R→0.4R、1.4R→0.8R、1.75R+ 留 0.6R 回撤，非共振沿用 IG6（0.45R 起護本、0.7R→0.25R、0.95R→0.55R、1.25R+ 留 0.45R 回撤）；IG7 15 分 K 持倉遇盤中反向突破會主動收緊保利或縮減風險；IG6～IG4 與舊倉沿用發布版本。股票當沖 SD3～SD5 達 0.5R 減風險，逆勢或 12:30 後 0.5R、一般 0.55R、順勢放量 0.65R 嘗試保本、1R 保護至少 0.3R、1.3R 起跟隨高點保留 0.7R 回撤。SD7／SD6 與期貨 FD2 見上方說明。其他策略沿用均衡保利。SD7 與 IG6／IG7 短波缺口恢復後仍執行保護（維持缺口標記），其餘舊版恢復參考保價只供查看。
 - **調成本**　「費用設定」套用於新訊號。模型依成交證據估算滑價、手續費與稅費，不會送出券商委託。
         """)
     tracker = get_model_tracker(get_app_secret('gsheet_api_url') or '')
@@ -28813,7 +28834,7 @@ if tab1.open and stock_strategy_tab.open:
             code_map_copy, _ = load_local_stock_names()
 
             def process_stock_task(t_code, t_name, t_source, t_extra, f_set, n_dict, c_map, sj_logged, sj_api_obj):
-                # 將原本 0.5~1.5 秒的長時間延遲，改為 0.1 秒的微小緩衝以防 API 封鎖
+                # 保留既有請求間隔，避免 API 封鎖
                 time.sleep(API_REQUEST_GAP_SECONDS)
                 try: return (t_code, t_source, t_extra, fetch_stock_data_raw(t_code, t_name, t_extra, f_set, n_dict, c_map, sj_logged, sj_api_obj))
                 except Exception: return (t_code, t_source, t_extra, None)
@@ -29101,15 +29122,8 @@ if tab1.open and stock_strategy_tab.open:
                             axis=1,
                         ).sum())
                         risk_data = st.session_state.risk_filter_market_data
-                        risk_updated = str(risk_data.get('updated') or '尚未更新')
-                        if risk_data.get('errors'):
-                            risk_updated += '（沿用上次成功資料／來源未完整）' if risk_data.get('using_last_success') else '（來源未完整）'
-                        stock_signal_help = (
-                            f'日 K 策略指標：{risk_ready_count} / {len(df_display)} 檔可計算；資料不足時，先按「重抓日 K 並計算策略指標」。'
-                            f'\n\n當沖盤中指標：{daytrade_ready_count} / {len(df_display)} 檔可計算；09:00–09:15 使用快照＋1 分 K，'
-                            '09:15 後以完成分 K、VWAP 和量能確認突破、回測、區間或跳空；盤前試撮只供參考。'
-                            + '\n\n' + stock_history.HELP + stock_intraday_reference.HELP
-                            + f'\n\n上市／上櫃注意與處置名單更新：{risk_updated}。'
+                        stock_signal_help = format_stock_signal_help(
+                            risk_data, risk_ready_count, daytrade_ready_count, len(df_display),
                         )
                         if st.session_state.get('risk_filter_direction') in ('多頭', '空頭'):
                             st.session_state['risk_filter_direction'] = '多' if st.session_state['risk_filter_direction'] == '多頭' else '空'
@@ -29811,7 +29825,7 @@ if tab1.open and stock_strategy_tab.open:
                     indep_strategy_mode = st.radio(
                         "獨立計算模式", ["當沖", "隔日／波段"], horizontal=True,
                         key="indep_strategy_mode",
-                        help="09:00–09:15 會取得即時串流＋1 分 K；09:15 後改用 5 分 K，計算 VWAP、開盤區間與量能。"
+                        help="09:00–09:15 取得即時串流＋1 分 K；09:15 後以完成的 1 分 K 計算 VWAP、開盤區間與量能。"
                     )
                     if st.session_state.get('indep_risk_direction') in ('多頭', '空頭'):
                         st.session_state['indep_risk_direction'] = '多' if st.session_state['indep_risk_direction'] == '多頭' else '空'
@@ -31324,7 +31338,7 @@ with tab2:
                         </div>
                         """, unsafe_allow_html=True)
 
-                    # 刪除原本冗長重複的區塊，只留下這一段：
+                    # 有保證金資料時顯示預估保證金總額與報酬率。
                     if actual_margin_req > 0:
                         roi = net_pnl / (actual_margin_req * opt_lots) * 100
                         st.markdown(f"""
@@ -31622,7 +31636,7 @@ with tab_fibo:
                 st.session_state.fibo_interval = "1d"
 
             with st.expander("⚙️ 設定快速標籤"):
-                st.info("💡 將圖表字體大小設定獨立：")
+                st.caption("調整費波圖表右側標籤字體大小：")
                 st.session_state.fibo_font_size = st.slider("圖表標籤字體大小", min_value=8, max_value=24, value=st.session_state.fibo_font_size)
                 st.write("---")
                 cloud_enabled = bool(get_app_secret('gsheet_api_url'))

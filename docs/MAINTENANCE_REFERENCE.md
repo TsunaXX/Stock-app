@@ -1,5 +1,15 @@
 # 股期戰略室維護參考
 
+## 股票訊號提醒提示精簡與過時說明清理（2026-12-26）
+
+- **`format_stock_signal_help` / `stock_signal_help`（`app.py`）**：將「上市／上櫃注意與處置名單更新」日期時間移至第一行，首次部分失敗時改顯示 `last_attempt`（格式維持台灣時間 `%Y/%m/%d %H:%M:%S`），並精簡為四段且完整保留 `補齊中`、`待新成交`、`缺資料`、`量弱`、`低分`、`待價` 六個關鍵字。未更動 `stock_history.py`、`stock_intraday_reference.py`、`app.py:30175`（獨立分析 `進出場預判` 問號）、期貨提示或 `market_risk_data` 抓取失敗警示。
+- **過時介面說明與註解清理（`app.py`、`add_simulation.py`）**：
+  - 股票獨立分析 `indep_strategy_mode` help、`_is_opening_micro_window` docstring 與 `calculate_daytrade_metrics` 預設 `interval_label` 統一改為現行 `1 分 K` 口徑；同時釐清 `calculate_daytrade_metrics` 比較天數註解為「含當日在內的最近三個交易日，與前兩個交易日比較」。
+  - 清理 `Goodinfo` 歷史語氣說明、費波圖表字體提示、`process_stock_task` 硬編秒數註解、TPEx 解析與選擇權損益計算器／日 K 指標區塊殘留的改版敘述，以及 `add_simulation.py` 之 `IG6+ (IG6/IG7)` 註解。
+  - 同步更新 `🎯 日線費波撐壓 × 15 分 K 確認` 說明、`_model_column_config` 提示（`保利價`、`保利狀態`、`保利規則`、`可執行進場區間`）與 `📘 模型勝率追蹤使用說明`，補齊 IG7 規則、60 日極值突破改由 20 日／盤中結構接手與 `反向收緊保利`。
+- **刻意保留項目**：`calculate_risk_filter_result` 與 `calculate_daytrade_filter_result` 皆被 `get_strategy_model_version` 以 `inspect.getsource` 納入策略指紋，故保留兩者原 docstring 不改動，避免無策略變更卻產生新 `-sd7-rr12` 指紋；`disposition_tomorrow_codes` 舊鍵名相容註解亦保留。
+- 測試：新增純標準庫回歸測試 `tests/test_stock_signal_help.py`（驗證 `format_stock_signal_help` 三種狀態、六個關鍵字、過時文字移除與指紋函式 docstring 保留）。
+
 ## Google Sheet 股票還原／同步卡在 12/22 修復（2026-12-24）
 
 - Apps Script 核對：正式部署第 21 版（`.../21`）與倉庫 `google_apps_script.gs`（`c34ce4d`，PR #185）一致，線上 `app_cache`（4,178 列）確認 `dividend_calendar`（`2026-12-24T02:14:12+08:00`）與 `model_day:20261224`／`model_patch:20261224`／`model_index:202612`／`strategy_signals`（`2026-12-24T03:41:59+08:00`）持續正常寫入，**無須重新部署 Apps Script**。
@@ -341,7 +351,7 @@
 ## 2026-11-09 股期戰略室文字、提示與市場方向色彩
 
 - 股票及期貨主表的進出場預判只顯示進、停、目、保點位；移除方向、開盤參考、來源日期及時間，點位與策略計算不變。
-- 主表自動更新說明移至標題旁問號提示；股票訊號提醒的日 K、當沖指標準備狀態及注意／處置名單更新時間移至其問號提示並依資料準備、盤中計算、名單更新的順序呈現。期貨主表提供相同自動更新提示。
+- 主表自動更新說明移至標題旁問號提示；股票訊號提醒的日 K、當沖指標準備狀態及注意／處置名單更新時間移至其問號提示並依資料準備、盤中計算、名單更新的順序呈現。期貨主表提供相同自動更新提示。（2026-12-26 已更新：名單更新時間移至問號提示第一行並補齊 last_attempt，精簡為四段避免遮蔽。）
 - 市場環境保留原文字、字級及版面，只將多方／上漲呈紅色、空方／下跌呈綠色。沒有修改策略或行情來源。
 - PR #90 已合併；GitHub CI 的 Python 3.12、3.14 及 Ruff 檢查通過。正式站部署更新後曾短暫遇到一次 SQLite database is locked，重啟後畫面恢復；鎖定根因未驗證，見 PROJECT_STATUS.md 待辦。
 

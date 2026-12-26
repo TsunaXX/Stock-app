@@ -84,7 +84,7 @@ def _candidate(row, q, ts, price, sign, slip, previous):
         fill = price + sign * slip
         edge = sign * (fill - entry)
         if mt.index_policy.short_v6(row):
-            # IG6 5-min short wave: disable averaging down (攤平) and require confirmed >=1.0R
+            # IG6+ (IG6/IG7) 5-min short wave: disable averaging down (攤平) and require confirmed >=1.0R
             # trend profit with breakeven+ floor before scale-in (加碼).
             if edge <= 0:
                 return
