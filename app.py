@@ -1109,15 +1109,28 @@ def fetch_twse_market_turnovers(trading_dates):
 
 
 def merge_taiex_history_with_shioaji(twse_df, shioaji_df, include_turnover=False):
-    """Keep official index OHLC while retaining available Shioaji turnover data."""
+    """Keep official index OHLC while retaining available Shioaji turnover and newer daily bars."""
     if twse_df.empty:
         return shioaji_df
     result = twse_df.copy()
     if shioaji_df is not None and not shioaji_df.empty:
-        shared_dates = result.index.intersection(shioaji_df.index)
+        shioaji = shioaji_df.copy()
+        shioaji.index = pd.to_datetime(shioaji.index).normalize()
+        shioaji = shioaji.loc[~shioaji.index.duplicated(keep='last')].sort_index()
+        result.index = pd.to_datetime(result.index).normalize()
+        shared_dates = result.index.intersection(shioaji.index)
         for column in ('Volume', 'Amount'):
-            if column in shioaji_df.columns:
-                result.loc[shared_dates, column] = shioaji_df.loc[shared_dates, column]
+            if column in shioaji.columns:
+                result.loc[shared_dates, column] = shioaji.loc[shared_dates, column]
+        # Append Shioaji daily bars newer than TWSE's latest date so a transient
+        # current-month TWSE failure cannot pin TAIEX to the previous month's close.
+        newer = shioaji.loc[shioaji.index > result.index.max()]
+        if not newer.empty:
+            cols = [col for col in ('Open', 'High', 'Low', 'Close', 'Volume', 'Amount') if col in newer.columns]
+            ohlc = [col for col in ('Open', 'High', 'Low', 'Close') if col in cols]
+            valid_newer = newer[cols].dropna(subset=ohlc) if ohlc else pd.DataFrame()
+            if not valid_newer.empty:
+                result = pd.concat([result, valid_newer]).sort_index()
 
     if include_turnover:
         turnover_dates = tuple(result.index[-70:].strftime('%Y%m%d'))
@@ -9446,7 +9459,8 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
                 and dt_time(9, 0) <= now_tw.time() < dt_time(13, 35)
                 and index_item[3] and '即時串流' in index_item[3]
             )
-            basis_reference = "加權盤中快照" if is_cash_snapshot else "最近加權日收盤"
+            basis_reference = "加權盤中快照" if is_cash_snapshot else f"最近加權日收盤（{updated_at:%m/%d}）"
+            is_stale_index = (now_tw.date() - updated_at).days > 7
             index_change = float(index_result.get('change', 0) or 0)
             index_change_pct = float(index_result.get('change_pct', 0) or 0)
             index_color = '#ff4b4b' if index_change > 0 else ('#00c853' if index_change < 0 else '#dfe6e9')
@@ -9474,8 +9488,8 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
                     {
                         'label': '期貨－加權價差',
                         'value': f"{basis:+,.0f} 點",
-                        'detail': basis_label,
-                        'color': basis_color,
+                        'detail': '加權資料過舊' if is_stale_index else basis_label,
+                        'color': '#ffc107' if is_stale_index else basis_color,
                     },
                 ],
                 columns=3,
@@ -9485,7 +9499,10 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
                 f"計算：期貨 {live_price:,.0f} − {basis_reference} {index_price:,.0f} = {basis:+,.0f} 點。"
                 "夜盤因現貨已收盤，價差主要反映夜盤預期與海外市場，不宜單獨作為交易訊號。"
             )
-            st.info(f"**操作建議：** {basis_advice}")
+            if is_stale_index:
+                st.warning(f"加權日收盤資料停留在 {updated_at:%Y/%m/%d}，與最新期貨不同步，期現價差暫不具參考價值；請按「↻ 即時更新」重抓。")
+            else:
+                st.info(f"**操作建議：** {basis_advice}")
 
         st.divider()
         main_display = resolve_main_index_plan_display(
