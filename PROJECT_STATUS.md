@@ -1,5 +1,16 @@
 # Stock-app 專案狀態
 
+## 2026-12-28 最近五筆模型交易上色與 60 分 K 盤中先行判讀
+
+- 基準 `main` `78436ee`（含 PR #205）；功能分支 `feat/index-recent-colors-and-forming-60m`。未更動 `index_policy.json`（維持 `IG7-bb7c16f9`）、`completed_index_hour_bars`、`google_apps_script.gs`、Google Sheet 結構／歷史交易資料，亦不變動既有的模擬進出場與共振規則。
+- **「最近五筆模型交易」文字上色（`app.py:style_index_recent_trades`）**：
+  - 保留既有 9 欄與順序，依台股慣例上色：偏多／盈利為紅（`#ff7373`）、偏空／虧損為綠（`#55d6a8`）、缺口／異常為黃（`#fbbf24`）、持倉／等待為青（`#67e8f9`）。
+- **「日線費波撐壓 × 60 分 K 趨勢」免等收滿 60 分 K 先行判讀（`app.py`、`short_wave_v4.py`、`index_policy.py`）**：
+  - 新增 `build_index_hour_bars` 與 `calculate_forming_hourly_index_plan`：將盤中進行中 60 分 K（含剛開盤只有即時價的 1 分鐘形成棒）納入即時趨勢與進場空間／點位試算，並放寬安靜時段已結束小時的補棒容忍（`>= 30` 分鐘）；`calculate_hourly_index_plan(..., forming=True)` 以完成棒 ATR 計算風險避免開盤窄幅縮水。
+  - `calculate_operation_snapshot` 依序取用：新鮮完成棒 → 寬容完成棒 → 進行中棒；有新鮮完成棒時亦附加 `forming_preview` 供盤中參考（若完成棒盤整／風報比不足則顯示進行中先行卡片）。
+  - 嚴格隔離：進行中 60 分 K 不會發布 `日線／60分K` 模型單（`index_timeframe_specs` 排除 `forming`），`short_wave_v4.context` 與 `index_policy.attach` 亦視為未確認。
+- 驗證（定向，未跑全套 pytest）：`py_compile`、`ruff check --select=E9,F63,F7,F82` 通過；`tests/test_index_ig7.py`（`21 passed`，含新增上色與進行中 60 分 K 測試）、`tests/test_index_ig6.py`／`tests/test_index_policy.py`／`tests/test_index_background.py`／`tests/test_operation_model_tracking.py`（`101 passed`）及 `tests/test_market_automation.py` 定向測試（含 `test_full_index_option_pages_update_analysis_with_opt_in_model_recording`，`3 passed`）全數通過。全套測試交由 PR GitHub Actions CI；正式環境部署與盤中實測待驗收。
+
 ## 2026-12-26 股票訊號提醒提示精簡與過時說明清理
 
 - 功能程式基準 `6a5add2`，基準 `main` `976de0c`（PR #203 合併 commit）；功能分支 `docs/signal-help-and-outdated-notes`。未更動策略邏輯、`index_policy.json`（維持 `IG7-bb7c16f9`）、`stock_history.py`、`stock_intraday_reference.py`、`google_apps_script.gs` 或 Google Sheet 結構／歷史交易資料。

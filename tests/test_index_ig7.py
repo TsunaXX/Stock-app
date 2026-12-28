@@ -315,3 +315,128 @@ def test_merge_taiex_history_appends_newer_shioaji_bars():
     assert merged.loc[pd.Timestamp('2026-12-28'), 'Close'] == pytest.approx(37870.34)
 
 
+def test_style_index_recent_trades_colors():
+    ns = load_app_symbols('style_index_recent_trades', '_safe_number', '_model_time_text')
+    rows = [
+        {'計畫類型': '短波5分K', '原始計畫ID': 'plan-win-long', '方向': '偏多',
+         '進場時間': '2026-12-28T09:00:00+08:00', '結案時間': '2026-12-28T09:10:00+08:00',
+         '模擬進場價': 38000.0, '模擬出場價': 38050.0, '模擬損益': 420.0, '狀態': '已平倉', '出場原因': '停利'},
+        {'計畫類型': '日線／15分K', '原始計畫ID': 'plan-win-short', '方向': '偏空',
+         '進場時間': '2026-12-28T09:20:00+08:00', '結案時間': '2026-12-28T09:40:00+08:00',
+         '模擬進場價': 38000.0, '模擬出場價': 37940.0, '狀態': '已平倉', '出場原因': '收盤'},
+        {'計畫類型': '日線／60分K', '原始計畫ID': 'plan-loss-long', '方向': '偏多',
+         '進場時間': '2026-12-28T10:00:00+08:00', '結案時間': '2026-12-28T10:15:00+08:00',
+         '模擬進場價': 38000.0, '模擬出場價': 37950.0, '模擬損益': -540.0, '狀態': '已平倉', '出場原因': '停損'},
+        {'計畫類型': '短波5分K', '原始計畫ID': 'plan-open-gap', '方向': '偏空',
+         '進場時間': '2026-12-28T10:20:00+08:00', '模擬進場價': 37950.0,
+         '狀態': '模擬持倉', '資料缺口': True},
+    ]
+    styled = ns['style_index_recent_trades'](rows)
+    cols = list(styled.data.columns)
+    assert cols == ['類型', '計畫', '方向', '進場時間', '出場時間', '模擬進場', '模擬出場', '狀態', '缺口']
+    styled._compute()
+    def cell_css(r, col_name):
+        return '; '.join(f'{k}: {v}' for k, v in styled.ctx[(r, cols.index(col_name))])
+    # Red for long/profit, green for short/loss, cyan for open holding, amber for gap.
+    assert '#ff7373' in cell_css(0, '方向') and '#ff7373' in cell_css(0, '模擬出場') and '#ff7373' in cell_css(0, '狀態')
+    assert '#55d6a8' in cell_css(1, '方向') and '#ff7373' in cell_css(1, '模擬出場') and '#ff7373' in cell_css(1, '狀態')
+    assert '#ff7373' in cell_css(2, '方向') and '#55d6a8' in cell_css(2, '模擬出場') and '#55d6a8' in cell_css(2, '狀態')
+    assert '#55d6a8' in cell_css(3, '方向') and '#67e8f9' in cell_css(3, '狀態') and '#fbbf24' in cell_css(3, '缺口')
+    assert '#fbbf24' not in cell_css(0, '缺口')
+
+
+def test_forming_hourly_bars_and_plan_without_waiting_full_hour():
+    from types import SimpleNamespace
+    import pandas as pd
+
+    ns = load_app_symbols(
+        'build_index_hour_bars', 'calculate_hourly_index_plan', 'render_hourly_index_plan',
+        'index_operation_model_specs', 'index_timeframe_specs', 'operation_model_spec',
+        '_safe_number', '_format_compact_number', '_to_number', 'model_protection_text',
+    )
+    build = ns['build_index_hour_bars']
+    calc = ns['calculate_hourly_index_plan']
+
+    # Quiet completed day hour (45 prints) kept in completed; developing day open bar (20 prints) kept as forming.
+    quiet_idx = pd.date_range('2026-12-28 08:46', periods=45, freq='min')
+    day_forming_idx = pd.date_range('2026-12-28 09:46', periods=20, freq='min')
+    all_idx = quiet_idx.append(day_forming_idx)
+    raw = pd.DataFrame(
+        {'Open': [100.0] * len(all_idx), 'High': [104.0] * len(all_idx),
+         'Low': [98.0] * len(all_idx), 'Close': [102.0] * len(all_idx), 'Volume': [1.0] * len(all_idx)},
+        index=all_idx,
+    )
+    built = build(raw, include_forming=True, live_price=105.0, live_time=pd.Timestamp('2026-12-28 10:05:30'))
+    assert list(built['completed'].index.strftime('%H:%M')) == ['09:45']
+    assert built['forming_meta']['forming'] is True
+    assert built['forming_meta']['forming_minutes'] == 20
+    assert built['forming_meta']['bar_end'].strftime('%H:%M') == '10:45'
+    assert built['with_forming'].iloc[-1]['Close'] == pytest.approx(105.0)
+    assert built['with_forming'].iloc[-1]['High'] == pytest.approx(105.0)
+
+    # Night open (15:01-15:15) builds forming bar ending 16:00.
+    night_idx = pd.date_range('2026-12-28 15:01', periods=15, freq='min')
+    night_df = pd.DataFrame({'Open': 100.0, 'High': 103.0, 'Low': 99.0, 'Close': 101.0, 'Volume': 1.0}, index=night_idx)
+    night_built = build(night_df, include_forming=True)
+    assert night_built['completed'].empty
+    assert night_built['forming_meta']['forming'] is True
+    assert night_built['forming_meta']['bar_end'].strftime('%H:%M') == '16:00'
+    assert night_built['forming_meta']['forming_minutes'] == 15
+
+    # Opening minute with live_price only creates a 1-minute forming bar ending 09:45.
+    open_built = build(night_df, include_forming=True, live_price=110.0, live_time=pd.Timestamp('2026-12-29 08:45:30'))
+    assert open_built['forming_meta']['forming'] is True
+    assert open_built['forming_meta']['forming_minutes'] == 1
+    assert open_built['forming_meta']['bar_end'].strftime('%Y-%m-%d %H:%M') == '2026-12-29 09:45'
+    assert open_built['with_forming'].iloc[-1]['Close'] == pytest.approx(110.0)
+
+    # Forming calculation uses completed-bar ATR (not shrunk by a narrow forming candle) and honors daily Fib space.
+    closes = pd.Series(range(100, 121), index=pd.date_range('2026-12-27', periods=21, freq='h'))
+    frame = pd.DataFrame({'High': closes + 10, 'Low': closes - 10, 'Close': closes}).astype(float)
+    frame.iloc[-1] = {'High': 120.5, 'Low': 119.5, 'Close': 120.0}
+    forming_plan = calc(frame, {'support': 115, 'resistance': 160}, forming=True,
+                        forming_minutes=12, source_time=pd.Timestamp('2026-12-28 09:12'),
+                        bar_end=pd.Timestamp('2026-12-28 09:45'))
+    assert forming_plan['forming'] is True and forming_plan['forming_minutes'] == 12
+    assert forming_plan['direction'] == '偏多'
+    # Completed ATR is 20 -> risk = max(1, round(20*0.5)) = 10 -> stop = 121 - 10 = 111 (Wait: floored to support 115-1=114).
+    assert forming_plan['entry'] == 121 and forming_plan['stop'] == 114 and forming_plan['target'] == 135
+    tight = calc(frame, {'support': 115, 'resistance': 122}, forming=True, forming_minutes=12)
+    assert '風報比不足' in tight['wait_reason'] and tight['forming'] is True
+
+    # Forming 60m bars never emit simulated 60m model specs and never alter IG7 short-wave resonance/policy.
+    snap = {
+        'fresh': True, 'plan': {'direction': '偏多', 'atr': 500, 'trigger': 't'},
+        'live_snapshot': {'contract_code': 'TMFA7', 'price': 121.0, 'updated': at(0)},
+        'live_price': 121.0, 'trade_state': {'can_enter': False},
+        'intraday_state': {'is_up_bar': True, 'is_down_bar': False, 'completed_bar_end': at(0)},
+        'short_wave_direction': '偏多',
+        'short_wave': {'ema_fast': 120.0, 'ema_slow': 118.0, 'atr': 10.0, 'volume_ratio': 1.5, 'completed_bar_end': at(0)},
+        'hourly': forming_plan,
+    }
+    assert ns['index_timeframe_specs']({**snap, 'short_wave': None}, 1, 'default', {}, 'v') == []
+    ctx = wave4.context(snap, '偏多')
+    assert ctx['短波小時方向'] is None and ctx['短波共振'] is False
+    spec = {'計畫類型': policy.KINDS[0], '方向': '偏多', '進場價': 120.0, '條件快照': {}}
+    policy.attach([spec], snap, cfg7())
+    assert spec['條件快照']['趨勢共振'] is False and '動能通道' not in spec['條件快照']
+
+    # render_hourly_index_plan renders forming header cleanly and preserves 完成 K 棒 for completed bars.
+    rendered = []
+    fake_st = SimpleNamespace(
+        divider=lambda: None,
+        markdown=lambda text, **kw: rendered.append(str(text)),
+        caption=lambda text, **kw: rendered.append(str(text)),
+        info=lambda text, **kw: rendered.append(str(text)),
+    )
+    ns.update(st=fake_st, render_index_plan_metric_cards=lambda *a, **kw: None,
+              render_index_plan_risk_cards=lambda *a, **kw: None)
+    ns['render_hourly_index_plan'](forming_plan, 121.0, True, 500.0, 1)
+    assert any('進行中 60 分 K（已形成 12 分，預計 09:45 收 K）' in line for line in rendered)
+    rendered.clear()
+    completed_plan = calc(frame.iloc[:-1], {'support': 115, 'resistance': 160})
+    ns['render_hourly_index_plan'](completed_plan, 121.0, True, 500.0, 1)
+    assert any('完成 K 棒' in line for line in rendered)
+
+
+

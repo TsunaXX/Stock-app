@@ -28,7 +28,8 @@ def enabled(row):
 def context(snapshot, direction):
     wave = snapshot.get('short_wave') or {}
     intraday = snapshot.get('intraday_state') or {}
-    hourly = (snapshot.get('hourly') or {}).get('direction')
+    hourly_info = snapshot.get('hourly') or {}
+    hourly = None if hourly_info.get('forming') else hourly_info.get('direction')
     up = intraday.get('bullish_break') or intraday.get('is_up_bar')
     down = intraday.get('bearish_break') or intraday.get('is_down_bar')
     bar_dir = '偏多' if up and not down else '偏空' if down and not up else None

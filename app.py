@@ -5109,19 +5109,151 @@ def completed_index_hour_bars(data):
     return bars[bars.index <= data.index[-1]]
 
 
-def calculate_hourly_index_plan(data, daily_plan):
+def build_index_hour_bars(data, *, include_forming=True, live_price=None, live_time=None, min_completed_minutes=30):
+    """Build session-aligned 60m bars, optionally keeping a developing bar and quiet completed hours."""
+    empty_meta = {'forming': False, 'forming_minutes': 0, 'bar_end': None, 'source_time': None}
+    if data is None or data.empty:
+        return {'completed': pd.DataFrame(), 'with_forming': pd.DataFrame(), 'forming_meta': empty_meta}
+    work = data.sort_index(kind='stable')
+    if getattr(work.index, 'tz', None) is not None:
+        work = work.copy()
+        work.index = work.index.tz_convert('Asia/Taipei').tz_localize(None)
+    work = work.loc[~work.index.floor('min').duplicated(keep='last')].dropna(
+        subset=['Open', 'High', 'Low', 'Close'])
+    if work.empty:
+        return {'completed': pd.DataFrame(), 'with_forming': pd.DataFrame(), 'forming_meta': empty_meta}
+
+    def _to_naive_tw(ts):
+        if ts is None:
+            return None
+        try:
+            stamp = pd.Timestamp(ts)
+            if pd.isna(stamp):
+                return None
+            if stamp.tzinfo is not None:
+                stamp = stamp.tz_convert('Asia/Taipei').tz_localize(None)
+            return stamp
+        except (TypeError, ValueError):
+            return None
+
+    def _session_hour_bucket(ts):
+        clock_t = ts.time()
+        day_base = ts.normalize()
+        if dt_time(8, 45) <= clock_t < dt_time(13, 45):
+            start = day_base + timedelta(hours=8, minutes=45)
+            cap = day_base + timedelta(hours=13, minutes=45)
+        elif clock_t >= dt_time(15, 0) or clock_t < dt_time(5, 0):
+            base = day_base if clock_t >= dt_time(15, 0) else day_base - timedelta(days=1)
+            start = base + timedelta(hours=15)
+            cap = base + timedelta(days=1, hours=5)
+        else:
+            return None
+        offset_hours = int((ts - start).total_seconds() // 3600) + 1
+        return min(start + timedelta(hours=offset_hours), cap)
+
+    live_ts = _to_naive_tw(live_time)
+    ref_ts = max(work.index[-1], live_ts) if live_ts is not None else work.index[-1]
+    clock = work.index.time
+    day_mask = (clock > dt_time(8, 45)) & (clock <= dt_time(13, 45))
+    night_mask = (clock > dt_time(15)) | (clock <= dt_time(5))
+    columns = {'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last', 'Volume': 'sum'}
+    completed_groups = []
+    forming_candidates = []
+    for mask, offset in ((day_mask, '45min'), (night_mask, '0min')):
+        part = work[mask]
+        if part.empty:
+            continue
+        sampled = part.resample('60min', origin='start_day', offset=offset, closed='right', label='right')
+        agg = sampled.agg({k: v for k, v in columns.items() if k in part.columns})
+        counts = sampled['Close'].count()
+        last_times = pd.Series(part.index, index=part.index).resample(
+            '60min', origin='start_day', offset=offset, closed='right', label='right').max()
+        valid = agg.dropna(subset=['Open', 'High', 'Low', 'Close'])
+        if valid.empty:
+            continue
+        valid_counts = counts.reindex(valid.index).fillna(0)
+        done = valid.loc[(valid.index <= ref_ts) & (valid_counts >= min_completed_minutes)]
+        if not done.empty:
+            completed_groups.append(done)
+        if include_forming:
+            partial = valid.loc[(valid.index > ref_ts) & (valid_counts >= 1)]
+            if not partial.empty:
+                end_ts = partial.index[-1]
+                forming_candidates.append((
+                    end_ts,
+                    partial.iloc[[-1]].copy(),
+                    int(valid_counts.loc[end_ts]),
+                    _to_naive_tw(last_times.get(end_ts)) or end_ts,
+                ))
+
+    completed = pd.concat(completed_groups).sort_index() if completed_groups else pd.DataFrame()
+    if not include_forming:
+        return {'completed': completed, 'with_forming': completed, 'forming_meta': empty_meta}
+
+    forming_row = None
+    forming_end = None
+    forming_minutes = 0
+    forming_source = None
+    if forming_candidates:
+        forming_candidates.sort(key=lambda item: item[0])
+        forming_end, forming_row, forming_minutes, forming_source = forming_candidates[-1]
+
+    live_val = _safe_number(live_price) if '_safe_number' in globals() else None
+    if live_val is None and live_price is not None:
+        try:
+            candidate = float(live_price)
+            live_val = candidate if np.isfinite(candidate) else None
+        except (TypeError, ValueError):
+            live_val = None
+    if live_val is not None and live_val > 0 and live_ts is not None:
+        live_bucket_end = _session_hour_bucket(live_ts)
+        if live_bucket_end is not None:
+            if forming_end is not None and live_bucket_end == forming_end:
+                idx = forming_row.index[-1]
+                forming_row.at[idx, 'High'] = max(float(forming_row.at[idx, 'High']), live_val)
+                forming_row.at[idx, 'Low'] = min(float(forming_row.at[idx, 'Low']), live_val)
+                forming_row.at[idx, 'Close'] = live_val
+                forming_source = max(forming_source, live_ts) if forming_source is not None else live_ts
+            elif ((forming_end is None or live_bucket_end > forming_end)
+                  and (completed.empty or live_bucket_end > completed.index[-1])):
+                row_data = {'Open': live_val, 'High': live_val, 'Low': live_val, 'Close': live_val}
+                if 'Volume' in work.columns:
+                    row_data['Volume'] = 0.0
+                forming_row = pd.DataFrame([row_data], index=[live_bucket_end])
+                forming_end = live_bucket_end
+                forming_minutes = 1
+                forming_source = live_ts
+
+    if forming_row is None:
+        return {'completed': completed, 'with_forming': completed, 'forming_meta': empty_meta}
+    with_forming = pd.concat([completed, forming_row]).sort_index() if not completed.empty else forming_row.copy()
+    meta = {
+        'forming': True,
+        'forming_minutes': forming_minutes,
+        'bar_end': forming_end,
+        'source_time': forming_source,
+    }
+    return {'completed': completed, 'with_forming': with_forming, 'forming_meta': meta}
+
+
+def calculate_hourly_index_plan(data, daily_plan, *, forming=False, forming_minutes=None, source_time=None, bar_end=None):
     data = data.tail(21)
     if len(data) < 15:
         return None
     close = data['Close']
     fast = close.ewm(span=5, adjust=False).mean().iloc[-1]
     slow = close.ewm(span=10, adjust=False).mean().iloc[-1]
-    atr = pd.concat([data['High'] - data['Low'], (data['High'] - close.shift()).abs(),
-                     (data['Low'] - close.shift()).abs()], axis=1).max(axis=1).tail(14).mean()
+    atr_data = data.iloc[:-1] if forming and len(data) >= 15 else data
+    atr_close = atr_data['Close']
+    atr = pd.concat([atr_data['High'] - atr_data['Low'], (atr_data['High'] - atr_close.shift()).abs(),
+                     (atr_data['Low'] - atr_close.shift()).abs()], axis=1).max(axis=1).tail(14).mean()
     direction = '偏多' if close.iloc[-1] >= fast > slow else '偏空' if close.iloc[-1] <= fast < slow else '盤整'
     support, resistance = daily_plan.get('support'), daily_plan.get('resistance')
-    result = {'direction': direction, 'source_time': data.index[-1], 'ema': fast,
-              'support': support, 'resistance': resistance}
+    result = {'direction': direction, 'source_time': source_time if (forming and source_time is not None) else data.index[-1],
+              'ema': fast, 'support': support, 'resistance': resistance}
+    if forming:
+        result.update(forming=True, forming_minutes=int(forming_minutes or 0),
+                      bar_end=bar_end if bar_end is not None else data.index[-1])
     if direction == '盤整' or not np.isfinite(atr) or atr <= 0:
         return result
     long = direction == '偏多'
@@ -5148,6 +5280,32 @@ def calculate_hourly_index_plan(data, daily_plan):
     return result
 
 
+def calculate_forming_hourly_index_plan(api, daily_plan, *, live_price=None, live_time=None):
+    """Compute both quiet-hour-tolerant completed 60m and live developing 60m plans from cached 1m TMF bars."""
+    contract = get_near_futures_contract(api, 'TMF')
+    if contract is None:
+        return {'completed_plan': None, 'forming_plan': None}
+    data = get_strategy_intraday_history(api, contract, 'futures', wait=False, copy_result=False)
+    if data is None or data.empty:
+        return {'completed_plan': None, 'forming_plan': None}
+    built = build_index_hour_bars(data.tail(3000), include_forming=True, live_price=live_price, live_time=live_time)
+    if len(built['completed']) < 21 and len(data) > 3000:
+        built = build_index_hour_bars(data, include_forming=True, live_price=live_price, live_time=live_time)
+    completed_plan = (calculate_hourly_index_plan(built['completed'], daily_plan)
+                      if not built['completed'].empty else None)
+    meta = built['forming_meta']
+    forming_plan = (
+        calculate_hourly_index_plan(
+            built['with_forming'], daily_plan, forming=True,
+            forming_minutes=meta['forming_minutes'],
+            source_time=meta['source_time'],
+            bar_end=meta['bar_end'],
+        )
+        if meta.get('forming') else None
+    )
+    return {'completed_plan': completed_plan, 'forming_plan': forming_plan}
+
+
 def render_hourly_index_plan(hourly, live_price, fresh, daily_atr, quantity, model=None):
     st.divider()
     st.markdown('#### 🕐 日線費波撐壓 × 60 分 K 趨勢')
@@ -5155,29 +5313,71 @@ def render_hourly_index_plan(hourly, live_price, fresh, daily_atr, quantity, mod
         st.caption(f"60 分 K 模型｜{model['方向']}｜{model['狀態']}｜進 {model['進場價']:,.0f}"
                    f"｜目 {model['目標價']:,.0f}｜停 {model['停損價']:,.0f}｜{model_protection_text(model)}")
     if not hourly:
-        st.info('等待完整 60 分 K，資料就緒後顯示點位。')
+        st.info('等待 60 分 K（含進行中 K 棒）資料就緒後顯示點位。')
         return
+
+    def _render_cards(plan_data, caption_text):
+        p_dir = plan_data['direction']
+        p_color = {'偏多': '#ff4b4b', '偏空': '#00c853'}.get(p_dir, '#ffc107')
+        risk, reward = abs(plan_data['entry'] - plan_data['stop']), abs(plan_data['target'] - plan_data['entry'])
+        render_index_plan_metric_cards([
+            {'label': label, 'label_color': p_color, 'value': f"{plan_data[key]:,.0f}", 'color': p_color}
+            for key, label in (('entry', '觀察進場'), ('stop', '失效／停損'), ('target', '第一目標'))
+        ] + [{'label': '預估風報比', 'label_color': '#40c4ff',
+              'value': f"1 : {_format_compact_number(reward / risk, 2)}", 'color': '#40c4ff'}])
+        render_index_plan_risk_cards(risk, reward, daily_atr, quantity, '60 分 K 風險點數', '60 分 K 盈利點數')
+        hit = fresh and (live_price >= plan_data['entry'] if p_dir == '偏多' else live_price <= plan_data['entry'])
+        st.caption(('已觸及觀察價' if hit else '等待觸及觀察價' if fresh else '等待最新串流') + caption_text)
+
     direction = hourly['direction']
     color = {'偏多': '#ff4b4b', '偏空': '#00c853'}.get(direction, '#ffc107')
-    st.markdown(
-        f"<div style='font-size:14px;color:#cbd5e1'><strong style='color:{color}'>{direction}</strong>"
-        f"｜完成 K 棒 {hourly['source_time']:%Y/%m/%d %H:%M}｜EMA5 {hourly['ema']:,.0f}</div>",
-        unsafe_allow_html=True,
-    )
+    is_forming = bool(hourly.get('forming'))
+    if is_forming:
+        mins = int(hourly.get('forming_minutes') or 0)
+        bar_end = hourly.get('bar_end') or hourly['source_time']
+        st.markdown(
+            f"<div style='font-size:14px;color:#cbd5e1'><strong style='color:{color}'>{direction}</strong>"
+            f"｜進行中 60 分 K（已形成 {mins} 分，預計 {bar_end:%H:%M} 收 K）｜EMA5 {hourly['ema']:,.0f}</div>",
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown(
+            f"<div style='font-size:14px;color:#cbd5e1'><strong style='color:{color}'>{direction}</strong>"
+            f"｜完成 K 棒 {hourly['source_time']:%Y/%m/%d %H:%M}｜EMA5 {hourly['ema']:,.0f}</div>",
+            unsafe_allow_html=True,
+        )
     st.caption(f"日線費波支撐 {_format_compact_number(hourly.get('support'), 0)}"
                f"｜壓力 {_format_compact_number(hourly.get('resistance'), 0)}")
+    preview = None if is_forming else hourly.get('forming_preview')
     if 'entry' not in hourly:
         st.info(hourly.get('wait_reason', '均線方向未一致，先觀察。'))
+        if preview and 'entry' in preview:
+            p_dir = preview['direction']
+            p_color = {'偏多': '#ff4b4b', '偏空': '#00c853'}.get(p_dir, '#ffc107')
+            p_mins = int(preview.get('forming_minutes') or 0)
+            p_end = preview.get('bar_end') or preview['source_time']
+            st.markdown(
+                f"<div style='font-size:13px;color:#cbd5e1'>進行中 60 分 K 先行判讀"
+                f"（已形成 {p_mins} 分，預計 {p_end:%H:%M} 收 K）｜"
+                f"<strong style='color:{p_color}'>{p_dir}</strong>｜EMA5 {preview['ema']:,.0f}</div>",
+                unsafe_allow_html=True,
+            )
+            _render_cards(
+                preview,
+                '｜盤中先行判讀（尚未收滿 60 分 K，依目前已形成高低點與完成 60 分 ATR 試算；60 分 K 模型待完整收 K 後追蹤）。',
+            )
         return
-    risk, reward = abs(hourly['entry'] - hourly['stop']), abs(hourly['target'] - hourly['entry'])
-    render_index_plan_metric_cards([
-        {'label': label, 'label_color': color, 'value': f"{hourly[key]:,.0f}", 'color': color}
-        for key, label in (('entry', '觀察進場'), ('stop', '失效／停損'), ('target', '第一目標'))
-    ] + [{'label': '預估風報比', 'label_color': '#40c4ff',
-          'value': f"1 : {_format_compact_number(reward / risk, 2)}", 'color': '#40c4ff'}])
-    render_index_plan_risk_cards(risk, reward, daily_atr, quantity, '60 分 K 風險點數', '60 分 K 盈利點數')
-    hit = fresh and (live_price >= hourly['entry'] if direction == '偏多' else live_price <= hourly['entry'])
-    st.caption(('已觸及觀察價' if hit else '等待觸及觀察價' if fresh else '等待最新串流') + '｜綜合日線費波撐壓、最近完成 60 分 K 高低點及 ATR。')
+    caption_suffix = (
+        '｜盤中先行判讀（尚未收滿 60 分 K，依目前已形成高低點與完成 60 分 ATR 試算；60 分 K 模型待完整收 K 後追蹤）。'
+        if is_forming else '｜綜合日線費波撐壓、最近完成 60 分 K 高低點及 ATR。'
+    )
+    _render_cards(hourly, caption_suffix)
+    if preview:
+        p_mins = int(preview.get('forming_minutes') or 0)
+        line = f"進行中 60 分 K（已形成 {p_mins} 分）：{preview['direction']}｜EMA5 {preview['ema']:,.0f}"
+        if 'entry' in preview:
+            line += f"｜先行觀察 進 {preview['entry']:,.0f}／停 {preview['stop']:,.0f}／目 {preview['target']:,.0f}"
+        st.caption(line)
 
 
 def get_futures_intraday_state(api, direction, logged_in=None, product='TXF'):
@@ -8475,18 +8675,46 @@ def calculate_operation_snapshot(seed_data, api, entry_profile, state, backgroun
             short_wave = {**short_wave, 'momentum_ready': False}
     if state.get('include_hourly') and api is not None and time.monotonic() >= state.get('hourly_retry', 0):
         state['hourly_retry'] = time.monotonic() + 30
-        try:
-            hourly = calculate_hourly_index_plan(get_cached_index_minutes(api, '60min', 'TMF'), plan)
-            state['hourly'] = hourly
-        except (TypeError, ValueError, KeyError, AttributeError):
-            state.pop('hourly', None)  # Never use an unverifiable bar to confirm a new trade.
-        if state.get('hourly'):
-            end = pd.Timestamp(state['hourly']['source_time'])
-            now_tw = datetime.now(pytz.timezone('Asia/Taipei')).replace(tzinfo=None)
+        now_tw = datetime.now(pytz.timezone('Asia/Taipei')).replace(tzinfo=None)
+        def _is_fresh_hour(item):
+            if not item or not item.get('source_time'):
+                return False
+            end = pd.Timestamp(item['source_time'])
             if end.tzinfo is not None:
                 end = end.tz_convert('Asia/Taipei').tz_localize(None)
-            if not timedelta(0) <= now_tw - end < timedelta(hours=1):
-                state.pop('hourly', None)
+            return timedelta(0) <= now_tw - end < timedelta(hours=1)
+        hourly = None
+        try:
+            hourly = calculate_hourly_index_plan(get_cached_index_minutes(api, '60min', 'TMF'), plan)
+        except (TypeError, ValueError, KeyError, AttributeError):
+            hourly = None  # Never use an unverifiable bar to confirm a new trade.
+        extra = {}
+        forming_fn = globals().get('calculate_forming_hourly_index_plan')
+        if callable(forming_fn):
+            dt_fn = globals().get('_stream_datetime')
+            raw_updated = live_snapshot.get('updated') if (fresh and live_snapshot) else None
+            live_time = dt_fn(raw_updated) if (raw_updated is not None and callable(dt_fn)) else raw_updated
+            try:
+                extra = forming_fn(api, plan, live_price=live_price if fresh else None, live_time=live_time) or {}
+            except (TypeError, ValueError, KeyError, AttributeError):
+                extra = {}
+        completed_alt = extra.get('completed_plan')
+        forming_alt = extra.get('forming_plan')
+        fresh_forming = forming_alt if _is_fresh_hour(forming_alt) else None
+        if _is_fresh_hour(hourly):
+            chosen = hourly
+        elif _is_fresh_hour(completed_alt):
+            chosen = completed_alt
+        elif fresh_forming is not None:
+            chosen = fresh_forming
+        else:
+            chosen = None
+        if chosen is None:
+            state.pop('hourly', None)
+        else:
+            if not chosen.get('forming') and fresh_forming is not None:
+                chosen = {**chosen, 'forming_preview': fresh_forming}
+            state['hourly'] = chosen
     return {'plan': plan, 'thermometer_data': thermometer_data,
             'index_item': index_item, 'futures_item': futures_item,
             'live_snapshot': live_snapshot, 'live_price': live_price, 'live_change': live_change,
@@ -8538,6 +8766,7 @@ def index_timeframe_specs(snapshot, quantity, profile, costs, version):
     hour = snapshot.get('hourly') or {}
     live = snapshot.get('live_snapshot') or {}
     if (not snapshot.get('fresh') or not snapshot.get('plan') or not hour.get('entry')
+            or hour.get('forming')
             or not str(live.get('contract_code', '')).startswith('TMF')):
         return specs
     # A fresh quote cannot make an expired completed candle valid.
@@ -9157,6 +9386,68 @@ def render_index_entry_alert(snapshot, protection):
         st.caption('交易提醒：' + '；'.join(messages))
 
 
+def style_index_recent_trades(rows):
+    """Build and color-code the 最近五筆模型交易 table (red up/profit, green down/loss)."""
+    type_names = {'短波5分K': '5分K', '日線／15分K': '15分K', '日線／60分K': '60分K'}
+    up_red = 'color: #ff7373; font-weight: 600'
+    down_green = 'color: #55d6a8; font-weight: 600'
+    warn_amber = 'color: #fbbf24; font-weight: 600'
+    active_cyan = 'color: #67e8f9; font-weight: 600'
+    neutral = 'color: #dbeafe'
+    records = []
+    style_rows = []
+    for row in rows:
+        direction_text = str(row.get('方向') or '')
+        dir_sign = 1 if '多' in direction_text else (-1 if '空' in direction_text else 0)
+        pnl = _safe_number(row.get('模擬損益'))
+        entry_p = _safe_number(row.get('模擬進場價'))
+        exit_p = _safe_number(row.get('模擬出場價'))
+        if pnl is not None:
+            pnl_sign = 1 if pnl > 0 else (-1 if pnl < 0 else 0)
+        elif entry_p is not None and exit_p is not None and dir_sign != 0:
+            diff = dir_sign * (exit_p - entry_p)
+            pnl_sign = 1 if diff > 0 else (-1 if diff < 0 else 0)
+        else:
+            pnl_sign = None
+        status_text = str(row.get('出場原因') or row.get('狀態') or '')
+        has_gap = bool(row.get('資料缺口'))
+        records.append({
+            '類型': type_names.get(row.get('計畫類型'), row.get('計畫類型')),
+            '計畫': (row.get('原始計畫ID') or '')[:10], '方向': row['方向'],
+            '進場時間': _model_time_text(row.get('進場時間')),
+            '出場時間': (_model_time_text(row.get('結案時間')) or '—') if row.get('模擬出場價') is not None else '—',
+            '模擬進場': row.get('模擬進場價'),
+            '模擬出場': row.get('模擬出場價'), '狀態': status_text,
+            '缺口': has_gap,
+        })
+        dir_style = up_red if dir_sign > 0 else (down_green if dir_sign < 0 else neutral)
+        if row.get('模擬出場價') is not None and pnl_sign is not None:
+            exit_style = up_red if pnl_sign > 0 else (down_green if pnl_sign < 0 else neutral)
+        else:
+            exit_style = neutral
+        if pnl_sign is not None:
+            status_style = up_red if pnl_sign > 0 else (down_green if pnl_sign < 0 else neutral)
+        elif any(word in status_text for word in ('不足', '中斷', '失效', '取消')):
+            status_style = warn_amber
+        elif any(word in status_text for word in ('停利', '獲利', '保利')):
+            status_style = up_red
+        elif any(word in status_text for word in ('停損', '虧損', '突破失敗', 'EMA5')):
+            status_style = down_green
+        elif any(word in status_text for word in ('持倉', '等待')):
+            status_style = active_cyan
+        else:
+            status_style = neutral
+        style_rows.append({
+            '類型': neutral, '計畫': neutral, '方向': dir_style,
+            '進場時間': neutral, '出場時間': neutral, '模擬進場': neutral,
+            '模擬出場': exit_style, '狀態': status_style,
+            '缺口': warn_amber if has_gap else neutral,
+        })
+    frame = pd.DataFrame(records)
+    styles_df = pd.DataFrame(style_rows, index=frame.index, columns=frame.columns)
+    return frame.style.apply(lambda _df: styles_df, axis=None)
+
+
 def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None, record_enabled=False):
     """Render the latest snapshot; only the option page keeps its existing foreground flow."""
     api = st.session_state.get('sj_api')
@@ -9212,17 +9503,8 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
                                      'rows': recent_tracker.index_recent_trades(model_keys, recent_day, 5)}
                     st.session_state['_index_recent_panel'] = recent_cached
                 if recent_cached['rows']:
-                    type_names = {'短波5分K': '5分K', '日線／15分K': '15分K', '日線／60分K': '60分K'}
                     with st.expander('最近五筆模型交易'):
-                        st.dataframe(pd.DataFrame([{
-                            '類型': type_names.get(row.get('計畫類型'), row.get('計畫類型')),
-                            '計畫': (row.get('原始計畫ID') or '')[:10], '方向': row['方向'],
-                            '進場時間': _model_time_text(row.get('進場時間')),
-                            '出場時間': (_model_time_text(row.get('結案時間')) or '—') if row.get('模擬出場價') is not None else '—',
-                            '模擬進場': row.get('模擬進場價'),
-                            '模擬出場': row.get('模擬出場價'), '狀態': row.get('出場原因') or row['狀態'],
-                            '缺口': bool(row.get('資料缺口')),
-                        } for row in recent_cached['rows']]), hide_index=True, width='stretch')
+                        st.dataframe(style_index_recent_trades(recent_cached['rows']), hide_index=True, width='stretch')
         if snapshot.get('policy_error'):
             st.warning(snapshot['policy_error'])
         lifecycle = snapshot.get('short_wave_lifecycle')
