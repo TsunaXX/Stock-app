@@ -1,5 +1,15 @@
 # Stock-app 專案狀態
 
+## 2026-12-28 Google OIDC 登入牆（`st.login()` 白名單）
+
+- 功能程式基準 `f3363f2`，基準 `main` `f8988a5`（含 PR #206）；功能分支 `feat/google-oidc-login-gate`。未更動策略邏輯、`index_policy.json`、`google_apps_script.gs`、Google Sheet 結構或任何歷史交易資料；不包含任何金鑰或個人 Email。
+- **變更內容（`app.py`、`requirements.txt`、`tests/test_google_oidc_login.py`）**：
+  - `requirements.txt` 將 `streamlit==1.61.1` 改為 `streamlit[auth]==1.61.1`（安裝 `Authlib` 與 `httpx` 以支援 `st.login()`）。
+  - `get_app_secret` 新增 `allowed_user_emails`／`ALLOWED_USER_EMAILS` 別名。
+  - 新增 `_parse_allowed_user_emails`、`_has_oidc_auth_config`、`_read_oidc_claim` 與 `enforce_google_login()`，並於 `st.title` 之後、所有快取載入／Google Sheet 還原／`restore_shioaji_login()`／側邊欄之前執行：未設定 `[auth]` 與 `allowed_user_emails` 時維持相容（不擋本機開發／CI）；若僅設定其一則 fail-closed 阻擋；兩者皆設定後，僅放行已登入、`email_verified` 不為 `False` 且位於白名單內的 Google 帳號。側邊欄於啟用 OIDC 時顯示登入帳號與「登出系統」按鈕（`st.logout`）。
+  - 維持 Streamlit Sharing 殼層可由排程載入登入頁而不進入休眠，且未登入前不會觸發永豐 API 自動登入或載入任何資料。
+- 驗證：`python3 -m py_compile app.py tests/test_google_oidc_login.py`、`ruff check app.py tests/test_google_oidc_login.py --select=E9,F63,F7,F82` 及純 Python 直接行為驗證通過（本機未安裝 `pytest`／`pandas`，完整測試交由 PR GitHub Actions CI）。正式環境部署、Google Cloud OAuth Client 建立與 Streamlit Secrets（`[auth]` + `allowed_user_emails`）設定待使用者完成後驗收。
+
 ## 2026-12-28 最近五筆模型交易上色與 60 分 K 盤中先行判讀
 
 - 基準 `main` `78436ee`（含 PR #205）；功能分支 `feat/index-recent-colors-and-forming-60m`。未更動 `index_policy.json`（維持 `IG7-bb7c16f9`）、`completed_index_hour_bars`、`google_apps_script.gs`、Google Sheet 結構／歷史交易資料，亦不變動既有的模擬進出場與共振規則。
