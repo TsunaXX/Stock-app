@@ -292,3 +292,26 @@ def test_ui_refresh_button_next_to_interval_and_hides_unissued_short_protection(
     assert '股票當沖｜攤平與加碼模擬 A1' not in tracking_body
     assert '股期與指數｜攤平與加碼模擬 A2' in tracking_body
 
+
+def test_merge_taiex_history_appends_newer_shioaji_bars():
+    import pandas as pd
+    ns = load_app_symbols('merge_taiex_history_with_shioaji')
+    twse = pd.DataFrame(
+        [{'Open': 39904.0, 'High': 41208.0, 'Low': 39904.0, 'Close': 41119.55, 'Volume': float('nan')}],
+        index=pd.to_datetime(['2026-11-30']),
+    )
+    shioaji = pd.DataFrame(
+        [
+            {'Open': 39900.0, 'High': 41200.0, 'Low': 39900.0, 'Close': 41110.0, 'Volume': 100.0},
+            {'Open': 37965.7, 'High': 38220.8, 'Low': 37208.3, 'Close': 37870.34, 'Volume': 200.0},
+        ],
+        index=pd.to_datetime(['2026-11-30', '2026-12-28']),
+    )
+    merged = ns['merge_taiex_history_with_shioaji'](twse, shioaji)
+    assert list(merged.index) == list(pd.to_datetime(['2026-11-30', '2026-12-28']))
+    # Official TWSE OHLC preserved for shared date; newer Shioaji bar appended.
+    assert merged.loc[pd.Timestamp('2026-11-30'), 'Close'] == pytest.approx(41119.55)
+    assert merged.loc[pd.Timestamp('2026-11-30'), 'Volume'] == pytest.approx(100.0)
+    assert merged.loc[pd.Timestamp('2026-12-28'), 'Close'] == pytest.approx(37870.34)
+
+
