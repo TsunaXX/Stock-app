@@ -23,6 +23,15 @@
   - **手動還原與狀態顯示**：`render_stock_strategy_controls`（設定 `gsheet_api_url` 時）顯示策略日／來源／同步狀態，並提供「☁️ 從 Google Sheet 還原」與「☁️ 立即同步至 Google Sheet」。
 - 測試：`tests/test_stock_date_restore.py`。未更動 `google_apps_script.gs`、Google Sheet 結構或歷史交易資料；部署後須執行一次「📥 官方週轉率排行＋執行分析」（或「📊 重抓日 K 並計算策略指標」＋「☁️ 立即同步至 Google Sheet」）覆寫雲端 `2026/12/22` 快照。
 
+### 補充更新：最近五筆模型交易上色與 60 分 K 進行中先行判讀（2026-12-28）
+
+- **`style_index_recent_trades`（`app.py`）**：取代原本內聯 DataFrame，保留 9 欄順序並依台股慣例上色：`方向`（偏多紅 `#ff7373`／偏空綠 `#55d6a8`）、`模擬出場` 與 `狀態`（優先依 `模擬損益`，其次依方向與出場價差；無已實現損益時依狀態關鍵字：不足／中斷／失效／取消黃 `#fbbf24`、停利／獲利／保利紅、停損／虧損／突破失敗／EMA5 綠、持倉／等待青 `#67e8f9`）、`缺口`（`True` 黃 `#fbbf24`）。
+- **進行中 60 分 K 先行判讀（`app.py:build_index_hour_bars`／`calculate_forming_hourly_index_plan`／`calculate_hourly_index_plan`／`render_hourly_index_plan`）**：
+  - 保留 `completed_index_hour_bars` 與 `get_cached_index_minutes(..., '60min', ...)` 不變。新增 `build_index_hour_bars` 以支援盤中進行中 K 棒（含開盤首分鐘僅有 `live_price` 時建立 1 分鐘形成棒）並對已結束小時放寬至 `min_completed_minutes=30`；`forming=True` 時 ATR 僅取用完成棒（`data.iloc[:-1]`）避免窄幅開盤縮小停損。
+  - `calculate_operation_snapshot` 優先採用新鮮完成棒，其次為寬容完成棒，再其次為新鮮進行中棒；有完成棒時一併附上 `forming_preview` 供盤中參考。
+  - **模型與 IG1–IG7 隔離**：`index_timeframe_specs` 排除 `hour.get('forming')`，`short_wave_v4.context` 與 `index_policy.attach` 對 `forming=True` 皆視為未確認，確保模擬交易與短波共振維持完整 60 分 K 基準。
+- 測試：`tests/test_index_ig7.py`（`test_style_index_recent_trades_colors`、`test_forming_hourly_bars_and_plan_without_waiting_full_hour`）。
+
 ## 指數操作計畫 IG7 與介面精簡（2026-12-25）
 
 - `index_policy.json` 升版 `revision: 7`（`IG7-bb7c16f9`），所有新邏輯以 `revision >= 7` 隔離，保留 `IG1`–`IG6`／`SD2`–`SD7`／`FD2`、`google_apps_script.gs` 與 Google Sheet 結構。

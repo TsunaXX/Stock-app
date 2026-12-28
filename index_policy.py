@@ -91,7 +91,8 @@ def attach(specs, snapshot, settings):
     up = intraday.get('bullish_break') or intraday.get('is_up_bar')
     down = intraday.get('bearish_break') or intraday.get('is_down_bar')
     middle = ('偏多' if up else '偏空') if bool(up) != bool(down) else None
-    hourly = snapshot.get('hourly') or {}
+    raw_hourly = snapshot.get('hourly') or {}
+    hourly = {} if raw_hourly.get('forming') else raw_hourly
     for spec in specs:
         kind, direction = spec['計畫類型'], spec['方向']
         opposite = '偏空' if direction == '偏多' else '偏多'
