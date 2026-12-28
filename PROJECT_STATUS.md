@@ -8,7 +8,7 @@
   - `get_app_secret` 新增 `allowed_user_emails`／`ALLOWED_USER_EMAILS` 別名。
   - 新增 `_parse_allowed_user_emails`、`_has_oidc_auth_config`、`_read_oidc_claim` 與 `enforce_google_login()`，並於 `st.title` 之後、所有快取載入／Google Sheet 還原／`restore_shioaji_login()`／側邊欄之前執行：未設定 `[auth]` 與 `allowed_user_emails` 時維持相容（不擋本機開發／CI）；若僅設定其一則 fail-closed 阻擋；兩者皆設定後，僅放行已登入、`email_verified` 不為 `False` 且位於白名單內的 Google 帳號。側邊欄於啟用 OIDC 時顯示登入帳號與「登出系統」按鈕（`st.logout`）。
   - 維持 Streamlit Sharing 殼層可由排程載入登入頁而不進入休眠，且未登入前不會觸發永豐 API 自動登入或載入任何資料。
-- 驗證：`python3 -m py_compile app.py tests/test_google_oidc_login.py`、`ruff check app.py tests/test_google_oidc_login.py --select=E9,F63,F7,F82` 及純 Python 直接行為驗證通過（本機未安裝 `pytest`／`pandas`，完整測試交由 PR GitHub Actions CI）。正式環境部署、Google Cloud OAuth Client 建立與 Streamlit Secrets（`[auth]` + `allowed_user_emails`）設定待使用者完成後驗收。
+- 驗證：`python3 -m py_compile app.py tests/test_google_oidc_login.py` 與 `ruff check app.py tests/test_google_oidc_login.py --select=E9,F63,F7,F82` 通過。[PR #207](https://github.com/TsunaXX/Stock-app/pull/207) 於 2026-12-28 21:44:19（Asia/Taipei）合併至 `main` `65323be`；[CI](https://github.com/TsunaXX/Stock-app/actions/runs/52305988825) Python 3.12（`1224 passed in 493.77s`，job `8m49s`）、3.14（`1224 passed in 494.80s`，job `8m55s`）與 `mirror`（`6s`）全數通過。正式環境部署、Google Cloud OAuth Client 建立與 Streamlit Secrets（`[auth]` + `allowed_user_emails`）設定待使用者完成後驗收。
 
 ## 2026-12-28 最近五筆模型交易上色與 60 分 K 盤中先行判讀
 
