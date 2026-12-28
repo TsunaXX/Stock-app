@@ -44,6 +44,9 @@ def _make_st(secrets=None, user=None):
 
 
 def _load_gate(st_mock):
+    import os
+    import re
+
     ns = load_app_symbols(
         "get_app_secret",
         "_parse_allowed_user_emails",
@@ -51,6 +54,8 @@ def _load_gate(st_mock):
         "_read_oidc_claim",
         "enforce_google_login",
     )
+    ns["os"] = os
+    ns["re"] = re
     ns["st"] = st_mock
     return ns
 

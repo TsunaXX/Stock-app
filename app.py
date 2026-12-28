@@ -126,6 +126,7 @@ def get_app_secret(key, default=None):
         'sj_key': ('sj_key', 'SHIOAJI_API_KEY'),
         'sj_secret': ('sj_secret', 'SHIOAJI_SECRET_KEY'),
         'gsheet_api_url': ('gsheet_api_url', 'GSHEET_API_URL'),
+        'allowed_user_emails': ('allowed_user_emails', 'ALLOWED_USER_EMAILS'),
     }
     candidates = aliases.get(str(key), (str(key),))
     for candidate in candidates:
