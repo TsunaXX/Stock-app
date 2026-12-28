@@ -12792,6 +12792,85 @@ st.markdown("""
 
 st.title("⚡ 台股全盤戰略室 ⚡")
 
+
+def _parse_allowed_user_emails(raw):
+    """Normalize an allowlist from a TOML list or delimited string."""
+    if raw is None:
+        return frozenset()
+    if isinstance(raw, str):
+        items = re.split(r'[,;\s]+', raw)
+    else:
+        try:
+            items = list(raw)
+        except TypeError:
+            items = [raw]
+    return frozenset(
+        str(item).strip().lower()
+        for item in items
+        if item is not None and str(item).strip()
+    )
+
+
+def _has_oidc_auth_config():
+    """Return True when Streamlit [auth] OIDC secrets are configured."""
+    try:
+        auth_cfg = st.secrets.get('auth', None)
+    except Exception:
+        return False
+    return bool(auth_cfg)
+
+
+def _read_oidc_claim(user, key, default=None):
+    if user is None:
+        return default
+    getter = getattr(user, 'get', None)
+    if callable(getter):
+        try:
+            return getter(key, default)
+        except Exception:
+            pass
+    return getattr(user, key, default)
+
+
+def enforce_google_login():
+    """Gate app access with Streamlit native Google OIDC when configured.
+
+    Runs before loading caches, Google Sheet data, background workers, or
+    Shioaji auto-login so unauthenticated visitors never trigger side effects.
+    """
+    has_auth = _has_oidc_auth_config()
+    allowed_emails = _parse_allowed_user_emails(get_app_secret('allowed_user_emails'))
+    if not has_auth and not allowed_emails:
+        return False
+    if has_auth and not allowed_emails:
+        st.error("已啟用 Google 登入，但尚未設定 `allowed_user_emails` 白名單，已暫停存取。")
+        st.stop()
+        return False
+    if not has_auth and allowed_emails:
+        st.error("已設定 `allowed_user_emails`，但尚未設定 `[auth]` Google OIDC 憑證，已暫停存取。")
+        st.stop()
+        return False
+
+    user = getattr(st, 'user', None)
+    if not bool(getattr(user, 'is_logged_in', False)):
+        st.subheader("🔒 私人系統")
+        st.info("此系統僅供授權的 Google 帳號使用，請先登入。")
+        st.button("使用 Google 帳號登入", on_click=st.login, type="primary")
+        st.stop()
+        return False
+
+    email = str(_read_oidc_claim(user, 'email', '') or '').strip().lower()
+    email_verified = _read_oidc_claim(user, 'email_verified', True)
+    if not email or email_verified is False or email not in allowed_emails:
+        st.warning("此 Google 帳號無權存取本系統。")
+        st.button("登出並切換帳號", on_click=st.logout)
+        st.stop()
+        return False
+    return True
+
+
+_google_auth_enabled = enforce_google_login()
+
 CONFIG_FILE = "config.json"
 
 # 舊版總快取僅保留作為一次性相容來源，不再作為正常存檔位置。
@@ -17089,6 +17168,12 @@ def search_code_online(query):
     return None
 
 with st.sidebar:
+    if _google_auth_enabled:
+        _oidc_email = str(_read_oidc_claim(getattr(st, 'user', None), 'email', '') or '').strip()
+        if _oidc_email:
+            st.caption(f"👤 已登入：{_oidc_email}")
+        st.button("登出系統", key="btn_logout_app_oidc", on_click=st.logout, width='stretch')
+        st.markdown("---")
     st.header("🔑 永豐證券 API 登入")
     render_shioaji_recovery()
     if sj is None:
