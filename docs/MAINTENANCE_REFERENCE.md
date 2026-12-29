@@ -1,5 +1,17 @@
 # 股期戰略室維護參考
 
+## 全局提醒音效與進場提示音強化（2026-12-29）
+
+- **全局開關移至側邊欄（`app.py`）**：將 `🔔 提醒音效`（`alert_sound_enabled`，預設開啟，同步本機 `CONFIG_FILE` 與共用 `display_settings['alert_settings']`）由 `if active_plan:` 移至 `with st.sidebar:` 之「🔔 全局提醒」區塊，全分頁共用單一設定並於所有 `@st.fragment` 前完成初始化。
+- **進場音效分級與優先權（`_alert_sound_data_uri`、`queue_alert_sound`、`flush_alert_sound`）**：
+  - 新增 `fill` 專屬三音上升提示音（`C6→E6→G6`，振幅 `0.50`、播放音量 `0.85`），與 `entry`（可進場／條件觸發）、`exit`（出場／取消／失效）、`warning`（接近／動能偏弱）區隔（其餘音量 `0.6`）。
+  - `queue_alert_sound` 加入優先序（`fill: 3 > entry/exit: 2 > warning: 1`），避免同輪先入列的實際進場音效被較低優先序提示覆蓋。
+- **三區全面覆蓋**：
+  - **股期戰略室**：`apply_model_protection` 區分新進場（`進場提醒：`／`🚨`／`fill`）與出場／取消（`exit`），`notify_signal_state_changes` 區分 `條件觸發`（`entry`）與 `接近進場`（`warning`）；補齊股票獨立／期貨獨立兩表呼叫 `flush_alert_sound()`。
+  - **指數操作計畫**：`render_short_wave_status`（`進場`）與 `render_index_entry_alert`（`已進場 ...（模擬）`）改播 `fill` 並標示 `進場提醒｜`／`🚨`。
+  - **選擇權操作計畫**：`render_operation_protection` 新增 `session_state` 狀態變化追蹤（首次載入不洗版，維持原 `st.caption`），新進 `模擬持倉` 播 `fill`、轉為 `已平倉`／`訊號失效` 播 `exit`；並於 `render_active_operation_plan` 結尾統一呼叫 `flush_alert_sound()`。
+- 測試：擴充純標準庫 `tests/test_alert_sound_and_recent_format.py`（涵蓋 `fill` WAV、優先序、音量區分、選擇權進出提醒與全局側邊欄接線）。
+
 ## 指數操作計畫最近五筆格式／點數差距與提醒音效（2026-12-29）
 
 - **最近五筆模型交易（`app.py:style_index_recent_trades`）**：`模擬進場` 與 `模擬出場` 改以 `_format_compact_number(value, 2)` 顯示（整數如 `38000.0` 顯示 `38,000`，移除小數點與多餘 0；未出場顯示 `—`）；於 `模擬出場` 後新增 `點數差距` 欄（依方向計算 `dir_sign * (exit - entry)`，獲利正值紅字 `+50`、虧損負值綠字 `-50`、平盤 `0`、未出場 `—`）。
