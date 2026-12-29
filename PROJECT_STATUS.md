@@ -12,7 +12,7 @@
   - **指數操作計畫**：`render_short_wave_status`（`進場`）與 `render_index_entry_alert`（`已進場 ...（模擬）`）改播 `fill` 並標示 `進場提醒｜`／`🚨`。
   - **選擇權操作計畫**：`render_operation_protection` 新增 `session_state` 狀態變化追蹤（首次載入不洗版，保留原 `st.caption`），新進 `模擬持倉` 播 `fill`、轉為 `已平倉`／`訊號失效` 播 `exit`；於 `render_active_operation_plan` 結尾統一呼叫 `flush_alert_sound()`。
 - **測試與文件**：擴充純標準庫 `tests/test_alert_sound_and_recent_format.py`（涵蓋 `fill` WAV、優先序、音量區分、選擇權進出提醒與側邊欄全局接線），同步更新 `docs/MAINTENANCE_REFERENCE.md`。
-- 驗證：`python3 -m py_compile`、`ruff check --select=E9,F63,F7,F82` 與 `pytest -q tests/test_alert_sound_and_recent_format.py tests/test_stock_signal_help.py`（`7 passed in 7.35s`）通過；待 PR CI 完整測試、合併及正式站實機瀏覽器驗收。
+- 驗證：`python3 -m py_compile`、`ruff check --select=E9,F63,F7,F82` 與 `pytest -q tests/test_alert_sound_and_recent_format.py tests/test_stock_signal_help.py`（`7 passed in 7.35s`）通過。[PR #210](https://github.com/TsunaXX/Stock-app/pull/210) 於 2026-12-29 19:38:41（Asia/Taipei）合併至 `main` `2eefe78`；[CI](https://github.com/TsunaXX/Stock-app/actions/runs/52511168813) Python 3.12（`1232 passed in 446.73s`，job `7m52s`）、3.14（`1232 passed in 431.36s`，job `7m52s`）與 `mirror`（`7s`）全數通過。正式站重新部署後側邊欄開關操作、三區進場提示音與 `<700px` 手機版實機瀏覽器播放待驗收。
 
 ## 2026-12-29 指數操作計畫最近五筆格式／點數差距與提醒音效
 
