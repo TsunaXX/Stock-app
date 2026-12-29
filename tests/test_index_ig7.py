@@ -316,7 +316,8 @@ def test_merge_taiex_history_appends_newer_shioaji_bars():
 
 
 def test_style_index_recent_trades_colors():
-    ns = load_app_symbols('style_index_recent_trades', '_safe_number', '_model_time_text')
+    ns = load_app_symbols('style_index_recent_trades', '_safe_number', '_model_time_text',
+                          '_format_compact_number', '_to_number')
     rows = [
         {'計畫類型': '短波5分K', '原始計畫ID': 'plan-win-long', '方向': '偏多',
          '進場時間': '2026-12-28T09:00:00+08:00', '結案時間': '2026-12-28T09:10:00+08:00',
@@ -330,18 +331,27 @@ def test_style_index_recent_trades_colors():
         {'計畫類型': '短波5分K', '原始計畫ID': 'plan-open-gap', '方向': '偏空',
          '進場時間': '2026-12-28T10:20:00+08:00', '模擬進場價': 37950.0,
          '狀態': '模擬持倉', '資料缺口': True},
+        {'計畫類型': '短波5分K', '原始計畫ID': 'plan-flat', '方向': '偏空',
+         '進場時間': '2026-12-28T10:30:00+08:00', '結案時間': '2026-12-28T10:35:00+08:00',
+         '模擬進場價': 38000.50, '模擬出場價': 38000.50, '狀態': '已平倉', '出場原因': '保利'},
     ]
     styled = ns['style_index_recent_trades'](rows)
     cols = list(styled.data.columns)
-    assert cols == ['類型', '計畫', '方向', '進場時間', '出場時間', '模擬進場', '模擬出場', '狀態', '缺口']
+    assert cols == ['類型', '計畫', '方向', '進場時間', '出場時間', '模擬進場', '模擬出場', '點數差距', '狀態', '缺口']
+    assert styled.data.loc[0, ['模擬進場', '模擬出場', '點數差距']].tolist() == ['38,000', '38,050', '+50']
+    assert styled.data.loc[1, ['模擬進場', '模擬出場', '點數差距']].tolist() == ['38,000', '37,940', '+60']
+    assert styled.data.loc[2, ['模擬進場', '模擬出場', '點數差距']].tolist() == ['38,000', '37,950', '-50']
+    assert styled.data.loc[3, ['模擬進場', '模擬出場', '點數差距']].tolist() == ['37,950', '—', '—']
+    assert styled.data.loc[4, ['模擬進場', '模擬出場', '點數差距']].tolist() == ['38,000.5', '38,000.5', '0']
     styled._compute()
     def cell_css(r, col_name):
         return '; '.join(f'{k}: {v}' for k, v in styled.ctx[(r, cols.index(col_name))])
     # Red for long/profit, green for short/loss, cyan for open holding, amber for gap.
-    assert '#ff7373' in cell_css(0, '方向') and '#ff7373' in cell_css(0, '模擬出場') and '#ff7373' in cell_css(0, '狀態')
-    assert '#55d6a8' in cell_css(1, '方向') and '#ff7373' in cell_css(1, '模擬出場') and '#ff7373' in cell_css(1, '狀態')
-    assert '#ff7373' in cell_css(2, '方向') and '#55d6a8' in cell_css(2, '模擬出場') and '#55d6a8' in cell_css(2, '狀態')
-    assert '#55d6a8' in cell_css(3, '方向') and '#67e8f9' in cell_css(3, '狀態') and '#fbbf24' in cell_css(3, '缺口')
+    assert '#ff7373' in cell_css(0, '方向') and '#ff7373' in cell_css(0, '模擬出場') and '#ff7373' in cell_css(0, '點數差距') and '#ff7373' in cell_css(0, '狀態')
+    assert '#55d6a8' in cell_css(1, '方向') and '#ff7373' in cell_css(1, '模擬出場') and '#ff7373' in cell_css(1, '點數差距') and '#ff7373' in cell_css(1, '狀態')
+    assert '#ff7373' in cell_css(2, '方向') and '#55d6a8' in cell_css(2, '模擬出場') and '#55d6a8' in cell_css(2, '點數差距') and '#55d6a8' in cell_css(2, '狀態')
+    assert '#55d6a8' in cell_css(3, '方向') and '#dbeafe' in cell_css(3, '點數差距') and '#67e8f9' in cell_css(3, '狀態') and '#fbbf24' in cell_css(3, '缺口')
+    assert '#dbeafe' in cell_css(4, '點數差距')
     assert '#fbbf24' not in cell_css(0, '缺口')
 
 

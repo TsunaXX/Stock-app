@@ -1,5 +1,13 @@
 # 股期戰略室維護參考
 
+## 指數操作計畫最近五筆格式／點數差距與提醒音效（2026-12-29）
+
+- **最近五筆模型交易（`app.py:style_index_recent_trades`）**：`模擬進場` 與 `模擬出場` 改以 `_format_compact_number(value, 2)` 顯示（整數如 `38000.0` 顯示 `38,000`，移除小數點與多餘 0；未出場顯示 `—`）；於 `模擬出場` 後新增 `點數差距` 欄（依方向計算 `dir_sign * (exit - entry)`，獲利正值紅字 `+50`、虧損負值綠字 `-50`、平盤 `0`、未出場 `—`）。
+- **提醒音效（`app.py`）**：新增純標準庫 WAV 提示音產生與快取（`_alert_sound_data_uri`：`entry`／`exit`／`warning` 三種柔和短音）、`queue_alert_sound`（同輪多次提醒僅播最後一筆）與 `flush_alert_sound`（零高度 `<audio autoplay playsinline>`，不推擠卡片排版）。
+  - 開關 `🔔 提醒音效`（`alert_sound_enabled`）預設開啟，與 `記錄新交易` 並排置於操作計畫上方，異動時同步寫入本機 `CONFIG_FILE` 與共用 `display_settings['alert_settings']['values']['sound_enabled']`（支援跨裝置 Google Sheet 合併，無須改動 `google_apps_script.gs` 或試算表結構）。
+  - 既有隔離測試函式呼叫點皆以 `globals().get(...)` 安全防護，涵蓋 `render_short_wave_status`、`render_index_entry_alert`、`notify_signal_state_changes` 與 `apply_model_protection`。
+- 測試：`tests/test_index_ig7.py`（擴充 `test_style_index_recent_trades_colors`）與純標準庫 `tests/test_alert_sound_and_recent_format.py`。
+
 ## 股票平倉後重入進場異常修復（2026-12-29）
 
 - **`ModelTracker.reenter()` 批次橋接（`model_tracking.py`）**：`entry_permissions` 原已保存前一次刷新之 `候選已重估`、`候選計畫`、`市場環境`，但 `reenter()` 的 `permit_bridge` 漏複製此三欄且 `fresh` 區塊與 `seed` 快照改讀 `quote` 而非 `sample`，導致 5 秒批次中除最後一筆 `ticks[-1]` 外皆因 `closed_time < evaluated <= ts` 為假而跳過。已修正為完整橋接並一律讀取 `sample`（`sample.get(field) is not None` 才覆寫 `seed`）。
