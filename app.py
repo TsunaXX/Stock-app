@@ -9139,6 +9139,115 @@ def index_operation_snapshot(seed_data, seconds, *, is_visible=True):
     return snapshot
 
 
+_ALERT_SOUND_URIS = {}
+
+
+def _alert_sound_data_uri(kind='entry'):
+    """Generate and cache a tiny WAV notification chime as a base64 data URI."""
+    key = kind if kind in ('entry', 'exit', 'warning') else 'entry'
+    if key in _ALERT_SOUND_URIS:
+        return _ALERT_SOUND_URIS[key]
+    import base64
+    import struct
+    import wave
+
+    sample_rate = 22050
+    patterns = {
+        'entry': ((880.0, 0.14, 0.0), (1318.5, 0.22, 0.03)),
+        'exit': ((784.0, 0.13, 0.0), (587.3, 0.20, 0.03)),
+        'warning': ((659.3, 0.10, 0.0), (659.3, 0.10, 0.05)),
+    }
+    frames = bytearray()
+    for freq, duration, gap in patterns[key]:
+        if gap > 0:
+            frames.extend(b'\x00\x00' * int(sample_rate * gap))
+        count = int(sample_rate * duration)
+        fade = max(1, int(sample_rate * 0.015))
+        for i in range(count):
+            env = min(1.0, i / fade, (count - 1 - i) / fade)
+            sample = int(32767 * 0.35 * env * math.sin(2.0 * math.pi * freq * i / sample_rate))
+            frames.extend(struct.pack('<h', sample))
+    buf = io.BytesIO()
+    with wave.open(buf, 'wb') as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(sample_rate)
+        wav_file.writeframes(bytes(frames))
+    uri = 'data:audio/wav;base64,' + base64.b64encode(buf.getvalue()).decode('ascii')
+    _ALERT_SOUND_URIS[key] = uri
+    return uri
+
+
+def get_alert_sound_enabled():
+    """Return the persisted alert sound preference (default True)."""
+    state = getattr(st, 'session_state', None)
+    if state is not None and 'alert_sound_enabled' in state:
+        return bool(state['alert_sound_enabled'])
+    getter = globals().get('get_stock_display_settings')
+    if callable(getter):
+        saved = (getter() or {}).get('alert_settings', {}).get('values', {})
+        if isinstance(saved, dict) and 'sound_enabled' in saved:
+            return bool(saved['sound_enabled'])
+    cfg_loader = globals().get('load_config')
+    if callable(cfg_loader):
+        config = cfg_loader()
+        if isinstance(config, dict) and 'alert_sound_enabled' in config:
+            return bool(config['alert_sound_enabled'])
+    return True
+
+
+def persist_alert_sound_enabled(enabled):
+    """Persist alert sound preference locally and queue existing cloud sync."""
+    enabled = bool(enabled)
+    try:
+        with _RUNTIME_FILE_LOCK:
+            saved = load_config()
+            saved['alert_sound_enabled'] = enabled
+            _write_json_atomic(CONFIG_FILE, saved)
+    except (OSError, TypeError, ValueError) as exc:
+        logger.warning('提醒音效設定寫入本機設定檔失敗：%s', type(exc).__name__)
+    return persist_shared_display_setting(
+        'alert_settings', {'sound_enabled': enabled}, updated_keys=['sound_enabled'],
+    )
+
+
+def queue_alert_sound(kind='entry'):
+    """Queue at most one chime for the current Streamlit rerun when sound is enabled."""
+    if not get_alert_sound_enabled():
+        return False
+    state = getattr(st, 'session_state', None)
+    if state is None:
+        return False
+    seq = int(state.get('_alert_sound_seq', 0)) + 1
+    state['_alert_sound_seq'] = seq
+    state['_pending_alert_sound'] = (seq, kind if kind in ('entry', 'exit', 'warning') else 'entry')
+    return True
+
+
+def flush_alert_sound():
+    """Emit a zero-height autoplay audio element if a sound alert is queued."""
+    state = getattr(st, 'session_state', None)
+    if state is None:
+        return False
+    pending = state.pop('_pending_alert_sound', None)
+    if not pending or not get_alert_sound_enabled():
+        return False
+    token, kind = pending
+    data_uri = _alert_sound_data_uri(kind)
+    try:
+        import streamlit.components.v1 as components
+        components.html(
+            f'<audio autoplay playsinline src="{data_uri}"></audio>'
+            '<script>(function(){var a=document.querySelector("audio");'
+            'if(a){a.volume=0.6;var p=a.play();if(p&&p.catch)p.catch(function(){});}})();</script>'
+            f'<!-- {token} -->',
+            height=0,
+        )
+        return True
+    except Exception:
+        return False
+
+
 def render_short_wave_status(summary, snapshot, current):
     """Use persisted plan conditions and transitions. The preview never generates an alert."""
     permission = snapshot.get('short_wave_permission') or ''
@@ -9176,6 +9285,8 @@ def render_short_wave_status(summary, snapshot, current):
                                       and not entry_quality_reason(row, snapshot['live_price'])):
                     color = 'red' if row['方向'] == '偏多' else 'green'
                     st.toast(f':{color}[{message}]', icon='🔔')
+                    if callable(_sound := globals().get('queue_alert_sound')):
+                        _sound('entry' if event in ('提醒', '進場') else 'exit')
     while len(notices) > 128:
         notices.pop(next(iter(notices)))
     notice = ''
@@ -9218,6 +9329,8 @@ def render_short_wave_status(summary, snapshot, current):
                 notices[key] = True
                 color = 'red' if side == '多' else 'green'
                 st.toast(f':{color}[微台5分{side}｜{warning}]', icon='🎯' if warning.startswith('接近') else '⚠️')
+                if callable(_sound := globals().get('queue_alert_sound')):
+                    _sound('warning')
         if current.get('模擬進場價') is not None and current.get('狀態') != '已平倉':
             state = '模型已記錄進場'
             if current.get('資料缺口'):
@@ -9359,6 +9472,8 @@ def render_index_entry_alert(snapshot, protection):
             if now - last >= 20 and (old.get('identity') != identity or not old.get('ready')):
                 color = 'red' if direction == '偏多' else 'green'
                 st.toast(f':{color}[{message}]', icon='🔔')
+                if callable(_sound := globals().get('queue_alert_sound')):
+                    _sound('entry')
                 last = now
         current[kind] = {'identity': identity, 'ready': ready, 'notified': last}
     for kind, old in previous.items():
@@ -9383,6 +9498,8 @@ def render_index_entry_alert(snapshot, protection):
             confirmed[kind] = trade_id
             color = 'red' if row.get('方向') == '偏多' else 'green'
             st.toast(f':{color}[{message}]', icon='🔔')
+            if callable(_sound := globals().get('queue_alert_sound')):
+                _sound('entry')
     if messages:
         st.caption('交易提醒：' + '；'.join(messages))
 
@@ -9412,13 +9529,27 @@ def style_index_recent_trades(rows):
             pnl_sign = None
         status_text = str(row.get('出場原因') or row.get('狀態') or '')
         has_gap = bool(row.get('資料缺口'))
+        entry_text = _format_compact_number(entry_p, 2) if entry_p is not None else '—'
+        exit_text = _format_compact_number(exit_p, 2) if exit_p is not None else '—'
+        if entry_p is not None and exit_p is not None and dir_sign != 0:
+            points_diff = dir_sign * (exit_p - entry_p)
+            if abs(points_diff) < 1e-9:
+                points_diff = 0
+                points_diff_text = '0'
+                diff_style = neutral
+            else:
+                points_diff_text = _format_compact_number(points_diff, 2, signed=True)
+                diff_style = up_red if points_diff > 0 else down_green
+        else:
+            points_diff_text = '—'
+            diff_style = neutral
         records.append({
             '類型': type_names.get(row.get('計畫類型'), row.get('計畫類型')),
             '計畫': (row.get('原始計畫ID') or '')[:10], '方向': row['方向'],
             '進場時間': _model_time_text(row.get('進場時間')),
             '出場時間': (_model_time_text(row.get('結案時間')) or '—') if row.get('模擬出場價') is not None else '—',
-            '模擬進場': row.get('模擬進場價'),
-            '模擬出場': row.get('模擬出場價'), '狀態': status_text,
+            '模擬進場': entry_text,
+            '模擬出場': exit_text, '點數差距': points_diff_text, '狀態': status_text,
             '缺口': has_gap,
         })
         dir_style = up_red if dir_sign > 0 else (down_green if dir_sign < 0 else neutral)
@@ -9441,7 +9572,7 @@ def style_index_recent_trades(rows):
         style_rows.append({
             '類型': neutral, '計畫': neutral, '方向': dir_style,
             '進場時間': neutral, '出場時間': neutral, '模擬進場': neutral,
-            '模擬出場': exit_style, '狀態': status_style,
+            '模擬出場': exit_style, '點數差距': diff_style, '狀態': status_style,
             '缺口': warn_amber if has_gap else neutral,
         })
     frame = pd.DataFrame(records)
@@ -9869,6 +10000,8 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
 
         render_hourly_index_plan(snapshot.get('hourly'), live_price, snapshot.get('fresh', False),
                                  plan['atr'], position_count, protection.get(model_keys[2]) if model_keys else None)
+        if callable(_flush_sound := globals().get('flush_alert_sound')):
+            _flush_sound()
 
     else:
         option_mode_choices = [
@@ -14518,6 +14651,8 @@ def notify_signal_state_changes(scope, current_states, enabled, names=None):
                 shown = '、'.join(str((names or {}).get(key, key)) for key in changed[:2])
                 suffix = f' 等{len(changed)}檔' if len(changed) > 2 else ''
                 st.toast(f'{title}｜{shown}{suffix}', icon='🔔')
+                if callable(_sound := globals().get('queue_alert_sound')):
+                    _sound('entry')
     st.session_state[state_key] = dict(current_states)
 
 def render_strategy_validation_room():
@@ -14964,14 +15099,18 @@ def normalize_stock_display_settings(value):
         'allow_warrant_search': bool(source.get('allow_warrant_search', False)),
         'show_3d_hilo': bool(source.get('show_3d_hilo', False)),
     }
-    for key in ('auto_update_settings', 'model_tracking_costs', 'independent_analysis', 'stock_closing_quotes'):
+    for key in ('auto_update_settings', 'model_tracking_costs', 'independent_analysis', 'stock_closing_quotes', 'alert_settings'):
         if key not in source:
             continue
         saved_group = source.get(key)
         saved_group = saved_group if isinstance(saved_group, dict) else {}
         values = saved_group.get('values')
         values = values if isinstance(values, dict) else {}
-        if key == 'auto_update_settings':
+        if key == 'alert_settings':
+            normalized = {}
+            if 'sound_enabled' in values:
+                normalized['sound_enabled'] = bool(values.get('sound_enabled', True))
+        elif key == 'auto_update_settings':
             normalized = {}
             for room, setting in values.items():
                 if not isinstance(setting, dict):
@@ -15061,7 +15200,7 @@ def merge_stock_preferences(remote, local):
     remote_settings = remote.get('display_settings') if isinstance(remote.get('display_settings'), dict) else {}
     local_settings = local.get('display_settings') if isinstance(local.get('display_settings'), dict) else {}
     settings = _newer_timestamped_state(remote_settings, local_settings)
-    for key in ('auto_update_settings', 'model_tracking_costs', 'independent_analysis', 'stock_closing_quotes'):
+    for key in ('auto_update_settings', 'model_tracking_costs', 'independent_analysis', 'stock_closing_quotes', 'alert_settings'):
         remote_group = remote_settings.get(key) if isinstance(remote_settings.get(key), dict) else {}
         local_group = local_settings.get(key) if isinstance(local_settings.get(key), dict) else {}
         remote_values = remote_group.get('values', {}) if isinstance(remote_group.get('values'), dict) else {}
@@ -25066,6 +25205,8 @@ def apply_model_protection(rows, stock, mode, room=None):
     if changes and st.session_state.get('stock_strategy_notify' if stock else 'futures_strategy_notify', True):
         suffix = f'（另 {len(changes)-3} 檔）' if len(changes) > 3 else ''
         st.toast('交易狀態：' + '；'.join(changes[:3]) + suffix, icon='🔔')
+        if callable(_sound := globals().get('queue_alert_sound')):
+            _sound('entry')
     if notes:
         st.caption('交易提醒：' + '；'.join(note for _, note in sorted(notes, reverse=True)[:3]), unsafe_allow_html=True)
 
@@ -27732,6 +27873,8 @@ def render_futures_strategy_room():
                 f"{row['期貨代碼']} {row['契約月份']}": f"{row['名稱']}（{row['期貨代碼']} {row['契約月份']}）{row.get('_提示摘要', '')}"
                 for _, row in display_rows.iterrows()
             })
+        if callable(_flush_sound := globals().get('flush_alert_sound')):
+            _flush_sound()
 
         if st.session_state.pop('_futures_manual_refresh', False):
             refresh_futures_live_data()
@@ -29872,6 +30015,8 @@ if tab1.open and stock_strategy_tab.open:
                     notify_signal_state_changes('stocks', {
                         str(r['代號']): str(r.get('_提示狀態', r.get('訊號狀態', ''))) for _, r in table_display.iterrows()
                     }, stock_notify, {str(r['代號']): f"{r['名稱']}（{r['代號']}）{r.get('_提示摘要', '')}" for _, r in table_display.iterrows()})
+                if callable(_flush_sound := globals().get('flush_alert_sound')):
+                    _flush_sound()
                 styled_df = table_display[input_cols].style.apply(
                     style_tab1_df, axis=1, source_frame=table_display.copy(),
                 )
@@ -31799,8 +31944,16 @@ with tab_fibo:
         record_key = 'option_model_record' if option_page else 'index_model_record'
         with page:
             st.subheader(source)
-            record_enabled = st.toggle('記錄新交易', value=st.session_state.get(record_key + '_saved', False),
-                key=record_key, help='開啟後記錄本頁新計畫。切換分頁或關閉此開關後，已進場部位仍由背景追蹤，需保持連線。')
+            def save_alert_sound_setting():
+                persist_alert_sound_enabled(bool(st.session_state.get('alert_sound_enabled', True)))
+
+            if 'alert_sound_enabled' not in st.session_state:
+                st.session_state['alert_sound_enabled'] = get_alert_sound_enabled()
+            with st.container(horizontal=True, vertical_alignment='center', gap='medium'):
+                record_enabled = st.toggle('記錄新交易', value=st.session_state.get(record_key + '_saved', False),
+                    key=record_key, help='開啟後記錄本頁新計畫。切換分頁或關閉此開關後，已進場部位仍由背景追蹤，需保持連線。')
+                st.toggle('🔔 提醒音效', key='alert_sound_enabled', on_change=save_alert_sound_setting,
+                    help='可進場、模擬進出場或訊號狀態變更時播放提示音效。預設開啟並自動記憶；瀏覽器需先點擊頁面一次以允許播放音效。')
         st.session_state[record_key + '_saved'] = record_enabled
     previous_source = st.session_state.get('_operation_record_source')
     next_source = source if record_enabled else None
