@@ -1,5 +1,14 @@
 # Stock-app 專案狀態
 
+## 2026-12-29 股票平倉後重入進場異常修復（批次橋接與靜盤量連續性）
+
+- 基準 `main` `59ad4c9`；功能分支 `fix/stock-reentry-bridge-and-quiet-gap`。未更動 `google_apps_script.gs`、Google Sheet 結構或歷史交易資料，亦未放寬既有 SD7（`stock_day.retry_reason` 失敗後等量價重啟）或資料缺口防護。
+- **盤中根因（`6588` 東典光電 2026-12-29 實盤 `model_patch:20261229`）**：當日 09:52 已模擬進場 89.1 並於 09:54 `假突破快砍` 平倉，後續同日新計畫（進 90.6）須經 `ModelTracker.reenter()` 放行，但該筆持續卡在 `重入等待原因: 等待平倉後原策略與即時盤面重新驗證`。
+- **變更內容（`model_tracking.py`、`tests/test_fresh_reentry.py`）**：
+  - `ModelTracker.reenter()`：`permit_bridge` 補齊橋接 `候選已重估`、`候選計畫`、`市場環境`，且 `fresh` 判斷、SD7／FD2 重試檢查與 `seed` 快照複製改讀 `sample`（並避免 `None` 覆寫候選快照），使 5 秒批次內先於最後一筆 `ticks[-1]` 觸價的成交也能依當時已生效的候選計畫觸發模擬進場。
+  - `ModelTracker.reenter()` 與 `merge_trades()`：股票重入補齊 `重入前次累計成交量` 與 `volume_delta == 0` 靜盤連續性判斷（比照 `advance()`），序號連續且零缺量時不再因間隔超過 30 秒誤判斷線；若有缺量（`volume_delta > 0`）仍嚴格阻擋。
+- 驗證（定向，未跑全套 pytest）：`py_compile`、`ruff check --select=E9,F63,F7,F82`、`tests/test_fresh_reentry.py`（`39 passed`，含批次橋接與靜盤量連續性回歸測試及 Apps Script 執行鏈驗證）與 `tests/test_stock_sd7_and_recovery.py` 全數通過。
+
 ## 2026-12-28 Google OIDC 登入牆（`st.login()` 白名單）
 
 - 功能程式基準 `f3363f2`，基準 `main` `f8988a5`（含 PR #206）；功能分支 `feat/google-oidc-login-gate`。未更動策略邏輯、`index_policy.json`、`google_apps_script.gs`、Google Sheet 結構或任何歷史交易資料；不包含任何金鑰或個人 Email。

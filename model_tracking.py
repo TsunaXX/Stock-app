@@ -260,7 +260,7 @@ def merge_trades(remote, local):
                 break
         if row.get('識別版本') == 2 and old:
             row['同步確認'] = bool(old.get('同步確認') or incoming.get('同步確認'))
-            for key in ('重入解除', '重入來源時間', '重入最後序號', '重入串流識別', '重入等待原因',
+            for key in ('重入解除', '重入來源時間', '重入最後序號', '重入串流識別', '重入前次累計成交量', '重入等待原因',
                         '新計畫解除', '新計畫來源時間', '新計畫最後序號', '新計畫串流識別', '新訊號觸發狀態'):
                 candidates = [item for item in (old, incoming) if key in item]
                 if candidates:
@@ -2575,6 +2575,8 @@ class ModelTracker:
                 cursor_time = stamp(row.get('重入來源時間') or row['結案時間'])
                 cursor_seq = row.get('重入最後序號', row.get('最後序號'))
                 cursor_stream = row.get('重入串流識別', row.get('串流識別'))
+                cursor_total = number(row.get('重入前次累計成交量', row.get('前次累計成交量')))
+                gap_limit = max(30, float(quote.get('更新秒數', 5)) * 3)
                 cleared = row.get('重入解除')
                 for tick in quote.get('成交證據', []):
                     sample = {**quote, **tick}
@@ -2585,9 +2587,28 @@ class ModelTracker:
                     if stream == cursor_stream and seq is not None and cursor_seq is not None and seq <= cursor_seq:
                         continue
                     if permit_bridge and before <= ts < current:
-                        sample.update({field: permission.get(field) for field in ('進場品質許可', '進場品質方向', '進場品質時間', '進場型態識別', '指標快照', '進場型態版本')})
-                    continuous = (cursor_time is not None and 0 <= (ts - cursor_time).total_seconds() <= max(30, float(quote.get('更新秒數', 5)) * 3)
-                                  and stream == cursor_stream and seq is not None and cursor_seq is not None and seq == cursor_seq + 1)
+                        sample.update({field: permission.get(field) for field in (
+                            '進場品質許可', '進場品質方向', '進場品質時間', '進場型態識別', '指標快照', '進場型態版本',
+                            '候選已重估', '候選計畫', '市場環境')})
+                    sequential = bool(stream == cursor_stream and seq is not None and cursor_seq is not None and seq == cursor_seq + 1)
+                    volume_delta = None
+                    if row.get('市場') == '股票':
+                        previous_total = cursor_total
+                        cursor_total = None
+                        volumes = sample.get('股票成交量')
+                        if isinstance(volumes, (list, tuple)) and len(volumes) == 2:
+                            tick_volume, current_total = map(number, volumes)
+                            if tick_volume is not None and current_total is not None and 0 <= tick_volume <= current_total and current_total > 0:
+                                cursor_total = current_total
+                                if sequential and previous_total is not None and cursor_time is not None and cursor_time.date() == ts.date():
+                                    volume_delta = current_total - previous_total - tick_volume
+                    elapsed = (ts - cursor_time).total_seconds() if cursor_time is not None else None
+                    quiet_stock = bool(row.get('市場') == '股票' and sequential and volume_delta == 0
+                                       and cursor_time is not None and cursor_time.date() == ts.date()
+                                       and elapsed is not None and elapsed >= 0)
+                    continuous = bool(cursor_time is not None and sequential
+                                      and (volume_delta is None or volume_delta <= 0)
+                                      and (0 <= elapsed <= gap_limit or quiet_stock))
                     if not continuous or not sample.get('有效'):
                         row.pop('再入守價', None)
                         cleared = None
@@ -2597,8 +2618,14 @@ class ModelTracker:
                         if row['狀態'] == '已平倉':
                             self.store(db, row)
                             closed_time, cleared = stamp(row['結案時間']), None
+                            cursor_total = number(row.get('前次累計成交量'))
                         continue
                     row.update({'重入來源時間': ts.isoformat(), '重入最後序號': seq, '重入串流識別': stream})
+                    if row.get('市場') == '股票':
+                        if cursor_total is not None:
+                            row['重入前次累計成交量'] = cursor_total
+                        else:
+                            row.pop('重入前次累計成交量', None)
                     if sample.get('暫停記錄新交易'):
                         cleared = None
                         continue
@@ -2612,11 +2639,11 @@ class ModelTracker:
                         continue
                     direction = sample.get('進場品質方向') or sample.get('許可方向')
                     allowed = sample.get('進場許可', True) and sample.get('進場品質許可', True) and (not direction or direction == row['方向'])
-                    current_candidate = quote.get('候選計畫') if fresh else None
+                    current_candidate = sample.get('候選計畫') if fresh else None
                     if fresh:
-                        evaluated = stamp(quote.get('進場品質時間'))
+                        evaluated = stamp(sample.get('進場品質時間'))
                         candidate_time = stamp(current_candidate.get('來源時間')) if current_candidate else None
-                        ready = (quote.get('候選已重估') and current_candidate and evaluated is not None
+                        ready = (sample.get('候選已重估') and current_candidate and evaluated is not None
                                  and candidate_time == evaluated and closed_time < evaluated <= ts
                                  and plan_scope(current_candidate) == scope and current_candidate['方向'] == row['方向'])
                         if not ready:
@@ -2626,13 +2653,13 @@ class ModelTracker:
                         if active:
                             continue
                         if stock_day.enabled(row):
-                            reason = stock_day.retry_reason(row, current_candidate, quote.get('指標快照') or {},
+                            reason = stock_day.retry_reason(row, current_candidate, sample.get('指標快照') or {},
                                                             (evaluated - closed_time).total_seconds())
                             if reason:
                                 row['重入等待原因'] = reason
                                 continue
                         elif futures_day.enabled(row):
-                            reason = futures_day.retry_reason(row, current_candidate, quote.get('指標快照') or {},
+                            reason = futures_day.retry_reason(row, current_candidate, sample.get('指標快照') or {},
                                                               (evaluated - closed_time).total_seconds())
                             if reason:
                                 row['重入等待原因'] = reason
@@ -2682,8 +2709,8 @@ class ModelTracker:
                                      '進場次數': row['進場次數'] + 1, '交易日': quote['交易日'],
                                      '成本設定': quote.get('成本設定', seed['成本設定']), '重入解除證據': cleared})
                         for field in ('指標快照', '條件快照', '市場環境', '觸發條件'):
-                            if field in quote:
-                                seed[field] = quote[field]
+                            if sample.get(field) is not None:
+                                seed[field] = sample[field]
                         if guard:
                             seed['條件快照'] = sample.get('條件快照') or seed['條件快照']
                         if seed.get('失效重觸規則') == 'executable-reset-v1':
