@@ -1,5 +1,12 @@
 # 股期戰略室維護參考
 
+## 股票平倉後重入進場異常修復（2026-12-29）
+
+- **`ModelTracker.reenter()` 批次橋接（`model_tracking.py`）**：`entry_permissions` 原已保存前一次刷新之 `候選已重估`、`候選計畫`、`市場環境`，但 `reenter()` 的 `permit_bridge` 漏複製此三欄且 `fresh` 區塊與 `seed` 快照改讀 `quote` 而非 `sample`，導致 5 秒批次中除最後一筆 `ticks[-1]` 外皆因 `closed_time < evaluated <= ts` 為假而跳過。已修正為完整橋接並一律讀取 `sample`（`sample.get(field) is not None` 才覆寫 `seed`）。
+- **股票靜盤連續性（`model_tracking.py`、`merge_trades()`）**：比照 `advance()` 追蹤 `重入前次累計成交量`；當股票序號連續（`seq == cursor_seq + 1`）且同日 `volume_delta == 0`（零缺量）時，即使兩筆間隔超過 `gap_limit` 仍視為連續，但 `volume_delta > 0` 仍視為缺量並阻擋重入。
+- **保留規則**：`stock_day.retry_reason()`（SD7）於 `假突破快砍` 等失敗出場後仍維持 `>= 180 秒`、`entry > vwap`、`兩分突破` 與 `近5分量比 >= 1` 的重啟條件（未滿足時回報 `失敗後等量價重啟`）。
+- 測試：`tests/test_fresh_reentry.py` 新增 `test_fresh_reentry_triggers_on_bridged_intra_batch_tick` 與 `test_fresh_reentry_quiet_stock_gap_checks_cumulative_volume`。
+
 ## 股票訊號提醒提示精簡與過時說明清理（2026-12-26）
 
 - **`format_stock_signal_help` / `stock_signal_help`（`app.py`）**：將「上市／上櫃注意與處置名單更新」日期時間移至第一行，首次部分失敗時改顯示 `last_attempt`（格式維持台灣時間 `%Y/%m/%d %H:%M:%S`），並精簡為四段且完整保留 `補齊中`、`待新成交`、`缺資料`、`量弱`、`低分`、`待價` 六個關鍵字。未更動 `stock_history.py`、`stock_intraday_reference.py`、`app.py:30175`（獨立分析 `進出場預判` 問號）、期貨提示或 `market_risk_data` 抓取失敗警示。

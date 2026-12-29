@@ -239,3 +239,88 @@ def test_new_valid_stock_plan_is_not_prefixed_with_previous_stop():
     result=ns['build_guarded_stock_trade_plan']({'代號':'2330','_daytrade_data_time':'2026-11-02',
         '_daytrade_close':99},'多頭',True,{})
     assert result['valid'] and '失效' not in result['summary'] and '進 99' in result['summary']
+
+
+def test_fresh_reentry_triggers_on_bridged_intra_batch_tick(tmp_path):
+    first = seed('股票', '當沖', 進場價=89.1, 停損價=88.1, 目標價=91.5, 跳動點=0.1)
+    key = '股票|2330'
+    tracker = ModelTracker(tmp_path / 'bridge-reentry.sqlite', start=False)
+    tracker.process([first], {key: sample(first, 89.2, 0)})
+    tracker.process([], {key: sample(first, 88.0, 1)})
+    assert tracker.records()[0]['狀態'] == '已平倉'
+
+    # Refresh 1: revalidated candidate (進 90.6) is published while price is still 90.4.
+    candidate = seed('股票', '當沖', 進場價=90.6, 停損價=89.6, 目標價=93.0, 跳動點=0.1,
+                     指標快照={'VWAP': 90.0}, 市場環境='多方強勢')
+    tracker.process([candidate], {key: sample(candidate, 90.4, 2)})
+    assert len(tracker.records()) == 1
+
+    # Refresh 2 (5s batch): intermediate tick touches 90.6 while batch quote timestamp is tick3 (90.4).
+    t1 = quote(90.5, 3, 序號=4, 串流識別='desktop:0')
+    t2 = quote(90.6, 4, 序號=5, 串流識別='desktop:0')
+    t3 = quote(90.4, 5, 序號=6, 串流識別='desktop:0')
+    batch = {
+        **t3,
+        '成交證據': [t1, t2, t3],
+        '策略': candidate['策略'],
+        '策略版本': candidate['策略版本'],
+        '計畫來源': '股期戰略室',
+        '計畫類型': candidate['計畫類型'],
+        '進場品質許可': True,
+        '進場品質方向': candidate['方向'],
+        '進場品質時間': t3['來源時間'],
+        '候選已重估': True,
+        '再入規則': 'fresh-plan-v1',
+        '指標快照': {'VWAP': 90.2},
+        '市場環境': '多方震盪',
+        '候選計畫': {**candidate, '來源時間': t3['來源時間']},
+    }
+    tracker.process([candidate], {key: batch})
+    rows = sorted(tracker.records(), key=lambda r: r['進場次數'])
+    assert len(rows) == 2
+    child = rows[1]
+    assert child['狀態'] == '模擬持倉' and child['進場次數'] == 2
+    assert child['進場價'] == 90.6 and child['訊號價'] == 90.6
+    assert child['指標快照'] == {'VWAP': 90.0} and child['市場環境'] == '多方強勢'
+    validate_apps_script_execution_chain(rows)
+
+
+@pytest.mark.parametrize(('volumes', 'should_enter'), [
+    ((5, 1005), True),   # Quiet gap (> 30s) with zero missing volume -> continuous
+    ((5, 1020), False),  # Missing 15 shares between ticks -> must stay blocked
+])
+def test_fresh_reentry_quiet_stock_gap_checks_cumulative_volume(tmp_path, volumes, should_enter):
+    first = seed('股票', '當沖', 進場價=89.1, 停損價=88.1, 目標價=91.5, 跳動點=0.1)
+    key = '股票|2330'
+    tracker = ModelTracker(tmp_path / 'quiet-gap.sqlite', start=False)
+    t0 = quote(89.2, 0, 序號=1, 串流識別='desktop:0', 股票成交量=(10, 990))
+    tracker.process([first], {key: {**sample(first, 89.2, 0), **t0, '成交證據': [t0]}})
+    t1 = quote(88.0, 1, 序號=2, 串流識別='desktop:0', 股票成交量=(10, 1000))
+    tracker.process([], {key: {**sample(first, 88.0, 1), **t1, '成交證據': [t1]}})
+    old = tracker.records()[0]
+    assert old['狀態'] == '已平倉' and old['前次累計成交量'] == 1000
+
+    # Next sequential tick arrives 45s later (> 30s default gap limit) touching 90.6.
+    candidate = seed('股票', '當沖', 進場價=90.6, 停損價=89.6, 目標價=93.0, 跳動點=0.1)
+    t2 = quote(90.6, 46, 序號=3, 串流識別='desktop:0', 股票成交量=volumes)
+    latest = {
+        **t2,
+        '成交證據': [t2],
+        '策略': candidate['策略'],
+        '策略版本': candidate['策略版本'],
+        '計畫來源': '股期戰略室',
+        '計畫類型': candidate['計畫類型'],
+        '進場品質許可': True,
+        '進場品質方向': candidate['方向'],
+        '進場品質時間': t2['來源時間'],
+        '候選已重估': True,
+        '再入規則': 'fresh-plan-v1',
+        '候選計畫': {**candidate, '來源時間': t2['來源時間']},
+    }
+    tracker.process([candidate], {key: latest})
+    rows = sorted(tracker.records(), key=lambda r: r['進場次數'])
+    assert len(rows) == (2 if should_enter else 1)
+    if should_enter:
+        assert rows[1]['狀態'] == '模擬持倉' and rows[1]['進場價'] == 90.6
+        validate_apps_script_execution_chain(rows)
+
