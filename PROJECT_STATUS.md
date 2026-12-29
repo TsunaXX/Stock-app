@@ -10,7 +10,7 @@
   - 新增 `🔔 提醒音效` 開關（`alert_sound_enabled`，預設開啟），與 `記錄新交易` 並排置於操作計畫上方；異動時同步寫入本機 `CONFIG_FILE` 與共用 `display_settings['alert_settings']['values']['sound_enabled']`（支援跨裝置 Google Sheet 同步）。
   - 新增 `_alert_sound_data_uri`（純標準庫 WAV 快取：`entry`／`exit`／`warning`）、`queue_alert_sound`（同輪僅播最後一筆）與 `flush_alert_sound`（零高度 `<audio autoplay playsinline>`，不推擠卡片），安全接線至 `render_short_wave_status`、`render_index_entry_alert`、`notify_signal_state_changes` 與 `apply_model_protection`。
 - **測試與文件**：擴充 `tests/test_index_ig7.py`（`test_style_index_recent_trades_colors`），新增純標準庫 `tests/test_alert_sound_and_recent_format.py`，同步更新 `docs/MAINTENANCE_REFERENCE.md`。
-- 驗證：`python3 -m py_compile`、`ruff check --select=E9,F63,F7,F82` 與 `pytest -q tests/test_alert_sound_and_recent_format.py tests/test_stock_signal_help.py`（`6 passed`）通過；完整 `pytest` 交由 PR GitHub Actions CI。正式站重新部署後畫面與實機瀏覽器音效播放待驗收。
+- 驗證：`python3 -m py_compile`、`ruff check --select=E9,F63,F7,F82` 與 `pytest -q tests/test_alert_sound_and_recent_format.py tests/test_stock_signal_help.py`（`6 passed`）通過。[PR #209](https://github.com/TsunaXX/Stock-app/pull/209) 於 2026-12-29 19:02:25（Asia/Taipei）合併至 `main` `5a824da`；[CI](https://github.com/TsunaXX/Stock-app/actions/runs/52505082162) Python 3.12（`1231 passed in 488.93s`，job `8m42s`）、3.14（`1231 passed in 307.95s`，job `5m52s`）與 `mirror`（`5s`）全數通過。正式站重新部署後畫面與實機瀏覽器音效播放待驗收。
 
 ## 2026-12-29 股票平倉後重入進場異常修復（批次橋接與靜盤量連續性）
 
