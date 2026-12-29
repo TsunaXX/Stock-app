@@ -1,5 +1,19 @@
 # Stock-app 專案狀態
 
+## 2026-12-29 全局提醒音效與各計畫進場提示音強化
+
+- 功能程式基準 `ca9c5a4`，基準 `main` `fc40d3c`（PR #209 合併後狀態提交）；功能分支 `feat/global-alert-sound-entry-chimes`。未更動策略邏輯、`index_policy.json`（維持 `IG7-bb7c16f9`）、`google_apps_script.gs` 或 Google Sheet 結構／歷史交易資料，亦未變動任何 `inspect.getsource` 策略指紋函式。
+- **全局開關（`app.py`）**：將 `🔔 提醒音效`（`alert_sound_enabled`，預設開啟，同步寫入本機 `CONFIG_FILE` 與共用 `display_settings['alert_settings']`）由 `if active_plan:` 移至 `with st.sidebar:` 之「🔔 全局提醒」區塊，全分頁共用單一開關並於各 `@st.fragment` 之前完成初始化。
+- **明確進場提示音與優先序（`app.py`）**：
+  - `_alert_sound_data_uri` 新增 `fill` 專屬三音上升提示音（`C6→E6→G6`，合成振幅 `0.50`、播放音量 `0.85`），與 `entry`（可進場／條件觸發）、`exit`（出場／取消／失效）、`warning`（接近／動能偏弱，音量皆為 `0.6`）明確區分。
+  - `queue_alert_sound` 加入優先序（`fill: 3 > entry/exit: 2 > warning: 1`），避免同輪先入列的實際進場音效被後續較低優先序提示覆蓋。
+- **三區全覆蓋**：
+  - **股期戰略室**：`apply_model_protection` 區分新進場（`進場提醒：`／`🚨`／`fill`）與出場／取消（`exit`），`notify_signal_state_changes` 區分 `條件觸發`（`entry`）與 `接近進場`（`warning`）；補齊期貨獨立與股票獨立表呼叫 `flush_alert_sound()`。
+  - **指數操作計畫**：`render_short_wave_status`（`進場`）與 `render_index_entry_alert`（`已進場 ...（模擬）`）改播 `fill` 並標示 `進場提醒｜`／`🚨`。
+  - **選擇權操作計畫**：`render_operation_protection` 新增 `session_state` 狀態變化追蹤（首次載入不洗版，保留原 `st.caption`），新進 `模擬持倉` 播 `fill`、轉為 `已平倉`／`訊號失效` 播 `exit`；於 `render_active_operation_plan` 結尾統一呼叫 `flush_alert_sound()`。
+- **測試與文件**：擴充純標準庫 `tests/test_alert_sound_and_recent_format.py`（涵蓋 `fill` WAV、優先序、音量區分、選擇權進出提醒與側邊欄全局接線），同步更新 `docs/MAINTENANCE_REFERENCE.md`。
+- 驗證：`python3 -m py_compile`、`ruff check --select=E9,F63,F7,F82` 與 `pytest -q tests/test_alert_sound_and_recent_format.py tests/test_stock_signal_help.py`（`7 passed in 7.35s`）通過；待 PR CI 完整測試、合併及正式站實機瀏覽器驗收。
+
 ## 2026-12-29 指數操作計畫最近五筆格式／點數差距與提醒音效
 
 - 功能程式基準 `97e844b`，基準 `main` `bedd73a`（PR #208 合併 commit）；功能分支 `feat/index-recent-points-and-alert-sound`。未更動策略邏輯、`index_policy.json`（維持 `IG7-bb7c16f9`）、`google_apps_script.gs` 或 Google Sheet 結構／歷史交易資料。
