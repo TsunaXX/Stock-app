@@ -30423,6 +30423,7 @@ if tab1.open and stock_strategy_tab.open:
                     and saved_independent.get('strategy_mode') in ('當沖', '隔日／波段')):
                 st.session_state.indep_strategy_mode = saved_independent['strategy_mode']
             indep_strategy_mode = None
+            indep_direction = st.session_state.get('indep_risk_direction', '系統自動')
             indep_compact_table = False
             if risk_preview_enabled:
                 if st.session_state.get('indep_strategy_mode') == '當沖預覽':
