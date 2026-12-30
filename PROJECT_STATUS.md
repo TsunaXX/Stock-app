@@ -7,7 +7,8 @@
 - **修正（`app.py`）**：`_stream_payload` 將僅五檔／零量封包存為僅供顯示的 `stream_book`（不進模型 tick 緩衝與成交證據），零／負收盤價不污染報價，五檔不因無檔位成交封包被覆蓋；新增 `_seed_missing_or_quiet_display_snapshots`（冷啟動 30 秒、靜默 45 秒節流，每批 30 檔，僅顯示用快照）；`render_stock_auction_prices`、`refresh_daytrade_metrics_for_codes`（標示「待新成交」仍阻擋進場）、`background_intraday_rows`、`_collect_futures_quote_map` 接入；`get_strategy_intraday_history` 排除顯示用報價。
 - **跌停／期貨比對**：跌停買價為 0 時價差曾算出異常檔數，股票主表／獨立表／期貨策略列／模型取樣皆加入 `bid>0 and ask>0` 保護；期貨零價封包不覆蓋既有高低開均價並納入同一補快照機制。
 - **測試**：新增 `tests/test_shioaji_limit_quotes.py`（7 項）；完整 `pytest -n auto` 1265 項通過，另 1 項 `test_slow_cloud_does_not_block_ordered_local_evidence_or_retry[False]` 為既有時序不穩（未修改 `model_tracking.py`；同程式單獨重跑一次失敗、一次通過，`main` 單獨跑通過）。`py_compile`、`ruff` 通過。
-- **狀態**：待 CI／合併；正式部署與盤中實機驗收（6865、6690、跌停股、期貨）：待部署／待驗收。
+- [PR #214](https://github.com/TsunaXX/Stock-app/pull/214) 已合併至 `main`；[CI](https://github.com/TsunaXX/Stock-app/actions/runs/52676857628) Python 3.12／3.14／`mirror` 全數通過。
+- **狀態**：已合併；正式部署與盤中實機驗收（6865、6690、跌停股、期貨）：待部署／待驗收。
 
 ## 2026-12-30 股票當沖 SD9 升版、選股池連動個股期貨（含小型）、結算三日近遠月價差視窗與移除舊盤後排名 UI
 
