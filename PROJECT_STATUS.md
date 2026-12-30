@@ -1,5 +1,28 @@
 # Stock-app 專案狀態
 
+## 2026-12-30 股票當沖 SD9 升版、選股池連動個股期貨（含小型）、結算三日近遠月價差視窗與移除舊盤後排名 UI
+
+- 功能程式基準 `b0795b8`，基準 `main` `1425e32`（PR #212 合併後狀態提交）；功能分支 `feat/sd9-stock-futures-settlement`。未更動 `index_policy.json`（維持 `IG7-bb7c16f9`）、`google_apps_script.gs`、Google Sheet 結構或歷史交易資料，既有 `SD2`–`SD8` 與 `FD2` 行為完整保留。
+- **股票當沖 SD8 → SD9 升級（`stock_day.py`、`model_tracking.py`、`app.py`）**：
+  - **版本與鏈結**：新增 `sd9()`（`-sd9-rr12`），沿用 `sd9 → sd8 → sd7 → sd6 → sd5 → sd4 → adaptive_exit → enabled` 繼承既有保利（含 `0.70R → +0.20R`）與缺口恢復保護；`get_model_rules_version(True)` 納入 `limit_chase_blocked`／`retry_reason` 並升為 `-sd9-rr12`，`model_version_display_labels` 新增 `-SD9`；保留指紋函式 docstring 不動。
+  - **開盤強勢預篩（`09:05–09:09`）**：SD9 `pullback_setup(..., sd9=True)` 開放 `09:05–09:09`（`09:04` 仍阻擋；SD8 維持 `< 09:10` 阻擋），須同時通過累積量比 `≥ 0.85`、近 5 分量比 `≥ 1.20`、盤中延伸 `≥ max(3*tick, 0.20*ATR)`、嚴格收盤站上／跌破 VWAP 與前根收盤、`guard_crosses ≤ 1`。
+  - **漲跌停防追（`limit_chase_blocked`）**：距漲／跌停剩餘空間須同時滿足 `≥ 1.5%`、`≥ 3 跳`、`≥ 1.25R`（取進場價與即時收盤較不利者），統一套用於 `pullback_setup`、`orb_failure_setup` 與 `calculate_daytrade_filter_result` 突破型。
+  - **回測抗洗盤緩衝與硬風險上限（`weakness()`）**：回測／反轉型於進場 `≥ 300s` 且 `MFE < 0.25R` 時，VWAP 緩衝為 `min(max(2*tick, 0.20%*VWAP), 0.20*risk)`、軟門檻 `0.40R` 並須連續 2 筆確認（`未守穩序號`，收復即清除）；另設 `≥ 120s` 且 `MFE < 0.25R` 之 `0.65R` 硬風險上限，單筆立即出場（`< 300s` 或 `MFE < 0.15R` 記 `假突破快砍`，否則 `突破未守穩`），不吃滿 `1.0R` 停損。
+  - **二次重入規則與單日上限（`retry_reason()`、`model_tracking.py`）**：首次洗盤出場（`突破未守穩`／`假突破快砍`）於近 5 分量比 `≥ 1.15`、收復 VWAP＋兩分突破且收復前錨價（或具 `回測守穩`／`急勢`）時縮短冷卻至 `90s`；一般 `停損`／`動能反轉` 維持 `180s`、連敗（`連續停損 ≥ 1`）維持 `300s`＋結構收復；`ModelTracker.reenter()` 跨鏈彙算同商品當日成交次數並傳入 `daily_reentries`，上限單檔當日最多重入 `2` 次（最多 3 筆成交）。
+- **選股池連動個股期貨與跨室去重（`futures_sync.py`、`model_tracking.py`、`app.py`）**：
+  - 於「股票戰略室」主表 `@st.fragment` 刷新週期內新增「🔗 股票選股池—對應個股期貨（含小型）」區塊（與選股池共享排序、增刪連動與 `configure_intraday_auto_timer('stock')` 自動更新間隔，非阻塞快取＋節流串流報價 `snapshot_fallback=False`；無對應契約時顯示提示）。
+  - `filter_stock_pool_futures` 嚴格篩選個股期貨（排除指數／ETF），緊鄰並排 `標準型 (2000股)` 與 `小型 (100股)`；`resolve_futures_contract_spec` 與 `evaluate_futures_trigger_and_pnl` 依期貨自身即時價判定觸價並重用 `model_tracking.entry_economics()`／`trade_pnl()`（含個股期 `2000`／`100` 股、指數期點值 `TX:200/MTX:50/TMF:10/TE:4000/TF:1000`、ETF 期乘數、雙邊手續費、滑價與 `0.00002` 期交稅）。
+  - `deduplicate_futures_tracking_signals`（`futures_sync.py`）與 `ModelTracker`（`model_tracking.py`）依 `契約鍵` 跨室去重：同標的標準型與小型各自獨立追蹤，同一契約鍵在期貨戰略室與股票連動期貨僅保留單一追蹤紀錄（期貨戰略室優先、不重複建倉與重複計損益）；`record_model_table(..., sync_room='stock')` 接線完成。
+- **結算三日視窗與近遠月價差建議（`futures_settlement.py`、`app.py`）**：
+  - 重用既有 `get_near_month_futures_settlement()` 與 `fetch_official_market_holidays()`（無寫死假日表），自動判定 `T-2`／`T-1`／`T 日 13:30 前` 結算三交易日視窗（遇假日順延、過 `13:30` 自動切換次近月）。
+  - 期貨戰略室（主表＋獨立計算）與股票戰略室連動期貨表於結算三日視窗內皆緊鄰並列近月／遠月（以整數 `_pair_order`＋`_pair_leg_order` 維持排序不拆組），顯示 `近遠月價差`（遠月無成交價時安全退回買賣中價或 `—`＋流動性不足警示），並於表下渲染量化轉倉與價差鎖定套利建議；全線嚴守台股紅漲綠跌慣例（`#ff7373` 紅漲／獲利／有利、`#55d6a8` 綠跌／虧損／不利、`#94a3b8` 中性）與 `<700px` 行動版樣式。
+- **移除舊盤後排名 UI（`app.py`）**：移除期貨／股票主表與獨立計算 4 處 `render_strategy_ranking(...)` UI 呼叫與期貨戰略室 3 處多餘 `refresh_strategy_ranking_snapshots(...)` 呼叫（保留既有函式定義以維持既有 AST 單元測試相容），並將共用 `style_futures_row` 維持為頂層具名函式以相容既有樣式測試。
+- **測試與驗證（本機重跑）**：
+  - 新增 `tests/test_stock_sd9.py`、`tests/test_futures_sync_and_settlement.py`、`tests/test_stock_futures_ui_sync.py`，更新 `tests/test_core_calculations.py`、`tests/test_stock_sd7_and_recovery.py`、`tests/test_stock_sd8_review.py`。
+  - `python3 -m py_compile *.py` → 通過；`ruff check *.py tests --select=E9,F63,F7,F82` → `All checks passed!`。
+  - 全套 `pytest`（對齊 `requirements.txt` 之 `streamlit==1.61.1`、`pandas==3.0.5`）：`PYTHONPATH=. /tmp/test_venv_stock/bin/pytest -n auto -q` 通過 `1258` 項（僅 1 項已知平行時序測試 `test_slow_cloud_does_not_block_ordered_local_evidence_or_retry[False]` 受高負載超時影響），接續單獨循序重跑 `pytest -q tests/test_model_tracking.py -k test_slow_cloud_does_not_block_ordered_local_evidence_or_retry` → `2 passed`，合計 **1259/1259 通過、0 實質失敗**。
+- **狀態**：PR 建立中（GitHub Actions CI 待執行）；正式發布、執行／安裝版本：未知／未核對；正式環境部署與盤中／結算視窗／`<700px` 手機版實機驗收：待部署／待驗收。
+
 ## 2026-12-30 修復股票獨立計算表 `indep_direction` `NameError`
 
 - 功能程式基準 `d797f55`，基準 `main` `8816fc3`（PR #211 合併後狀態提交）；功能分支 `fix/stock-indep-direction-nameerror`。未更動策略邏輯、`index_policy.json`、`google_apps_script.gs` 或 Google Sheet 結構／歷史交易資料。
