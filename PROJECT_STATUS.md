@@ -20,8 +20,9 @@
 - **測試與驗證（本機重跑）**：
   - 新增 `tests/test_stock_sd9.py`、`tests/test_futures_sync_and_settlement.py`、`tests/test_stock_futures_ui_sync.py`，更新 `tests/test_core_calculations.py`、`tests/test_stock_sd7_and_recovery.py`、`tests/test_stock_sd8_review.py`。
   - `python3 -m py_compile *.py` → 通過；`ruff check *.py tests --select=E9,F63,F7,F82` → `All checks passed!`。
-  - 全套 `pytest`（對齊 `requirements.txt` 之 `streamlit==1.61.1`、`pandas==3.0.5`）：`PYTHONPATH=. /tmp/test_venv_stock/bin/pytest -n auto -q` 通過 `1258` 項（僅 1 項已知平行時序測試 `test_slow_cloud_does_not_block_ordered_local_evidence_or_retry[False]` 受高負載超時影響），接續單獨循序重跑 `pytest -q tests/test_model_tracking.py -k test_slow_cloud_does_not_block_ordered_local_evidence_or_retry` → `2 passed`，合計 **1259/1259 通過、0 實質失敗**。
-- **狀態**：PR 建立中（GitHub Actions CI 待執行）；正式發布、執行／安裝版本：未知／未核對；正式環境部署與盤中／結算視窗／`<700px` 手機版實機驗收：待部署／待驗收。
+  - 全套 `pytest`（本機對齊 `requirements.txt` 之 `streamlit==1.61.1`、`pandas==3.0.5`）：`PYTHONPATH=. /tmp/test_venv_stock/bin/pytest -n auto -q` 通過 `1258` 項（僅 1 項已知平行時序測試 `test_slow_cloud_does_not_block_ordered_local_evidence_or_retry[False]` 受高負載超時影響），接續單獨循序重跑 `pytest -q tests/test_model_tracking.py -k test_slow_cloud_does_not_block_ordered_local_evidence_or_retry` → `2 passed`，合計 **1259/1259 通過、0 實質失敗**。
+  - [PR #213](https://github.com/TsunaXX/Stock-app/pull/213) 於 2026-12-30 11:24:47（Asia/Taipei）合併至 `main` `bc3d436`；[CI](https://github.com/TsunaXX/Stock-app/actions/runs/52669513766) Python 3.12（`1259 passed in 443.67s`，job `7m58s`）、3.14（`1259 passed in 378.64s`，job `6m47s`）與 `mirror`（`5s`）全數通過。
+- **狀態**：已合併至 `main`；正式發布、執行／安裝版本：未知／未核對；正式環境部署與盤中／結算視窗／`<700px` 手機版實機驗收：待部署／待驗收。
 
 ## 2026-12-30 修復股票獨立計算表 `indep_direction` `NameError`
 
