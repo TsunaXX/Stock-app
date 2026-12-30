@@ -1,5 +1,12 @@
 # Stock-app 專案狀態
 
+## 2026-12-30 修復股票獨立計算表 `indep_direction` `NameError`
+
+- 功能程式基準 `d797f55`，基準 `main` `8816fc3`（PR #211 合併後狀態提交）；功能分支 `fix/stock-indep-direction-nameerror`。未更動策略邏輯、`index_policy.json`、`google_apps_script.gs` 或 Google Sheet 結構／歷史交易資料。
+- **根因（`app.py:30425-30448`、`30745`、`30773`）**：`indep_direction` 原本僅於 `if risk_preview_enabled:` 內由 `st.radio` 賦值，當關閉「啟用附加分析層」時，`render_stock_independent_table` 呼叫 `record_model_table('stock_independent', df_indep, True, indep_strategy_mode, indep_direction)` 與 `render_stock_auction_prices(..., indep_direction)` 會拋出 `NameError`。
+- **變更內容**：於 `if risk_preview_enabled:` 之前比照 `indep_strategy_mode`／`indep_compact_table` 初始化 `indep_direction = st.session_state.get('indep_risk_direction', '系統自動')`，並新增純標準庫回歸測試 `tests/test_stock_indep_direction.py`。
+- **驗證**：本機通過 `python3 -m py_compile app.py tests/test_stock_indep_direction.py`、`ruff check app.py tests/test_stock_indep_direction.py --select=E9,F63,F7,F82` 與純標準庫 `pytest -q tests/test_stock_indep_direction.py tests/test_stock_sd8_review.py tests/test_stock_signal_help.py tests/test_alert_sound_and_recent_format.py`（`12 passed in 9.80s`）。全套 pytest 交由 PR GitHub Actions CI 驗證；正式環境部署與關閉附加分析層實機操作待部署／待驗收。
+
 ## 2026-12-29 股票戰略室盤中操作檢討與 SD8 修正（含重入／重擬補強）
 
 - 功能程式基準 `ad14cdc`，基準 `main` `2605a0f`（PR #210 合併後狀態提交）；功能分支 `fix/stock-sd8-intraday-review`。未更動 `google_apps_script.gs`、Google Sheet 結構／歷史交易資料、`index_policy.json`（維持 `IG7-bb7c16f9`）或期貨 `FD2`，既有 `SD2`–`SD7` 行為以 `-sd8-rr12` 隔離保留。
