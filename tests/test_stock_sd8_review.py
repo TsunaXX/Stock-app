@@ -204,7 +204,7 @@ def test_app_sd8_version_ui_notes_and_fingerprinted_docstrings(monkeypatch):
         )},
     )
     exec(compile(ast.Module(body=[fn_node], type_ignores=[]), str(APP_PATH), 'exec'), fn_ns)
-    assert fn_ns['get_model_rules_version'](True).endswith('-sd8-rr12')
+    assert fn_ns['get_model_rules_version'](True).endswith('-sd9-rr12')
     assert fn_ns['get_model_rules_version'](False).endswith('-fd2')
 
     stock_exp = ast.get_source_segment(source, func_node('render_stock_strategy_explanation'))

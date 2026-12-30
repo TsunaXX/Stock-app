@@ -2084,16 +2084,18 @@ def test_stock_strategy_settings_are_manual_and_strategy_validation_tab_is_remov
     assert ")['hide_non_stock']" in source
 
 
-def test_independent_tables_use_the_same_post_21_ranking():
+def test_old_post_close_ranking_ui_removed_and_stock_futures_mounted():
     source = APP_PATH.read_text(encoding="utf-8")
-    assert "independent_rows, strategy_mode, '期貨獨立計算'" in source
-    assert "df_indep, indep_strategy_mode, '股票獨立計算'" in source
+    assert "render_strategy_ranking(display_rows, strategy_mode, '期貨'," not in source
+    assert "independent_rows, strategy_mode, '期貨獨立計算'" not in source
+    assert "render_strategy_ranking(df_display, strategy_mode, '股票'," not in source
+    assert "df_indep, indep_strategy_mode, '股票獨立計算'" not in source
     main_futures_table = source.index("key=futures_editor_key", source.index("def futures_column_config"))
-    main_futures_rank = source.index("render_strategy_ranking(display_rows, strategy_mode, '期貨',")
-    assert main_futures_table < main_futures_rank
+    main_futures_advice = source.index("_render_settlement_rollover_advice(settlement_advice, settlement_window)")
+    assert main_futures_table < main_futures_advice
     main_stock_table = source.index("key=stock_editor_key", source.index("stock_editor_key ="))
-    main_stock_rank = source.index("render_strategy_ranking(df_display, strategy_mode, '股票',")
-    assert main_stock_table < main_stock_rank
+    stock_futures_call = source.index("render_stock_pool_futures_section(", main_stock_table)
+    assert main_stock_table < stock_futures_call
     assert "查看策略信心明細" not in source
     assert "查看期貨策略信心明細" not in source
     assert "查看獨立計算信心明細" not in source

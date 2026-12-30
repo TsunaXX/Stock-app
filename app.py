@@ -12811,9 +12811,15 @@ st.markdown("""
     }
     /* Keep the last rendered strategy grid readable while its fragment updates. */
     :is(.st-key-stock-strategy-grid, .st-key-stock-independent-grid,
+        .st-key-stock-linked-futures-grid,
         .st-key-futures-strategy-grid, .st-key-futures-independent-grid) [data-stale="true"] {
         opacity:1;
         transition:none;
+    }
+    .settlement-rollover-wrap { overflow-x:auto; max-width:100%; }
+    @media (max-width: 700px) {
+        .settlement-rollover-wrap { font-size:0.86rem; line-height:1.45; }
+        .settlement-rollover-wrap > div { padding:8px 10px !important; }
     }
     div[data-testid="stDataFrame"] [role="gridcell"],
     div[data-testid="stDataFrame"] [role="columnheader"],
@@ -17889,7 +17895,7 @@ def render_stock_strategy_explanation():
     with st.expander("📖 股票戰略室說明", expanded=False):
         st.markdown("""
 - **選股**　用週轉率排行、CSV 或快速查詢加入股票，選好模式後按「執行分析」。
-- **看訊號**　先看方向和訊號狀態。盤前點位供開盤參考，盤中 SD8（承接 SD6／SD7）支援 VWAP 回測轉折、開盤假突破反轉、回測續攻與突破；09:10 後啟用 VWAP 回測轉折並收緊進場價距 VWAP ≤ 1.5%、全當沖策略避開逆日 5 日線逾 5% 延伸且設累積量底線 0.45 倍，日 K 乖離偏高時僅待回測或反轉。待進場滿 12 分鐘重估，停損／弱勢失敗出場後冷卻 180 秒（連敗 300 秒）等新結構與量能恢復，不設當日同向次數上限。
+- **看訊號**　先看方向和訊號狀態。盤前點位供開盤參考，盤中 SD9（承接 SD6／SD7／SD8）支援 VWAP 回測轉折、開盤假突破反轉、回測續攻與突破；09:05–09:09 開盤強勢預篩（量比 ≥ 0.85／近 5 分 ≥ 1.20／延伸 ≥ 0.20 ATR）、09:10 後啟用標準 VWAP 回測轉折（進場價距 VWAP ≤ 1.5%），全當沖策略避開逆日 5 日線逾 5% 延伸、累積量底線 0.45 倍並啟用漲跌停防追（剩餘空間 ≥ 1.5%／3 跳／1.25R）。回測抗洗盤緩衝（2 跳或 0.20%、連兩筆確認，軟門檻 0.40R／硬上限 0.65R）；洗盤出場後量能恢復（近 5 分 ≥ 1.15）並收復前價／結構可 90 秒冷卻重入，停損／動能反轉冷卻 180 秒（連敗 300 秒），單檔當日重入上限 2 次。日 K 乖離偏高時僅待回測或反轉，待進場滿 12 分鐘重估。
 - **看風險**　信心分表示條件一致程度。「下個開盤日處置」是預告，「未查核」表示官方名單尚未齊全。
 - **追蹤**　登入永豐後，在「選股條件與進場信心設定」開啟主表自動更新。
 - **報價**　重抓日 K、更新盤中條件或更新注意／處置名單時，會一併更新可取得的即時報價。只看價格可按「即時更新最新成交價」。
@@ -22643,9 +22649,9 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
     pullback_triggered = False
     guard_pullback_override = False
     if not range_broken and adaptive and not (code in disposition_codes or (block_attention and attention_counts.get(code, 0) >= 2)):
-        pb = stock_day.pullback_setup(row, direction, move_tick, round_to_tick, get_tick_size)
+        pb = stock_day.pullback_setup(row, direction, move_tick, round_to_tick, get_tick_size, sd9=True)
         if not pb:
-            pb = stock_day.orb_failure_setup(row, direction, move_tick, round_to_tick, get_tick_size)
+            pb = stock_day.orb_failure_setup(row, direction, move_tick, round_to_tick, get_tick_size, sd9=True)
         if pb:
             setup = pb
             range_broken, range_score, preview = True, 15, False
@@ -22811,6 +22817,14 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
             eligible, preview = False, True
             rule = '觀察：逆日 5 日線延伸逾 5%，暫不逆勢進場'
             missing.append('均線')
+    if eligible and adaptive:
+        entry_ref = _as_float((setup or {}).get('entry')) or close
+        stop_ref = _as_float((setup or {}).get('stop'))
+        chase_reason = stock_day.limit_chase_blocked(row, direction, entry_ref, stop_ref, get_tick_size, close=close)
+        if chase_reason:
+            eligible, preview = False, True
+            rule = '觀察：' + chase_reason
+            missing.append('空間')
     if eligible and adaptive and not pullback_triggered:
         if len(clock) == 5 and clock[2] == ':' and clock.replace(':','').isdigit():
             stretch = side * (close - vwap) / atr if atr and atr > 0 else 0
@@ -24660,12 +24674,13 @@ def get_model_rules_version(stock):
     functions = (determine_stock_direction, calculate_risk_filter_result, calculate_daytrade_filter_result,
                  build_trade_plan, calculate_entry_confidence, stock_daily_pattern, stock_pattern_plan,
                  stock_pattern_confirmation, stock_day.pullback_setup, stock_day.orb_failure_setup,
+                 stock_day.limit_chase_blocked, stock_day.retry_reason,
                  stock_day.floor_distance, stock_day.weakness) if stock else (
                      calculate_futures_strategy_levels, enrich_futures_strategy_rows, calculate_entry_confidence,
                      futures_day.plan_intraday_setup, futures_day.floor_distance, futures_day.weakness)
     functions += (model_tracking_samples, strategy_execution_terms, check_plan_execution, entry_economics, executable_entry_band)
     fingerprint = data_version([PROTECTION_POLICY, *([STOCK_PATTERN_RULES] if stock else []), *[inspect.getsource(f) for f in functions]])[:10]
-    return MODEL_VERSION + '-exec2-' + fingerprint + ('-sd8-rr12' if stock else '-fd2')
+    return MODEL_VERSION + '-exec2-' + fingerprint + ('-sd9-rr12' if stock else '-fd2')
 
 
 def model_market_open(row, now_value=None):
@@ -25851,7 +25866,7 @@ def schedule_stock_gap_repair(tracker, api, *, futures=False):
     tracker.schedule_stock_gap_repair(fetch)
 
 
-def record_model_table(room, rows, stock, mode, direction_choice='自動'):
+def record_model_table(room, rows, stock, mode, direction_choice='自動', *, sync_room=None):
     """Record published plans even with display auto-refresh off; reuse the server worker and stream."""
     api = st.session_state.get('sj_api')
     job_room = room + '_model'
@@ -25864,7 +25879,7 @@ def record_model_table(room, rows, stock, mode, direction_choice='自動'):
         return
     if not check_shioaji_connection(api):
         return
-    enabled, seconds, _, _ = intraday_auto_settings(room)
+    enabled, seconds, _, _ = intraday_auto_settings(sync_room or room)
     seed = (rows if enabled and stock and mode == '當沖' else
             rows[rows[plan_column].map(lambda text: None not in parse_trade_plan_numbers(text).values())]).copy()
     if seed.empty:
@@ -25876,6 +25891,18 @@ def record_model_table(room, rows, stock, mode, direction_choice='自動'):
     tracker = get_model_tracker(get_app_secret('gsheet_api_url') or '')
     st.session_state['_monitor_tracker'] = tracker
     scope = job_room + '_' + str(id(worker))
+
+    def _prepare_signals_and_quotes(signals, quotes):
+        for signal in signals:
+            signal['加碼規則'] = 'A2'
+            signal.setdefault('來源房間', room)
+        if not stock and signals:
+            try:
+                from futures_sync import deduplicate_futures_tracking_signals
+                signals, quotes = deduplicate_futures_tracking_signals(signals, quotes)
+            except ImportError:
+                pass
+        return signals, quotes
 
     def update(plans):
         state = _stream_state(api)
@@ -25901,8 +25928,7 @@ def record_model_table(room, rows, stock, mode, direction_choice='自動'):
                 plans.at[index, '_quote_time' if stock else '報價時間'] = _stream_datetime(snapshot.updated_at).isoformat()
                 plans.at[index, '_data_stale'] = False
         signals, quotes = model_tracking_samples(plans, stock, mode, direction, config, seconds, api)
-        for signal in signals:
-            signal['加碼規則'] = 'A2'
+        signals, quotes = _prepare_signals_and_quotes(signals, quotes)
         tracker.submit(signals, quotes)
         if stock and mode == '當沖':
             schedule_stock_gap_repair(tracker, api)
@@ -25912,8 +25938,7 @@ def record_model_table(room, rows, stock, mode, direction_choice='自動'):
 
     # UI publishes exactly its displayed plan once; no broker/history query is needed.
     signals, quotes = model_tracking_samples(seed, stock, mode, direction, config, seconds, api)
-    for signal in signals:
-        signal['加碼規則'] = 'A2'
+    signals, quotes = _prepare_signals_and_quotes(signals, quotes)
     tracker.submit(signals, quotes)
     if worker is not None:
         if enabled:
@@ -25987,7 +26012,9 @@ def model_version_display_labels(records):
                 date_code = first_seen if first_seen > '20261001' else '20261001'
                 generation = 'V1.2' if raw.startswith('V1.2') else ('V1.1' if raw.startswith('V1.1') else 'V1.0')
                 base = f'{generation}-{market}-{date_code}' + ('-保利' if generation != 'V1.0' else '')
-                if market == 'stock' and '-sd8-' in raw:
+                if market == 'stock' and '-sd9-' in raw:
+                    base += '-SD9'
+                elif market == 'stock' and '-sd8-' in raw:
                     base += '-SD8'
                 elif market == 'stock' and '-sd7-' in raw:
                     base += '-SD7'
@@ -26103,14 +26130,14 @@ def _model_history_overview(frame):
 def _model_column_config(frame):
     descriptions = {
         '停損淨額差異': '實際模擬淨損益減原訂停損淨損益；負數代表比計畫多虧，兩者均含成本。',
-        '保利價': '微台 IG7 短波共振 0.5R 縮減風險、0.7R 起保本、1R→0.4R、1.4R→0.8R、1.75R+ 留 0.6R 回撤，非共振沿用 IG6（0.45R 起護本、0.7R→0.25R、0.95R→0.55R、1.25R+ 留 0.45R 回撤）；IG7 15 分 K 持倉遇盤中反向突破會收緊保利或縮減風險；IG6～IG4 與舊倉沿用發布版本。股票當沖 SD3～SD5 在 0.5R 縮減風險，於 0.5～0.65R 嘗試保本；SD6 與期貨 FD2 在 0.45R 縮減風險、達門檻保本、0.85R 鎖 +0.40R、1.15R 鎖 +0.70R、1.45R 起留 0.45R 回撤；SD7／SD8 新增 0.70R 鎖 +0.20R。其餘達 1R 後移動保護。',
+        '保利價': '微台 IG7 短波共振 0.5R 縮減風險、0.7R 起保本、1R→0.4R、1.4R→0.8R、1.75R+ 留 0.6R 回撤，非共振沿用 IG6（0.45R 起護本、0.7R→0.25R、0.95R→0.55R、1.25R+ 留 0.45R 回撤）；IG7 15 分 K 持倉遇盤中反向突破會收緊保利或縮減風險；IG6～IG4 與舊倉沿用發布版本。股票當沖 SD3～SD5 在 0.5R 縮減風險，於 0.5～0.65R 嘗試保本；SD6 與期貨 FD2 在 0.45R 縮減風險、達門檻保本、0.85R 鎖 +0.40R、1.15R 鎖 +0.70R、1.45R 起留 0.45R 回撤；SD7／SD8／SD9 新增 0.70R 鎖 +0.20R（SD9 另含回測 2 跳或 0.20% 緩衝與 0.65R 硬風險上限）。其餘達 1R 後移動保護。',
         '保利淨額': '選擇權以實際各腿權利金計算的淨損益保護下限（元），不是指數點位。',
         '保利狀態': '未啟動、縮減風險、保利中、反向收緊保利、保利出場、恢復保利出場或資料待確認。',
         '初始風險': '進場時固定的 1R；股期／指數為點位距離，選擇權為實際建倉最大風險金額。',
         '初始風險單位': '股期／指數使用點位；選擇權使用實際建倉最大風險金額（元）。',
         '保利最大浮盈(R)': '保利規則使用的最大浮盈倍數；選擇權以各腿扣除費用後的淨浮盈計算。',
         'MFE(R)': '原有標的點位最大浮盈倍數；選擇權的現金保利倍數另見保利最大浮盈(R)。',
-        '保利規則': '股票當沖 SD2～SD8、期貨當沖 FD2 和短波鎖定4、5（IG4～IG7）採分段保護，IG7 15 分 K 另含反向收緊保護，其餘均衡移動達 1R 啟動。',
+        '保利規則': '股票當沖 SD2～SD9、期貨當沖 FD2 和短波鎖定4、5（IG4～IG7）採分段保護，IG7 15 分 K 另含反向收緊保護，其餘均衡移動達 1R 啟動。',
         '原始RR': '原計畫目標距離／停損距離；股票當沖兩根同向分 K 確認後最低 1.2，其餘股期當沖 1.3。',
         '淨RR': '發布時依相同成本與雙邊滑價計算的淨報酬／淨風險，至少 1；實際成交再驗證。',
         '計畫可執行性': '按原進場價成交是否通過成本檢查；不代表已成交。',
@@ -26333,9 +26360,9 @@ def render_model_tracking_room():
 - **開始記錄**　登入永豐，開啟股期戰略室自動更新。指數與選擇權請在各自的操作計畫開啟「記錄新交易」。
 - **查交易**　預設查今天。夜盤開盤後可在「日期區間」選「明天（下個開盤日）」，再依來源、版本和商品篩選。展開歷史明細可查進出場時間與原因。
 - **看績效**　完整驗證只計入證據齊全、已確認的平倉交易。缺口參考另列有進出場與損益的缺口交易，合併參考包含兩組。
-- **股票當沖 SD8（承接 SD6／SD7）／期貨 FD2**　支援 VWAP 回測轉折／承接、開盤假突破反轉與期貨 12 分鐘壓縮突破。SD8 改為 09:10 後啟用 VWAP 回測轉折並嚴格要求轉折方向、進場價距 VWAP ≤ 1.5%、全當沖策略避開逆日 5 日線逾 5% 延伸且設累積量底線 0.45 倍（預先接近進場需近 5 分量比 ≥ 0.90）；日 K 乖離改採方向一致判斷。進場後 120 秒內浮盈不足 0.15R 且連續兩筆逆走達 0.55R 觸發假突破快砍；0.45R 減風險、達門檻保本、0.70R 鎖 +0.20R（SD7／SD8）、0.85R 鎖 +0.40R、1.15R 鎖 +0.70R、1.45R 起留 0.45R 回撤。SD7／SD8 失敗出場（停損／突破未守穩／假突破快砍／動能反轉）冷卻 180 秒（連敗 300 秒）重驗結構，不設當日同向次數上限；回測／反轉型（SD8 含回測支撐／壓力型）避免 1～3 跳雜訊洗出，並於缺口恢復後執行保利。舊版 SD2～SD7 與舊期貨交易沿用原規則。
+- **股票當沖 SD9（承接 SD6／SD7／SD8）／期貨 FD2**　支援 VWAP 回測轉折／承接、開盤假突破反轉與期貨 12 分鐘壓縮突破。SD9 於 09:05–09:09 啟用開盤強勢預篩（量比 ≥ 0.85／近 5 分 ≥ 1.20／延伸 ≥ 0.20 ATR），09:10 後啟用標準 VWAP 回測轉折並嚴格要求轉折方向、進場價距 VWAP ≤ 1.5%；全當沖策略避開逆日 5 日線逾 5% 延伸、設累積量底線 0.45 倍（預先接近進場需近 5 分量比 ≥ 0.90），並新增漲跌停防追（剩餘空間 ≥ 1.5%／3 跳／1.25R）。進場後 120 秒內浮盈不足 0.15R 且連續兩筆逆走達 0.55R 觸發假突破快砍；SD9 回測抗洗盤緩衝為 2 跳或 0.20%（連兩筆確認、軟門檻 0.40R）並設 0.65R 硬風險上限；0.45R 減風險、達門檻保本、0.70R 鎖 +0.20R（SD7／SD8／SD9）、0.85R 鎖 +0.40R、1.15R 鎖 +0.70R、1.45R 起留 0.45R 回撤。SD9 首次洗盤出場（突破未守穩／假突破快砍）於近 5 分量比 ≥ 1.15 並收復前價／結構時可 90 秒冷卻重入，停損／動能反轉冷卻 180 秒（連敗 300 秒），單檔當日最多重入 2 次。舊版 SD2～SD8 與舊期貨交易沿用原規則。
 - **獨立模擬 A2**　可加碼／可攤平為候選，5 秒內下一筆連續成交再確認。已加碼／已攤平顯示同量一次後的均價。微台 IG6／IG7 短波停用攤平並須 ≥1R 才可順勢加碼。選擇權以淨權利金計，負值代表收取。原交易及正式勝率不變。
-- **看保價**　1R 是進場時的風險。微台 IG7 短波共振 0.5R 縮減風險、0.7R 起保本、1R→0.4R、1.4R→0.8R、1.75R+ 留 0.6R 回撤，非共振沿用 IG6（0.45R 起護本、0.7R→0.25R、0.95R→0.55R、1.25R+ 留 0.45R 回撤）；IG7 15 分 K 持倉遇盤中反向突破會主動收緊保利或縮減風險；IG6～IG4 與舊倉沿用發布版本。股票當沖 SD3～SD5 達 0.5R 減風險，逆勢或 12:30 後 0.5R、一般 0.55R、順勢放量 0.65R 嘗試保本、1R 保護至少 0.3R、1.3R 起跟隨高點保留 0.7R 回撤。SD8／SD7／SD6 與期貨 FD2 見上方說明。其他策略沿用均衡保利。SD7／SD8 與 IG6／IG7 短波缺口恢復後仍執行保護（維持缺口標記），其餘舊版恢復參考保價只供查看。
+- **看保價**　1R 是進場時的風險。微台 IG7 短波共振 0.5R 縮減風險、0.7R 起保本、1R→0.4R、1.4R→0.8R、1.75R+ 留 0.6R 回撤，非共振沿用 IG6（0.45R 起護本、0.7R→0.25R、0.95R→0.55R、1.25R+ 留 0.45R 回撤）；IG7 15 分 K 持倉遇盤中反向突破會主動收緊保利或縮減風險；IG6～IG4 與舊倉沿用發布版本。股票當沖 SD3～SD5 達 0.5R 減風險，逆勢或 12:30 後 0.5R、一般 0.55R、順勢放量 0.65R 嘗試保本、1R 保護至少 0.3R、1.3R 起跟隨高點保留 0.7R 回撤。SD9／SD8／SD7／SD6 與期貨 FD2 見上方說明。其他策略沿用均衡保利。SD7／SD8／SD9 與 IG6／IG7 短波缺口恢復後仍執行保護（維持缺口標記），其餘舊版恢復參考保價只供查看。
 - **調成本**　「費用設定」套用於新訊號。模型依成交證據估算滑價、手續費與稅費，不會送出券商委託。
         """)
     tracker = get_model_tracker(get_app_secret('gsheet_api_url') or '')
@@ -27326,6 +27353,412 @@ def render_futures_quick_add(universe, container, persist):
     return {label: key for key, label in labels.items()}
 
 
+def _load_settlement_window_status(now_dt=None):
+    """Resolve the 3-trading-day TAIFEX settlement window using app holiday & expiry helpers."""
+    import futures_settlement
+    return futures_settlement.get_settlement_window_status(
+        now_dt,
+        settlement_fn=get_near_month_futures_settlement,
+        holidays_fn=fetch_official_market_holidays,
+    )
+
+
+def _apply_settlement_window_view(display_rows, universe_df, *, live_quotes=None, window_status=None):
+    """Expand near/far pairs during the 3-day settlement window and build rollover advice."""
+    import futures_settlement
+    status = window_status if isinstance(window_status, dict) else _load_settlement_window_status()
+    if display_rows is None or display_rows.empty:
+        return (display_rows.copy() if isinstance(display_rows, pd.DataFrame) else pd.DataFrame()), status, None
+    if not status.get('in_window'):
+        return display_rows.copy().reset_index(drop=True), status, None
+    paired = futures_settlement.expand_settlement_paired_rows(
+        display_rows, universe_df, status, live_quotes=live_quotes,
+    )
+    sort_cols = [c for c in ('_stock_pool_order', '_pair_order', '_pair_leg_order') if c in paired.columns]
+    if sort_cols and len(sort_cols) >= 2:
+        paired = paired.sort_values(sort_cols, kind='mergesort').reset_index(drop=True)
+    spread_items = []
+    seen_groups = set()
+    for _, row in paired.iterrows():
+        group_id = str(row.get('_pair_group_id') or row.get('契約鍵') or '')
+        if not group_id or group_id in seen_groups:
+            continue
+        seen_groups.add(group_id)
+        spread_info = row.get('_spread_info')
+        if not isinstance(spread_info, dict):
+            continue
+        spread_items.append({
+            'name': str(row.get('名稱') or row.get('期貨代碼') or ''),
+            'root': str(row.get('期貨代碼') or ''),
+            'near_month': str(row.get('契約月份') or status.get('near_month') or ''),
+            'far_month': str(status.get('far_month') or ''),
+            'spread_info': spread_info,
+        })
+    advice = futures_settlement.build_rollover_advice(spread_items, status)
+    return paired, status, advice
+
+
+def _settlement_far_keys(near_rows_df, universe_df, window_status):
+    """Collect far-month contract keys paired with visible near-month rows during settlement window."""
+    if (
+        not isinstance(window_status, dict) or not window_status.get('in_window')
+        or near_rows_df is None or near_rows_df.empty
+        or universe_df is None or universe_df.empty
+        or '期貨代碼' not in near_rows_df.columns or '期貨代碼' not in universe_df.columns
+    ):
+        return set()
+    far_month = str(window_status.get('far_month') or '')
+    if not far_month:
+        return set()
+    roots = set(near_rows_df['期貨代碼'].astype(str).str.upper())
+    return set(
+        universe_df[
+            (universe_df['期貨代碼'].astype(str).str.upper().isin(roots))
+            & (universe_df['契約月份'].astype(str) == far_month)
+        ]['契約鍵'].astype(str)
+    )
+
+
+def _render_settlement_rollover_advice(advice, window_status):
+    """Render rollover & arbitrage advice using strict Taiwan red/green coloring."""
+    status = window_status if isinstance(window_status, dict) else {}
+    if status.get('rolled_after_close'):
+        st.caption(
+            f"📅 結算日已過 13:30，已自動切換至新近月 {status.get('near_month') or '—'}"
+            f"（次結算日 {status.get('settlement_date') or '—'}）。"
+        )
+    if isinstance(advice, dict) and advice.get('html'):
+        st.markdown(
+            f"<div class='settlement-rollover-wrap'>{advice['html']}</div>",
+            unsafe_allow_html=True,
+        )
+
+
+def _load_stock_pool_futures_universe():
+    """Load futures universe for stock-pool linking without blocking on cloud reads."""
+    cached = st.session_state.get('_cached_futures_strategy_state', {})
+    records = cached.get('universe', []) if isinstance(cached, dict) else []
+    if not records:
+        local_state = load_futures_strategy_state(sync_cloud=False)
+        records = local_state.get('universe', []) if isinstance(local_state, dict) else []
+    universe = pd.DataFrame(records) if isinstance(records, list) and records else pd.DataFrame()
+    if universe.empty:
+        fetched, _ = fetch_futures_strategy_universe(futures_rollover_cache_key())
+        universe = fetched if isinstance(fetched, pd.DataFrame) else pd.DataFrame()
+    if not universe.empty and '交易時段' in universe.columns and '期貨代碼' in universe.columns:
+        universe = universe.copy()
+        universe['交易時段'] = universe.apply(
+            lambda r: get_futures_session_label(
+                [r.get('交易時段', '')], r.get('交易時段', '未知'), r.get('期貨代碼', '')
+            ),
+            axis=1,
+        )
+    return universe
+
+
+def _collect_futures_quote_map(universe_df, target_keys=None, *, throttle_seconds=3.0, scope='stock_linked_futures'):
+    """Collect cached + throttled non-blocking stream quotes keyed by contract key."""
+    quote_map = {}
+    for cache_name in ('futures_strategy_rank_cache', 'futures_strategy_live_cache'):
+        cache_obj = st.session_state.get(cache_name, {})
+        if not isinstance(cache_obj, dict):
+            continue
+        for key, item in cache_obj.items():
+            key_str = str(key)
+            if target_keys is not None and key_str not in target_keys:
+                continue
+            if isinstance(item, dict):
+                merged = dict(quote_map.get(key_str, {}))
+                merged.update({k: v for k, v in item.items() if v is not None})
+                quote_map[key_str] = merged
+    api = st.session_state.get('sj_api') if st.session_state.get('sj_logged_in', False) else None
+    if api is None or universe_df is None or universe_df.empty or not target_keys:
+        return quote_map
+    now_mono = time.monotonic()
+    throttle_key = f'_fut_quote_ts_{scope}'
+    last_ts = float(st.session_state.get(throttle_key) or 0.0)
+    if (now_mono - last_ts) < throttle_seconds:
+        return quote_map
+    if not check_shioaji_connection(api):
+        return quote_map
+    st.session_state[throttle_key] = now_mono
+    subset = universe_df[universe_df['契約鍵'].astype(str).isin(target_keys)]
+    contracts = []
+    key_by_contract = []
+    for _, row in subset.iterrows():
+        contract = resolve_shioaji_futures_contract(api, row.get('期貨代碼'), row.get('契約月份'))
+        if contract is not None:
+            contracts.append(contract)
+            key_by_contract.append(str(row['契約鍵']))
+    if contracts:
+        sync_strategy_stream_scope(api, contracts, scope)
+        snapshots = get_stream_quotes(api, contracts, snapshot_fallback=False)
+        for key_str, snap in zip(key_by_contract, snapshots or []):
+            if snap is None or not fresh_strategy_stream_quote(snap):
+                continue
+            entry = dict(quote_map.get(key_str, {}))
+            close_val = _safe_number(getattr(snap, 'close', None))
+            bid_val = _safe_number(getattr(snap, 'buy_price', None))
+            ask_val = _safe_number(getattr(snap, 'sell_price', None))
+            vol_val = _safe_number(getattr(snap, 'total_volume', None))
+            if close_val is not None:
+                entry['收盤價'] = close_val
+            if bid_val is not None:
+                entry['買價'] = bid_val
+            if ask_val is not None:
+                entry['賣價'] = ask_val
+            if vol_val is not None:
+                entry['當日成交口數'] = int(vol_val)
+            entry['報價時間'] = _stream_datetime(snap.updated_at).isoformat()
+            entry['_data_stale'] = False
+            quote_map[key_str] = entry
+    return quote_map
+
+
+def _enrich_futures_spec_and_pnl_columns(rows, strategy_mode, *, costs=None):
+    """Populate contract spec badge and live-price trigger/PnL columns via futures_sync."""
+    import futures_sync
+    if rows is None or rows.empty:
+        return rows
+    out = rows.copy()
+    normalized_costs = costs if costs is not None else load_model_tracking_costs()
+    for index, row in out.iterrows():
+        spec_label, _ = futures_sync.resolve_futures_contract_spec(row)
+        out.at[index, '契約規格'] = spec_label
+        if row.get('_leg_role') == '遠月':
+            out.at[index, '模擬損益'] = '—'
+            out.at[index, '損益%'] = '—'
+            out.at[index, '_pnl_color'] = futures_sync.TW_COLOR_NEUTRAL
+            out.at[index, '_return_pct_color'] = futures_sync.TW_COLOR_NEUTRAL
+            continue
+        parsed_plan = parse_trade_plan_numbers(row.get('進出場點位'))
+        eval_row = row.to_dict()
+        for cn_key, en_key in (('進場價', 'entry'), ('目標價', 'target'), ('停損價', 'stop'), ('保本價', 'breakeven')):
+            if eval_row.get(cn_key) is None and parsed_plan.get(en_key) is not None:
+                eval_row[cn_key] = parsed_plan[en_key]
+        evaluated = futures_sync.evaluate_futures_trigger_and_pnl(
+            eval_row,
+            _safe_number(row.get('收盤價')),
+            costs=normalized_costs,
+            strategy_mode=strategy_mode,
+        )
+        out.at[index, '契約規格'] = evaluated['spec']
+        out.at[index, '模擬損益'] = evaluated['pnl_display']['text']
+        out.at[index, '損益%'] = evaluated['return_pct_display']['text']
+        out.at[index, '_pnl_color'] = evaluated['pnl_display']['color']
+        out.at[index, '_return_pct_color'] = evaluated['return_pct_display']['color']
+    return out
+
+
+def style_futures_row(row, source_frame=None):
+    """Shared row styler using strict Taiwan red-up / green-down coloring."""
+    styles = [''] * len(row)
+    change = _safe_number(row.get('漲跌幅'), 0) or 0
+    direction = str(row.get('方向', ''))
+    signal_state = str(row.get('訊號狀態', ''))
+    liquidity = str(row.get('可交易性', ''))
+    data_health = str(row.get('資料狀態', ''))
+    source_row = source_frame.loc[row.name] if source_frame is not None and row.name in source_frame.index else row
+    limit_state = strategy_row_limit_state(source_row, stock=False)
+    if limit_state == 'up':
+        name_style = 'background-color: #ff4b4b; color: #ffffff; font-weight: bold;'
+    elif limit_state == 'down':
+        name_style = 'background-color: #00e676; color: #ffffff; font-weight: bold;'
+    elif has_trade_prediction_signal(source_row.get('進出場點位'), source_row):
+        name_style = 'background-color: #ffeb3b; color: #000000; font-weight: bold;'
+    else:
+        name_style = 'color:#ff7373;font-weight:bold;' if direction == '偏多' else ('color:#55d6a8;font-weight:bold;' if direction == '偏空' else '')
+    for position, column in enumerate(row.index):
+        if column == '名稱':
+            styles[position] = name_style
+        elif column in ('收盤價', '漲跌幅'):
+            styles[position] = 'color:#ff7373;font-weight:bold;' if change > 0 else ('color:#55d6a8;font-weight:bold;' if change < 0 else '')
+        elif column == '方向':
+            styles[position] = 'color:#ff7373;font-weight:bold;' if direction == '偏多' else ('color:#55d6a8;font-weight:bold;' if direction == '偏空' else '')
+        elif column == '契約規格':
+            spec_text = str(row.get('契約規格', ''))
+            styles[position] = 'color:#fcd34d;font-weight:600;' if '小型' in spec_text else 'color:#93c5fd;font-weight:600;'
+        elif column == '_leg_role':
+            role_text = str(row.get('_leg_role', ''))
+            styles[position] = 'color:#38bdf8;font-weight:600;' if role_text == '近月' else ('color:#c4b5fd;font-weight:600;' if role_text == '遠月' else '')
+        elif column == '近遠月價差':
+            spread_info = source_row.get('_spread_info') if hasattr(source_row, 'get') else None
+            spread_color = spread_info.get('color', '#94a3b8') if isinstance(spread_info, dict) else '#94a3b8'
+            styles[position] = f'color:{spread_color};font-weight:700;'
+        elif column == '模擬損益':
+            pnl_color = str(source_row.get('_pnl_color', '#94a3b8')) if hasattr(source_row, 'get') else '#94a3b8'
+            styles[position] = f'color:{pnl_color};font-weight:700;'
+        elif column == '損益%':
+            pct_color = str(source_row.get('_return_pct_color', '#94a3b8')) if hasattr(source_row, 'get') else '#94a3b8'
+            styles[position] = f'color:{pct_color};font-weight:600;'
+        elif column == '支撐壓力':
+            styles[position] = 'color:#4fc3f7;font-weight:600;'
+        elif column in ('進出場點位', '觸發條件'):
+            value = str(row.get(column, ''))
+            if column == '進出場點位' and (status_style := trade_plan_text_style(value)):
+                styles[position] = status_style
+            elif any(keyword in value for keyword in ('資料不足', '不建立', '等待')):
+                styles[position] = 'color:#ffd166;'
+            elif direction == '偏多':
+                styles[position] = 'color:#ff7373;'
+            elif direction == '偏空':
+                styles[position] = 'color:#55d6a8;'
+        elif column == '當日漲停價':
+            styles[position] = 'color:#ff7373;font-weight:bold;'
+        elif column == '當日跌停價':
+            styles[position] = 'color:#55d6a8;font-weight:bold;'
+        elif column in ('當日成交口數', '未平倉量'):
+            styles[position] = 'color:#ff9800;font-weight:bold;'
+        elif column in ('所需保證金', '維持保證金'):
+            styles[position] = 'color:#90caf9;'
+        elif column == '買賣價差':
+            import re as _re
+            spread_text = str(row.get('買賣價差', ''))
+            try:
+                spread_ticks = float(_re.search(r'[\d.]+', spread_text).group())
+            except (AttributeError, TypeError, ValueError):
+                spread_ticks = None
+            styles[position] = (
+                'color:#4fc3f7;' if spread_ticks is not None and spread_ticks <= 2
+                else ('color:#ffd166;' if spread_ticks is not None else 'color:#94a3b8;')
+            )
+        elif column == '交易時段':
+            styles[position] = 'color:#c4b5fd;'
+        elif column == '訊號狀態':
+            if signal_state.startswith('✅'):
+                styles[position] = 'color:#ff7373;font-weight:bold;'
+            elif signal_state.startswith('⛔'):
+                styles[position] = 'color:#ff9800;font-weight:bold;'
+            elif signal_state.startswith('🟡'):
+                styles[position] = 'color:#ffeb3b;'
+            elif signal_state.startswith('📅'):
+                styles[position] = 'color:#c4b5fd;font-weight:600;'
+        elif column in ('可交易性', '資料狀態'):
+            value = liquidity if column == '可交易性' else data_health
+            if value.startswith('🟢'):
+                styles[position] = 'color:#00e676;'
+            elif value.startswith(('🔴', '⛔')):
+                styles[position] = 'color:#ff7373;font-weight:bold;'
+            elif value.startswith('🟡'):
+                styles[position] = 'color:#ffeb3b;'
+        elif column == '信心判讀':
+            confidence = str(row.get('信心判讀', ''))
+            if confidence.startswith('🟢'):
+                styles[position] = 'color:#00e676;font-weight:bold;'
+            elif confidence.startswith(('🟡', '🟠')):
+                styles[position] = 'color:#ffb300;font-weight:bold;'
+            elif confidence.startswith('🔴'):
+                styles[position] = 'color:#ff7373;font-weight:bold;'
+    return styles
+
+
+def render_stock_pool_futures_section(
+    stock_pool_df, strategy_mode, direction_choice, market_bias,
+    *, enhanced_layer=True, compact_table=True, notify=False, auto_enabled=False,
+):
+    """Render stock-pool linked single-stock futures (standard & small) inside the stock refresh cycle."""
+    import futures_sync
+    st.markdown('#### 🔗 股票選股池—對應個股期貨（含小型）')
+    if stock_pool_df is None or stock_pool_df.empty or '代號' not in stock_pool_df.columns:
+        st.info('目前選股池無對應的個股期貨（含小型）。')
+        return
+    universe_df = _load_stock_pool_futures_universe()
+    matched = futures_sync.filter_stock_pool_futures(
+        stock_pool_df, universe_df, include_small=True, near_month_only=True,
+    )
+    if matched.empty:
+        st.info('目前選股池無對應的個股期貨（含小型）。')
+        return
+    fut_mode = '當沖' if strategy_mode == '當沖' else '波段'
+    fut_dir = {'多': '偏多', '空': '偏空', '偏多': '偏多', '偏空': '偏空'}.get(str(direction_choice), '自動')
+    window_status = _load_settlement_window_status()
+    target_keys = set(matched['契約鍵'].astype(str)) | _settlement_far_keys(matched, universe_df, window_status)
+    quote_map = _collect_futures_quote_map(universe_df, target_keys, scope='stock_linked_futures')
+    costs = load_model_tracking_costs()
+    working = matched.copy()
+    for index, row in working.iterrows():
+        cached_q = quote_map.get(str(row['契約鍵']), {})
+        for col, val in cached_q.items():
+            if col != '交易時段':
+                set_futures_row_values(working, index, {col: val})
+        analysis = calculate_futures_strategy_levels(
+            working.loc[index], fut_mode, fut_dir, costs=costs, market_bias=market_bias,
+        )
+        set_futures_row_values(working, index, analysis)
+    if enhanced_layer:
+        working = enrich_futures_strategy_rows(working, fut_mode, market_bias)
+    record_model_table('stock_linked_futures', working, False, fut_mode, fut_dir, sync_room='stock')
+    apply_model_protection(working, False, fut_mode, 'stock_linked_futures')
+    apply_opening_reference(working, False, fut_mode)
+    display_trade_plan_levels(working, '進出場點位', hints=fut_mode == '當沖')
+    paired, window_status, advice = _apply_settlement_window_view(
+        working, universe_df, live_quotes=quote_map, window_status=window_status,
+    )
+    paired = _enrich_futures_spec_and_pnl_columns(paired, fut_mode, costs=costs)
+    in_window = bool(window_status.get('in_window'))
+    base_cols = [
+        '期貨代碼', '契約月份', '契約規格', '名稱', '收盤價', '漲跌幅', '方向',
+        '進出場點位', '模擬損益', '損益%', '支撐壓力', '訊號狀態',
+    ]
+    if in_window:
+        base_cols.insert(2, '_leg_role')
+        base_cols.insert(6, '近遠月價差')
+    extra_compact = ['信心分', '信心判讀', '市場一致', '資料狀態', '可交易性', '當日成交口數', '到期提醒']
+    extra_full = ['觸發條件', '信心分', '信心判讀', '當日漲停價', '當日跌停價', '可交易性', '資料狀態', '市場一致', '買賣價差', '量倉比', '到期提醒', '交易時段', '當日成交口數', '未平倉量', '所需保證金']
+    display_cols = base_cols + (extra_compact if compact_table else extra_full) if enhanced_layer else [
+        c for c in ('期貨代碼', '契約月份', '_leg_role', '契約規格', '名稱', '收盤價', '漲跌幅', '近遠月價差', '方向', '進出場點位', '模擬損益', '損益%', '支撐壓力', '當日成交口數')
+        if c not in ('_leg_role', '近遠月價差') or in_window
+    ]
+    for col in display_cols:
+        if col not in paired.columns:
+            paired[col] = None
+    view_df = paired[display_cols].copy()
+    view_df['收盤價'] = view_df['收盤價'].apply(fmt_price)
+    view_df['漲跌幅'] = view_df['漲跌幅'].apply(_signed_percent)
+    st.caption(
+        f"連動順序與自動更新週期同步股票選股池｜{'結算 3 日窗格：近遠月並列顯示' if in_window else '標準型 (2000股)／小型 (100股) 緊鄰排列'}"
+        f"｜{intraday_auto_status_text('stock', auto_enabled)}"
+    )
+    col_cfg = {
+        '期貨代碼': st.column_config.TextColumn(width=_content_column_width(view_df.get('期貨代碼'), 44, 70), disabled=True),
+        '契約月份': st.column_config.TextColumn(width=_content_column_width(view_df.get('契約月份'), 54, 82), disabled=True),
+        '_leg_role': st.column_config.TextColumn('月份', width=44, disabled=True),
+        '契約規格': st.column_config.TextColumn('規格', width=_content_column_width(view_df.get('契約規格'), 78, 125), disabled=True),
+        '名稱': st.column_config.TextColumn(width=_content_column_width(view_df.get('名稱'), 48, 130), disabled=True),
+        '收盤價': st.column_config.TextColumn('成交價', width=_content_column_width(view_df.get('收盤價'), 54, 96), disabled=True),
+        '漲跌幅': st.column_config.TextColumn(width=_content_column_width(view_df.get('漲跌幅'), 54, 96), disabled=True),
+        '近遠月價差': st.column_config.TextColumn(width=_content_column_width(view_df.get('近遠月價差'), 78, 150), disabled=True, help='遠月－近月與百分比；紅字正價差、綠字逆價差。'),
+        '方向': st.column_config.TextColumn(width=_content_column_width(view_df.get('方向'), 48, 86), disabled=True),
+        '進出場點位': st.column_config.TextColumn(width=_content_column_width(view_df.get('進出場點位'), 108, full_content=True), disabled=True),
+        '模擬損益': st.column_config.TextColumn(width=_content_column_width(view_df.get('模擬損益'), 66, 110), disabled=True, help='依期貨自身即時成交價與 2000／100 股乘數、雙邊手續費、滑價與 0.00002 期交稅試算。'),
+        '損益%': st.column_config.TextColumn(width=_content_column_width(view_df.get('損益%'), 54, 92), disabled=True),
+        '支撐壓力': st.column_config.TextColumn(width=_content_column_width(view_df.get('支撐壓力'), 80), disabled=True),
+        '訊號狀態': st.column_config.TextColumn(width=_content_column_width(view_df.get('訊號狀態'), 64, 140), disabled=True),
+        '信心分': st.column_config.ProgressColumn('進場信心', min_value=0, max_value=100, format='%d', width=82),
+        '信心判讀': st.column_config.TextColumn(width=_content_column_width(view_df.get('信心判讀'), 54, 96), disabled=True),
+        '當日成交口數': st.column_config.NumberColumn(format='%d', width=_content_column_width(view_df.get('當日成交口數'), 56, 100), disabled=True),
+        '未平倉量': st.column_config.NumberColumn(format='%d', width=_content_column_width(view_df.get('未平倉量'), 56, 100), disabled=True),
+        '所需保證金': st.column_config.NumberColumn(format='%,.0f', width=_content_column_width(view_df.get('所需保證金'), 62, 110), disabled=True),
+        '當日漲停價': st.column_config.NumberColumn(format='%.12g', width=_content_column_width(view_df.get('當日漲停價'), 54, 96), disabled=True),
+        '當日跌停價': st.column_config.NumberColumn(format='%.12g', width=_content_column_width(view_df.get('當日跌停價'), 54, 96), disabled=True),
+    }
+    st.container(key='stock-linked-futures-grid').dataframe(
+        view_df.style.apply(style_futures_row, axis=1, source_frame=paired),
+        column_config=col_cfg,
+        hide_index=True, width='stretch', row_height=30,
+    )
+    _render_settlement_rollover_advice(advice, window_status)
+    if enhanced_layer and notify and not working.empty:
+        signal_states = {
+            f"{row['期貨代碼']} {row['契約月份']}": str(row.get('_提示狀態', row.get('訊號狀態', '')))
+            for _, row in working.iterrows()
+        }
+        notify_signal_state_changes('stock_linked_futures', signal_states, notify, {
+            f"{row['期貨代碼']} {row['契約月份']}": f"{row['名稱']}（{row['期貨代碼']} {row['契約月份']}）{row.get('_提示摘要', '')}"
+            for _, row in working.iterrows()
+        })
+
+
 def render_futures_strategy_room():
     """期貨成交量排行、即時分析、忽略遞補與獨立計算介面。"""
     persisted_futures_state = load_futures_strategy_state()
@@ -27557,9 +27990,6 @@ def render_futures_strategy_room():
                 ).strftime('%Y/%m/%d %H:%M:%S')
                 universe = live_universe
                 st.session_state.futures_strategy_editor_revision += 1
-                refresh_strategy_ranking_snapshots(
-                    live_universe, 'futures', analysis=True,
-                )
                 persist_futures_room_state(live_universe)
                 st.toast(f"已用即時串流更新 {live_count} 個契約並重新排序", icon="📊")
             else:
@@ -27570,8 +28000,6 @@ def render_futures_strategy_room():
         refresh_official or settlement_removed_keys or not saved_universe_records
         or universe_meta.get('updated') != (saved_metadata.get('updated') if isinstance(saved_metadata, dict) else None)
     ):
-        if refresh_official:
-            refresh_strategy_ranking_snapshots(universe, 'futures', analysis=True)
         persist_futures_room_state(universe)
 
     official_date = str(universe_meta.get('updated') or '')
@@ -27724,9 +28152,6 @@ def render_futures_strategy_room():
                         str(row['契約鍵']): _safe_number(row.get('收盤價'))
                         for _, row in updated_rows.iterrows()
                     })
-                    refresh_strategy_ranking_snapshots(
-                        updated_rows, 'futures', analysis=True,
-                    )
                     persist_futures_room_state()
                     save_data_cache(
                         st.session_state.stock_data, st.session_state.ignored_stocks,
@@ -27742,24 +28167,30 @@ def render_futures_strategy_room():
                     else:
                         st.warning("找不到目前月份的實際契約；已重新讀取 Shioaji 契約檔，請確認合約月份仍在交易。")
 
+        settlement_window = _load_settlement_window_status()
+        in_settlement_window = bool(settlement_window.get('in_window'))
         futures_compact_columns = [
-            '忽略', '期貨代碼', '契約月份', '名稱', '收盤價', '漲跌幅', '方向',
-            '進出場點位', '支撐壓力', '訊號狀態', '信心分', '信心判讀', '市場一致',
+            '忽略', '期貨代碼', '契約月份', '契約規格', '名稱', '收盤價', '漲跌幅', '方向',
+            '進出場點位', '模擬損益', '損益%', '支撐壓力', '訊號狀態', '信心分', '信心判讀', '市場一致',
             '資料狀態', '可交易性', '交易時段', '當日成交口數', '未平倉量', '量倉比',
             '到期提醒', '所需保證金'
         ]
         futures_full_columns = [
-            '忽略', '期貨代碼', '契約月份', '名稱', '收盤價', '漲跌幅', '方向',
-            '進出場點位', '支撐壓力', '觸發條件', '訊號狀態', '信心分', '信心判讀',
+            '忽略', '期貨代碼', '契約月份', '契約規格', '名稱', '收盤價', '漲跌幅', '方向',
+            '進出場點位', '模擬損益', '損益%', '支撐壓力', '觸發條件', '訊號狀態', '信心分', '信心判讀',
             '當日漲停價', '當日跌停價',
             '可交易性', '資料狀態', '市場一致', '買賣價差', '量倉比', '到期提醒',
             '交易時段', '當日成交口數', '未平倉量', '所需保證金', '維持保證金'
         ]
         futures_basic_columns = [
-            '忽略', '期貨代碼', '契約月份', '名稱', '收盤價', '漲跌幅', '方向',
-            '進出場點位', '支撐壓力', '觸發條件', '當日漲停價', '當日跌停價',
+            '忽略', '期貨代碼', '契約月份', '契約規格', '名稱', '收盤價', '漲跌幅', '方向',
+            '進出場點位', '模擬損益', '損益%', '支撐壓力', '觸發條件', '當日漲停價', '當日跌停價',
             '交易時段', '當日成交口數', '未平倉量', '所需保證金', '維持保證金'
         ]
+        if in_settlement_window:
+            for col_list in (futures_compact_columns, futures_full_columns, futures_basic_columns):
+                col_list.insert(3, '_leg_role')
+                col_list.insert(8, '近遠月價差')
         if enhanced_layer:
             display_rows = enrich_futures_strategy_rows(display_rows, strategy_mode, market_bias)
             futures_display_columns = (
@@ -27774,86 +28205,21 @@ def render_futures_strategy_room():
         apply_opening_reference(display_rows, False, strategy_mode)
         display_trade_plan_levels(display_rows, '進出場點位', hints=strategy_mode == '當沖')
 
-        def style_futures_row(row, source_frame=None):
-            styles = [''] * len(row)
-            change = _safe_number(row.get('漲跌幅'), 0) or 0
-            direction = str(row.get('方向', ''))
-            signal_state = str(row.get('訊號狀態', ''))
-            liquidity = str(row.get('可交易性', ''))
-            data_health = str(row.get('資料狀態', ''))
-            source_row = source_frame.loc[row.name] if source_frame is not None and row.name in source_frame.index else row
-            limit_state = strategy_row_limit_state(source_row, stock=False)
-            if limit_state == 'up':
-                name_style = 'background-color: #ff4b4b; color: #ffffff; font-weight: bold;'
-            elif limit_state == 'down':
-                name_style = 'background-color: #00e676; color: #ffffff; font-weight: bold;'
-            elif has_trade_prediction_signal(source_row.get('進出場點位'), source_row):
-                name_style = 'background-color: #ffeb3b; color: #000000; font-weight: bold;'
-            else:
-                name_style = 'color:#ff4b4b;font-weight:bold;' if direction == '偏多' else ('color:#00c853;font-weight:bold;' if direction == '偏空' else '')
-            for position, column in enumerate(row.index):
-                if column == '名稱':
-                    styles[position] = name_style
-                elif column in ('收盤價', '漲跌幅'):
-                    styles[position] = 'color:#ff4b4b;font-weight:bold;' if change > 0 else ('color:#00c853;font-weight:bold;' if change < 0 else '')
-                elif column == '方向':
-                    styles[position] = 'color:#ff4b4b;font-weight:bold;' if direction == '偏多' else ('color:#00c853;font-weight:bold;' if direction == '偏空' else '')
-                elif column == '支撐壓力':
-                    styles[position] = 'color:#4fc3f7;font-weight:600;'
-                elif column in ('進出場點位', '觸發條件'):
-                    value = str(row.get(column, ''))
-                    if column == '進出場點位' and (status_style := trade_plan_text_style(value)):
-                        styles[position] = status_style
-                    elif any(keyword in value for keyword in ('資料不足', '不建立', '等待')):
-                        styles[position] = 'color:#ffd166;'
-                    elif direction == '偏多':
-                        styles[position] = 'color:#ff6b6b;'
-                    elif direction == '偏空':
-                        styles[position] = 'color:#35d07f;'
-                elif column == '當日漲停價':
-                    styles[position] = 'color:#ff4b4b;font-weight:bold;'
-                elif column == '當日跌停價':
-                    styles[position] = 'color:#00e676;font-weight:bold;'
-                elif column in ('當日成交口數', '未平倉量'):
-                    styles[position] = 'color:#ff9800;font-weight:bold;'
-                elif column in ('所需保證金', '維持保證金'):
-                    styles[position] = 'color:#90caf9;'
-                elif column == '買賣價差':
-                    spread_text = str(row.get('買賣價差', ''))
-                    try:
-                        spread_ticks = float(re.search(r'[\d.]+', spread_text).group())
-                    except (AttributeError, TypeError, ValueError):
-                        spread_ticks = None
-                    styles[position] = (
-                        'color:#4fc3f7;' if spread_ticks is not None and spread_ticks <= 2
-                        else ('color:#ffd166;' if spread_ticks is not None else 'color:#94a3b8;')
-                    )
-                elif column == '交易時段':
-                    styles[position] = 'color:#c4b5fd;'
-                elif column == '訊號狀態':
-                    if signal_state.startswith('✅'):
-                        styles[position] = 'color:#ff4b4b;font-weight:bold;'
-                    elif signal_state.startswith('⛔'):
-                        styles[position] = 'color:#ff9800;font-weight:bold;'
-                    elif signal_state.startswith('🟡'):
-                        styles[position] = 'color:#ffeb3b;'
-                elif column in ('可交易性', '資料狀態'):
-                    value = liquidity if column == '可交易性' else data_health
-                    if value.startswith('🟢'):
-                        styles[position] = 'color:#00e676;'
-                    elif value.startswith(('🔴', '⛔')):
-                        styles[position] = 'color:#ff4b4b;font-weight:bold;'
-                    elif value.startswith('🟡'):
-                        styles[position] = 'color:#ffeb3b;'
-                elif column == '信心判讀':
-                    confidence = str(row.get('信心判讀', ''))
-                    if confidence.startswith('🟢'):
-                        styles[position] = 'color:#00e676;font-weight:bold;'
-                    elif confidence.startswith(('🟡', '🟠')):
-                        styles[position] = 'color:#ffb300;font-weight:bold;'
-                    elif confidence.startswith('🔴'):
-                        styles[position] = 'color:#ff4b4b;font-weight:bold;'
-            return styles
+        settlement_quote_map = (
+            _collect_futures_quote_map(
+                universe,
+                _settlement_far_keys(display_rows, universe, settlement_window),
+                throttle_seconds=3.0,
+                scope='futures_settlement_far',
+            )
+            if in_settlement_window else None
+        )
+        display_rows, settlement_window, settlement_advice = _apply_settlement_window_view(
+            display_rows, universe, live_quotes=settlement_quote_map, window_status=settlement_window,
+        )
+        display_rows = _enrich_futures_spec_and_pnl_columns(
+            display_rows, strategy_mode, costs=load_model_tracking_costs(),
+        )
 
         def futures_column_config(frame=None, include_ignore=True):
             """依實際儲存格內容收合欄寬，長訊息保留完整可讀空間。"""
@@ -27865,6 +28231,8 @@ def render_futures_strategy_room():
                 '忽略': st.column_config.CheckboxColumn('隱藏', width=40),
                 '期貨代碼': st.column_config.TextColumn(width=content_width('期貨代碼', 44, 70), disabled=True),
                 '契約月份': st.column_config.TextColumn(width=content_width('契約月份', 54, 82), disabled=True),
+                '_leg_role': st.column_config.TextColumn('月份', width=44, disabled=True),
+                '契約規格': st.column_config.TextColumn('規格', width=content_width('契約規格', 78, 125), disabled=True),
                 '名稱': st.column_config.TextColumn(width=content_width('名稱', 48, 130), disabled=True),
                 '交易時段': st.column_config.TextColumn(
                     width=content_width('交易時段', 54, 100), disabled=True,
@@ -27873,6 +28241,15 @@ def render_futures_strategy_room():
                 '當日成交口數': st.column_config.NumberColumn(format='%d', width=content_width('當日成交口數', 56, 100), disabled=True),
                 '未平倉量': st.column_config.NumberColumn(format='%d', width=content_width('未平倉量', 56, 100), disabled=True),
                 '方向': st.column_config.TextColumn(width=content_width('方向', 48, 86), disabled=True),
+                '近遠月價差': st.column_config.TextColumn(
+                    width=content_width('近遠月價差', 78, 150), disabled=True,
+                    help='遠月－近月與百分比；紅字正價差、綠字逆價差。遠月無成交價時改用中價估算或顯示「—」。',
+                ),
+                '模擬損益': st.column_config.TextColumn(
+                    width=content_width('模擬損益', 66, 110), disabled=True,
+                    help='依期貨自身即時成交價與契約乘數（個股期 2000／100 股、指數期點值、ETF 期貨乘數）、雙邊手續費、滑價與 0.00002 期交稅試算。',
+                ),
+                '損益%': st.column_config.TextColumn(width=content_width('損益%', 54, 92), disabled=True),
                 '支撐壓力': st.column_config.TextColumn(width=content_width('支撐壓力', 80), disabled=True),
                 '進出場點位': st.column_config.TextColumn(width=content_width('進出場點位', 108, full_content=True), disabled=True, help='進＝進場價、目＝目標價、停＝停損價、防＝減少虧損、本＝預估保本、保＝保護獲利。保 ≈ 是預估啟動價。待進場或觸價仍需確認成交，已進場代表模型持倉。⚠ 表示證據待確認。'),
                 '觸發條件': st.column_config.TextColumn(width=content_width('觸發條件', 72), disabled=True, help='條件成立後才評估進場；未成立時不以預判價直接下單。'),
@@ -27927,8 +28304,17 @@ def render_futures_strategy_room():
                 hide_index=True, width='stretch', row_height=30,
                 key=futures_editor_key
             )
+            near_key_by_group = {
+                str(row.get('_pair_group_id')): str(row['契約鍵'])
+                for _, row in display_rows.iterrows()
+                if row.get('_pair_group_id') and row.get('_leg_role') != '遠月'
+            }
             display_key_map = {
-                f"{row['期貨代碼']}:{row['契約月份']}": str(row['契約鍵'])
+                f"{row['期貨代碼']}:{row['契約月份']}": (
+                    near_key_by_group.get(str(row.get('_pair_group_id')), str(row['契約鍵']))
+                    if row.get('_leg_role') == '遠月'
+                    else str(row['契約鍵'])
+                )
                 for _, row in display_rows.iterrows()
             }
             hidden_rows = edited[edited['忽略'] == True]
@@ -27941,17 +28327,20 @@ def render_futures_strategy_room():
                 persist_futures_room_state()
                 st.rerun()
 
-            render_strategy_ranking(display_rows, strategy_mode, '期貨', allow_refresh=not futures_auto_enabled,
-                                    ranking_universe=universe)
+            _render_settlement_rollover_advice(settlement_advice, settlement_window)
 
         if enhanced_layer and not display_rows.empty:
+            notify_rows = (
+                display_rows[display_rows['_leg_role'] != '遠月']
+                if '_leg_role' in display_rows.columns else display_rows
+            )
             signal_states = {
                 f"{row['期貨代碼']} {row['契約月份']}": str(row.get('_提示狀態', row.get('訊號狀態', '')))
-                for _, row in display_rows.iterrows()
+                for _, row in notify_rows.iterrows()
             }
             notify_signal_state_changes('futures', signal_states, futures_notify, {
                 f"{row['期貨代碼']} {row['契約月份']}": f"{row['名稱']}（{row['期貨代碼']} {row['契約月份']}）{row.get('_提示摘要', '')}"
-                for _, row in display_rows.iterrows()
+                for _, row in notify_rows.iterrows()
             })
         if callable(_flush_sound := globals().get('flush_alert_sound')):
             _flush_sound()
@@ -27959,9 +28348,9 @@ def render_futures_strategy_room():
         if st.session_state.pop('_futures_manual_refresh', False):
             refresh_futures_live_data()
 
-        return futures_column_config, style_futures_row, futures_display_columns, futures_compact_columns, futures_full_columns, futures_basic_columns
+        return futures_column_config, futures_display_columns, futures_compact_columns, futures_full_columns, futures_basic_columns
 
-    (futures_column_config, style_futures_row, futures_display_columns, futures_compact_columns,
+    (futures_column_config, futures_display_columns, futures_compact_columns,
      futures_full_columns, futures_basic_columns) = render_futures_main_table(display_rows)
 
     if st.session_state.futures_strategy_ignored:
@@ -28094,6 +28483,22 @@ def render_futures_strategy_room():
             independent_columns = [
                 column for column in independent_source_columns if column != '忽略'
             ]
+            indep_window = _load_settlement_window_status()
+            indep_quotes = (
+                _collect_futures_quote_map(
+                    universe,
+                    _settlement_far_keys(independent_rows, universe, indep_window),
+                    throttle_seconds=3.0,
+                    scope='futures_indep_settlement_far',
+                )
+                if indep_window.get('in_window') else None
+            )
+            independent_rows, indep_window, indep_advice = _apply_settlement_window_view(
+                independent_rows, universe, live_quotes=indep_quotes, window_status=indep_window,
+            )
+            independent_rows = _enrich_futures_spec_and_pnl_columns(
+                independent_rows, strategy_mode, costs=load_model_tracking_costs(),
+            )
             for column in independent_columns:
                 if column not in independent_rows.columns:
                     independent_rows[column] = None
@@ -28105,10 +28510,7 @@ def render_futures_strategy_room():
                 column_config=futures_column_config(independent_display, include_ignore=False),
                 hide_index=True, width='stretch', row_height=30
             )
-            render_strategy_ranking(
-                independent_rows, strategy_mode, '期貨獨立計算',
-                ranking_universe=universe,
-            )
+            _render_settlement_rollover_advice(indep_advice, indep_window)
 
     render_futures_independent_table()
 
@@ -30188,8 +30590,6 @@ if tab1.open and stock_strategy_tab.open:
                     hide_index=True, width='stretch' if risk_preview_enabled else 'content', num_rows="fixed", key=stock_editor_key
                 )
 
-                render_strategy_ranking(df_display, strategy_mode, '股票', allow_refresh=not stock_auto_enabled)
-
                 if not edited_df.empty:
                     trigger_rerun = False
                     if "移除" in edited_df.columns:
@@ -30221,6 +30621,19 @@ if tab1.open and stock_strategy_tab.open:
                             st.rerun()
 
                     if trigger_rerun: st.rerun()
+
+                render_stock_pool_futures_section(
+                    df_display,
+                    strategy_mode,
+                    st.session_state.get('risk_filter_direction', '系統自動'),
+                    market_bias,
+                    enhanced_layer=risk_preview_enabled,
+                    compact_table=stock_compact_table,
+                    notify=stock_notify,
+                    auto_enabled=stock_auto_enabled,
+                )
+                if callable(_flush_sound := globals().get('flush_alert_sound')):
+                    _flush_sound()
 
                 df_curr = st.session_state.stock_data
                 if not df_curr.empty:
@@ -30838,10 +31251,6 @@ if tab1.open and stock_strategy_tab.open:
                                 "戰略備註": st.column_config.TextColumn("戰略備註", width=note_width_px)
                             },
                             hide_index=True, width='content', key="indep_table_output"
-                        )
-
-                        render_strategy_ranking(
-                            df_indep, indep_strategy_mode, '股票獨立計算',
                         )
 
                 render_stock_independent_table()
