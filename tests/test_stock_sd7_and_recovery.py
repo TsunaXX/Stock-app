@@ -298,7 +298,15 @@ def test_sd8_blocks_counter_trend_daily_pullback_counter_ma5_and_dead_volume():
     assert not short_plan or short_plan.get('label') != '回測'
 
     # 2. Global counter-MA5 >= 5% blocks adaptive daytrade even when setup is a valid pullback/breakout.
-    blocked_ma5 = ns['calculate_daytrade_filter_result'](rally_row, '空頭', market_lists_updated=True, costs=mt.DEFAULT_COSTS)
+    blocked_adverse = ns['calculate_daytrade_filter_result'](rally_row, '空頭', market_lists_updated=True, costs=mt.DEFAULT_COSTS)
+    assert not blocked_adverse['eligible']
+
+    rally_ma5 = {
+        **rally_row, '_stock_market_bias': '盤整',
+        '_daytrade_close': 72.4, '_daytrade_or_low': 72.5,
+        '_daytrade_completed_first': 73.0, '_daytrade_completed_second': 72.4,
+    }
+    blocked_ma5 = ns['calculate_daytrade_filter_result'](rally_ma5, '空頭', market_lists_updated=True, costs=mt.DEFAULT_COSTS)
     assert not blocked_ma5['eligible'] and '逆日 5 日線' in blocked_ma5['rule']
 
     # Also reproduce 12/24 6690: short Opening Range Alternative at 393 vs MA5 363.5 (-8.1%) blocked.
@@ -310,6 +318,7 @@ def test_sd8_blocks_counter_trend_daily_pullback_counter_ma5_and_dead_volume():
         '_daytrade_close': 393.0, '_daytrade_vwap': 402.5,
         '_daytrade_or_high': 408.0, '_daytrade_or_low': 393.5,
         '_daytrade_volume_ratio': 1.13, '_daytrade_recent_volume_ratio': 1.33,
+        '_stock_market_bias': '盤整',
     }
     blocked_6690 = ns['calculate_daytrade_filter_result'](or_counter_ma5, '空頭', market_lists_updated=True, costs=mt.DEFAULT_COSTS)
     assert not blocked_6690['eligible'] and '逆日 5 日線' in blocked_6690['rule']
@@ -338,12 +347,12 @@ def test_sd8_blocks_counter_trend_daily_pullback_counter_ma5_and_dead_volume():
     now = datetime.now().strftime('%Y/%m/%d %H:%M:%S')
     sample_row = pd.DataFrame([{
         '代號': '2330', '名稱': '台積電', '收盤價': 104.5, '_strategy_close': 104.5,
-        '_ma5': 100.0, '_risk_ma20': 99.0, '_risk_atr14': 4.0,
+        '_ma5': 100.0, '_risk_ma20': 99.0, '_risk_atr14': 10.0,
         '_plan_prev_high': 101.0, '_plan_prev_low': 98.0, '_stock_daily_pattern': {},
         '_交易日漲停價': 110.0, '_交易日跌停價': 90.0,
         '_quote_time': now, '_data_stale': False,
         '_daytrade_adaptive': True, '_daytrade_phase': '開盤區間完成',
-        '_daytrade_open_confirmed': True, '_daytrade_data_time': now,
+        '_daytrade_open_confirmed': True, '_daytrade_data_time': '2026/12/29 10:00:00',
         '_daytrade_open': 100.0, '_daytrade_vwap': 100.0, '_daytrade_close': 104.5,
         '_daytrade_or_high': 101.5, '_daytrade_or_low': 99.0,
         '_daytrade_completed_first': 101.2, '_daytrade_completed_second': 101.8,

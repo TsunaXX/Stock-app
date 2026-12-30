@@ -4090,9 +4090,11 @@ def test_stock_local_volume_uses_same_five_completed_minutes():
     row = metrics(bars)
     assert row['_daytrade_recent_volume_ratio'] == 1.5 and row['_daytrade_volume_ratio'] < 1
     evaluate = ns['calculate_daytrade_filter_result']
-    assert '近5分放量' in evaluate(row, '多頭')['rule']
-    assert not evaluate({**row, '_daytrade_recent_volume_ratio': 1.49}, '多頭')['eligible']
-    assert not evaluate({**row, '_daytrade_confirmation': ''}, '多頭')['eligible']
+    assert not evaluate(row, '多頭')['eligible']
+    eligible_row = {**row, '_daytrade_volume_ratio': 0.5}
+    assert '近5分放量' in evaluate(eligible_row, '多頭')['rule']
+    assert not evaluate({**eligible_row, '_daytrade_recent_volume_ratio': 1.49}, '多頭')['eligible']
+    assert not evaluate({**eligible_row, '_daytrade_confirmation': ''}, '多頭')['eligible']
     assert metrics(bars.drop(pd.Timestamp('2026-12-02 10:27')))['_daytrade_recent_volume_ratio'] is None
 
 

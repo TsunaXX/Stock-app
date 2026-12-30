@@ -331,8 +331,8 @@ def test_fresh_reentry_quiet_stock_gap_checks_cumulative_volume(tmp_path, volume
 
 
 @pytest.mark.parametrize(('volumes', 'should_replan'), [
-    ((5, 1005), True),   # Quiet gap (> 30s) with zero missing volume keeps cleared state
-    ((5, 1020), False),  # Missing 15 shares resets cleared state and blocks replan
+    ((5, 1006), True),   # Quiet gap (> 30s) with zero missing volume keeps cleared state
+    ((5, 1020), False),  # Missing shares resets cleared state and blocks replan
 ])
 def test_replan_quiet_stock_gap_checks_cumulative_volume(tmp_path, volumes, should_replan):
     first = seed('股票', '當沖', 進場價=89.1, 停損價=88.1, 目標價=91.5, 跳動點=0.1)
@@ -347,10 +347,10 @@ def test_replan_quiet_stock_gap_checks_cumulative_volume(tmp_path, volumes, shou
     assert inv['狀態'] == '訊號失效' and inv['前次累計成交量'] == 1000
 
     # Tick 2 (10s later) clears the invalidated plan while price is still below old entry.
-    t2 = quote(88.5, 11, 序號=3, 串流識別='desktop:0', 股票成交量=(0, 1000))
-    tracker.process([], {key: {**sample(first, 88.5, 11, allowed=False), **t2, '成交證據': [t2]}})
+    t2 = quote(88.5, 11, 序號=3, 串流識別='desktop:0', 股票成交量=(1, 1001))
+    tracker.process([], {key: {**sample(first, 88.5, 11, allowed=False, 候選診斷={'方向': first['方向']}), **t2, '成交證據': [t2]}})
     cleared_row = tracker.records()[0]
-    assert cleared_row.get('新計畫解除') is not None and cleared_row.get('新計畫前次累計成交量') == 1000
+    assert cleared_row.get('新計畫解除') is not None and cleared_row.get('新計畫前次累計成交量') == 1001
 
     # Tick 3 arrives 45s later (> 30s default gap limit) with a fresh revalidated candidate.
     candidate = seed('股票', '當沖', 進場價=90.6, 停損價=89.6, 目標價=93.0, 跳動點=0.1)

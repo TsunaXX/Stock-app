@@ -353,7 +353,7 @@ def pullback_setup(row, direction, move, rounded, tick_fn):
         return None
     if ma5 is not None and -side * (entry - ma5) >= 0.05 * ma5:
         return None
-    if side * (close - entry) < 0 and (recent is None or recent < 0.90):
+    if side * (close - entry) < 0 and ((recent is not None and recent < 0.90) or (recent is None and (vol is None or vol < 1.0))):
         return None
     raw_stop = move(min(pullback_extreme, vwap) if side > 0 else max(pullback_extreme, vwap), -side)
     raw_risk = side * (entry - raw_stop)

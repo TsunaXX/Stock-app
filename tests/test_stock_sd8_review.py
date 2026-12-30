@@ -83,6 +83,9 @@ def test_sd8_pullback_blocks_early_open_far_entry_vwap_and_weak_pretrigger():
     # 12/29 2464: pre-trigger (close < entry) with recent_volume_ratio=0.87 (< 0.90)
     weak_pretrigger = _base_pullback(_daytrade_recent_volume_ratio=0.87)
     assert stock_day.pullback_setup(weak_pretrigger, '多頭', _move, _round, _tick_fn) is None
+    # Missing recent ratio: vol=0.8 blocked, vol=1.5 allowed
+    assert stock_day.pullback_setup(_base_pullback(_daytrade_recent_volume_ratio=None, _daytrade_volume_ratio=0.8), '多頭', _move, _round, _tick_fn) is None
+    assert stock_day.pullback_setup(_base_pullback(_daytrade_recent_volume_ratio=None, _daytrade_volume_ratio=1.5), '多頭', _move, _round, _tick_fn) is not None
 
     # Flat non-turning bar (close == last_close and last_close <= prev_close) rejected
     flat = _base_pullback(_daytrade_close=194.5, _daytrade_last_bar_close=194.5, _daytrade_prev_bar_close=194.5)
