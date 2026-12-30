@@ -259,6 +259,7 @@ def _stream_payload(api, payload, security_type):
         if number is not None:
             values[field] = number
 
+    has_book_attr = any(hasattr(payload, field) for field in ('bid_price', 'ask_price', 'bid_volume', 'ask_volume'))
     for field in ('bid_price', 'ask_price', 'bid_volume', 'ask_volume'):
         raw = getattr(payload, field, None)
         if raw is not None:
@@ -281,6 +282,13 @@ def _stream_payload(api, payload, security_type):
         values['sell_volume'] = ask_volume
 
     close = values.get('close')
+    if close is not None and close <= 0:
+        # Ignore zero/negative close placeholders (common on limit-locked or book-only
+        # QuoteSTKv1/QuoteFOPv1 updates) so they never wipe valid prices or produce -100%.
+        values.pop('close', None)
+        for derived in ('price_chg', 'pct_chg', 'change_price', 'change_rate'):
+            values.pop(derived, None)
+        close = None
     change = values.get('price_chg', values.get('change_price'))
     reference = values.get('reference')
     if reference is None and close is not None and change is not None and close - change > 0:
@@ -307,27 +315,64 @@ def _stream_payload(api, payload, security_type):
                 prior = state['quotes'].get(code, {}).get('updated_at')
                 if prior and updated_at < prior and state['quotes'][code].get('source') == 'stream':
                     return
-                if updated_at >= books.get(code, {}).get('time', updated_at):
-                    frame = {'time': updated_at}
-                    if (not trial and not getattr(payload, 'suspend', False)
-                            and getattr(payload, 'datetime', None) is not None
-                            and not state.get('connection_down')):
-                        for field in ('bid_price', 'ask_price', 'bid_volume', 'ask_volume'):
-                            if field in values:
-                                frame[field] = values[field]
-                    books[code] = frame
+                invalid_book_state = (
+                    trial or getattr(payload, 'suspend', False)
+                    or getattr(payload, 'datetime', None) is None
+                    or state.get('connection_down')
+                )
+                prev_book = books.get(code)
+                if invalid_book_state or has_book_attr or prev_book is None or prev_book.get('time', updated_at).date() != updated_at.date():
+                    if updated_at >= books.get(code, {}).get('time', updated_at):
+                        frame = {'time': updated_at}
+                        if not invalid_book_state:
+                            for field in ('bid_price', 'ask_price', 'bid_volume', 'ask_volume'):
+                                if field in values:
+                                    frame[field] = values[field]
+                        books[code] = frame
                 if (getattr(payload, 'suspend', False) or state.get('connection_down')
                         or (trial and (not close or close <= 0))):
                     state.get('stock_intraday_trials', {}).pop(code, None)
                     return
                 if not trial:
                     previous_trade = state['quotes'].get(code, {})
-                    same_total = (prior and prior.date() == updated_at.date()
-                                  and previous_trade.get('source') == 'stream'
-                                  and values.get('total_volume') is not None
-                                  and values['total_volume'] == previous_trade.get('total_volume')
-                                  and 'bid_volume' in values and 'ask_volume' in values)
+                    same_day_stream = (
+                        prior and prior.date() == updated_at.date()
+                        and previous_trade.get('source') == 'stream'
+                    )
+                    prev_total = previous_trade.get('total_volume')
+                    cur_total = values.get('total_volume')
+                    same_total = (
+                        same_day_stream
+                        and cur_total is not None
+                        and cur_total == prev_total
+                        and 'bid_volume' in values and 'ask_volume' in values
+                    )
                     if not close or close <= 0 or (values.get('volume') or 0) <= 0 or same_total:
+                        # Keep display-only prices/books for limit-locked or quiet stocks
+                        # without advancing stream trade timestamps or model tick evidence.
+                        if close and close > 0 and getattr(payload, 'datetime', None) is not None:
+                            book_values = dict(values)
+                            book_values['source'] = 'stream_book'
+                            if not same_day_stream:
+                                prev_obs = previous_trade if (prior and prior.date() == updated_at.date()) else {}
+                                obs_total = prev_obs.get('total_volume')
+                                if obs_total is None or cur_total is None or cur_total >= obs_total:
+                                    merged_obs = dict(prev_obs)
+                                    merged_obs.update(book_values)
+                                    state['quotes'][code] = merged_obs
+                                    for requested, target in list(state['aliases'].items()):
+                                        if target == code:
+                                            state['quotes'][requested] = merged_obs
+                            elif cur_total is not None and prev_total is not None and cur_total > prev_total:
+                                # A trade was coalesced/missed while cumulative volume rose;
+                                # expose it to display via snapshot_seeds only.
+                                seed_store = state.setdefault('snapshot_seeds', {})
+                                seed_prev = seed_store.get(code, {})
+                                seed_prev_vol = seed_prev.get('total_volume')
+                                if (seed_prev.get('updated_at') is None
+                                        or seed_prev['updated_at'].date() != updated_at.date()
+                                        or seed_prev_vol is None or cur_total >= seed_prev_vol):
+                                    seed_store[code] = dict(book_values)
                         return  # Book-only updates are not new trades.
             slot = ('stock_trial_quotes' if trial and clock < dt_time(9)
                     else 'stock_intraday_trials' if trial and clock < dt_time(13, 30)
@@ -359,6 +404,11 @@ def _stream_payload(api, payload, security_type):
         previous = state['quotes'].get(code, {})
         if security_type == 'STK' and previous.get('updated_at') and previous['updated_at'].date() != updated_at.date():
             previous = {}
+        if security_type != 'STK' and close is None and (previous.get('close') or 0) > 0:
+            # Keep previous valid close/change on book-only packets with no trade price.
+            for keep in ('open', 'high', 'low', 'avg_price'):
+                if values.get(keep) == 0 and (previous.get(keep) or 0) > 0:
+                    values.pop(keep, None)
         previous.update(values)
         state['quotes'][code] = previous
         buffer = state.get('model_tick_buffers', {}).get(code)
@@ -366,7 +416,7 @@ def _stream_payload(api, payload, security_type):
         trade_evidence = security_type != 'FOP' or not code.startswith('TMF') or (
             (values.get('volume') or 0) > 0 and not getattr(payload, 'simtrade', False)
         )
-        if buffer is not None and trade_evidence and close is not None and getattr(payload, 'datetime', None) is not None:
+        if buffer is not None and trade_evidence and close is not None and close > 0 and getattr(payload, 'datetime', None) is not None:
             sequence = state.setdefault('model_tick_sequences', {}).get(code, 0) + 1
             state['model_tick_sequences'][code] = sequence
             identity = f"{id(api)}:{state.get('model_stream_epoch', 0)}:{state.get('model_buffer_epochs', {}).get(code, 0)}"
@@ -606,6 +656,14 @@ def _stream_store_snapshot(api, contract, snapshot):
         number = _stream_number(getattr(snapshot, field, None))
         if number is not None:
             values[field] = number
+    raw_ts = getattr(snapshot, 'ts', None)
+    if raw_ts is not None:
+        try:
+            parsed_ts = pd.to_datetime(raw_ts, utc=True, errors='coerce')
+            if pd.notna(parsed_ts):
+                values['snapshot_ts'] = parsed_ts.tz_convert('Asia/Taipei').tz_localize(None).to_pydatetime()
+        except (TypeError, ValueError, OverflowError):
+            pass
     with state['lock']:
         seed_store = state.setdefault('snapshot_seeds', {})
         connection_down = bool(state.get('connection_down'))
@@ -620,6 +678,17 @@ def _stream_store_snapshot(api, contract, snapshot):
                 and _stream_datetime(prev_time).date() == values['updated_at'].date()
             )
             if preserve_stream:
+                continue
+            preserve_newer_book = (
+                not connection_down
+                and previous.get('source') == 'stream_book'
+                and prev_time is not None
+                and _stream_datetime(prev_time).date() == values['updated_at'].date()
+                and values.get('total_volume') is not None
+                and previous.get('total_volume') is not None
+                and values['total_volume'] < previous['total_volume']
+            )
+            if preserve_newer_book:
                 continue
             updated = dict(previous)
             updated.update(values)
@@ -748,6 +817,88 @@ def get_stream_quotes(api, contracts, snapshot_fallback=True, subscribe=True):
                     continue
             results[index] = cached or seed_quote
     return results
+
+
+def _seed_missing_or_quiet_display_snapshots(api, contracts, now_tw=None, *, quiet_interval=45, cold_interval=30):
+    """Fetch bounded, throttled snapshots for cold-start or silent/limit-locked contracts.
+
+    Display-only: writes via _stream_store_snapshot so existing same-day stream trade
+    evidence in state['quotes'] and model_tick_buffers is never clobbered.
+    """
+    contracts = [c for c in (contracts or ()) if c is not None]
+    if api is None or not contracts or not callable(getattr(api, 'snapshots', None)):
+        return {}
+    state = _stream_state(api)
+    now_local = _stream_datetime(now_tw) if now_tw is not None else datetime.now(pytz.timezone('Asia/Taipei')).replace(tzinfo=None)
+    now_mono = time.monotonic()
+    to_fetch = []
+    with state['lock']:
+        if state.get('connection_down') or state.get('auth_error') or state.get('retired'):
+            return {}
+        retry_map = state.setdefault('snapshot_retry_after', {})
+        for contract in contracts:
+            codes = _stream_contract_codes(contract)
+            if not codes:
+                continue
+            key = codes[0]
+            if not _is_contract_stream_session(contract, now_local):
+                continue
+            quote = None
+            for code in codes:
+                quote = state['quotes'].get(code)
+                if quote:
+                    break
+                alias = state['aliases'].get(code)
+                if alias:
+                    quote = state['quotes'].get(alias)
+                    if quote:
+                        break
+            updated = _stream_datetime(quote.get('updated_at')) if quote and quote.get('updated_at') is not None else None
+            has_same_day_price = bool(
+                quote and updated is not None and updated.date() == now_local.date()
+                and (_stream_number(quote.get('close'), 0) or 0) > 0
+            )
+            if not has_same_day_price:
+                if now_mono >= retry_map.get(key, 0):
+                    retry_map[key] = now_mono + cold_interval
+                    to_fetch.append(contract)
+            elif updated is not None and (now_local - updated).total_seconds() >= 30:
+                if now_mono >= retry_map.get(key, 0):
+                    retry_map[key] = now_mono + quiet_interval
+                    to_fetch.append(contract)
+    seeded = {}
+    for start in range(0, len(to_fetch), 30):
+        batch = to_fetch[start:start + 30]
+        try:
+            snapshots = api.snapshots(batch) or []
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            report_shioaji_stream_failure(api, exc)
+            snapshots = []
+        by_code = {
+            str(getattr(s, 'code', '')): s for s in snapshots
+            if getattr(s, 'code', None)
+        }
+        for contract in batch:
+            contract_codes = _stream_contract_codes(contract)
+            snap = next((by_code[c] for c in contract_codes if c in by_code), None)
+            if snap is None:
+                try:
+                    single = api.snapshots([contract]) or []
+                except BaseException as exc:
+                    if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                        raise
+                    report_shioaji_stream_failure(api, exc)
+                    single = []
+                snap = single[0] if single else None
+            if snap is None:
+                continue
+            seed_quote = _stream_store_snapshot(api, contract, snap)
+            if seed_quote is not None:
+                for c in contract_codes:
+                    seeded[c] = seed_quote
+    return seeded
 
 
 def merge_stream_quote_into_intraday(df, quote, interval):
@@ -18946,7 +19097,7 @@ def enrich_futures_strategy_rows(rows, strategy_mode, market_bias='盤整'):
         )
         spread_ticks = (
             (ask - bid) / tick
-            if tick is not None and bid is not None and ask is not None and ask >= bid and tick > 0
+            if tick is not None and bid is not None and ask is not None and bid > 0 and ask > 0 and ask >= bid and tick > 0
             else None
         )
         quote_time = row.get('報價時間')
@@ -24610,6 +24761,94 @@ def background_intraday_rows(room, rows, visible_codes=None, strategy_mode='當�
         except Exception as exc:
             tracker.health['錯誤次數'] += 1
             tracker.error = '訊號記錄待補：' + type(exc).__name__
+        # Display-only cold-start/silent-quote seeding (runs AFTER model_tracking_samples so
+        # snapshots never impersonate live stream ticks or enter model evidence).
+        seeder = globals().get('_seed_missing_or_quiet_display_snapshots')
+        if callable(seeder) and not refreshed.empty:
+            now_tw_seed = datetime.now(pytz.timezone('Asia/Taipei'))
+            now_local = now_tw_seed.replace(tzinfo=None)
+            contract_entries = []
+            for row_idx, r in refreshed.iterrows():
+                c = (get_shioaji_stock_contract(api, r.get('代號')) if stock
+                     else resolve_shioaji_futures_contract(api, r.get('期貨代碼'), r.get('契約月份')))
+                if c is not None:
+                    contract_entries.append((row_idx, c))
+            if contract_entries:
+                seeded_map = seeder(api, [c for _, c in contract_entries], now_tw_seed)
+                refreshed = refreshed.copy().astype(object)
+                for row_idx, contract in contract_entries:
+                    codes_for_c = (_stream_contract_codes(contract)
+                                   if callable(globals().get('_stream_contract_codes'))
+                                   else [str(getattr(contract, 'code', ''))])
+                    cached = _stream_quote_for_contract(api, contract) if callable(globals().get('_stream_quote_for_contract')) else None
+                    seed_q = next((seeded_map[c] for c in codes_for_c if c in seeded_map), None) if seeded_map else None
+                    cached_src = getattr(cached, 'source', None) if cached is not None else None
+                    cached_time = _stream_datetime(getattr(cached, 'updated_at', None)) if cached is not None and getattr(cached, 'updated_at', None) is not None else None
+                    cached_fresh_stream = bool(
+                        cached_src == 'stream' and cached_time is not None
+                        and -2 <= (now_local - cached_time).total_seconds() <= 30
+                    )
+                    if cached_fresh_stream:
+                        continue
+                    candidate = None
+                    if seed_q is not None and (_safe_number(getattr(seed_q, 'close', None)) or 0) > 0:
+                        seed_vol = _safe_number(getattr(seed_q, 'total_volume', None))
+                        cached_vol = _safe_number(getattr(cached, 'total_volume', None)) if cached is not None else None
+                        if (cached is None or cached_time is None or cached_time.date() != now_local.date()
+                                or cached_src in ('snapshot_seed', 'stream_book')
+                                or (seed_vol is not None and cached_vol is not None and seed_vol > cached_vol)):
+                            candidate = seed_q
+                    if candidate is None and cached is not None and cached_time is not None and cached_time.date() == now_local.date():
+                        if cached_src in ('snapshot_seed', 'stream_book') and (_safe_number(getattr(cached, 'close', None)) or 0) > 0:
+                            candidate = cached
+                    if candidate is None:
+                        continue
+                    cand_price = _safe_number(getattr(candidate, 'close', None))
+                    if cand_price is None or cand_price <= 0:
+                        continue
+                    cand_rate = snapshot_change_rate(candidate, cand_price)
+                    cand_time = getattr(candidate, 'snapshot_ts', None) or _stream_datetime(getattr(candidate, 'updated_at', now_tw_seed))
+                    cand_time_text = cand_time.strftime('%Y/%m/%d %H:%M:%S')
+                    if stock:
+                        updates = {
+                            '收盤價': cand_price,
+                            '_quote_bid': _safe_number(getattr(candidate, 'buy_price', None)),
+                            '_quote_ask': _safe_number(getattr(candidate, 'sell_price', None)),
+                            '_quote_time': cand_time_text,
+                        }
+                        if cand_rate is not None:
+                            updates['漲跌幅'] = cand_rate
+                            updates['成交價價差'] = price_change_amount(cand_price, cand_rate)
+                        limit_ctx = stock_snapshot_limit_context(candidate, cand_price, cand_rate, now_tw=now_tw_seed)
+                        if limit_ctx:
+                            updates.update({
+                                '_交易日漲停價': limit_ctx['today_up'],
+                                '_交易日跌停價': limit_ctx['today_down'],
+                                '當日漲停價': limit_ctx['display_up'],
+                                '當日跌停價': limit_ctx['display_down'],
+                            })
+                        set_futures_row_values(refreshed, row_idx, updates)
+                    else:
+                        updates = {
+                            '收盤價': cand_price,
+                            '買價': _safe_number(getattr(candidate, 'buy_price', None)),
+                            '賣價': _safe_number(getattr(candidate, 'sell_price', None)),
+                            '報價時間': cand_time_text,
+                        }
+                        if cand_rate is not None:
+                            updates['漲跌幅'] = cand_rate
+                        for dst, src_field in (('當日高', 'high'), ('當日低', 'low')):
+                            val = _safe_number(getattr(candidate, src_field, None))
+                            if val is not None and val > 0:
+                                updates[dst] = val
+                        vol_val = _safe_number(getattr(candidate, 'total_volume', None))
+                        if vol_val is not None:
+                            updates['當日成交口數'] = int(vol_val)
+                        lim_up, lim_down = shioaji_contract_limits(api, contract)
+                        if lim_up is not None:
+                            updates['當日漲停價'] = lim_up
+                            updates['當日跌停價'] = lim_down
+                        set_futures_row_values(refreshed, row_idx, updates)
         return refreshed, count
 
     if worker is None:
@@ -25746,7 +25985,7 @@ def model_tracking_samples(rows, stock, mode, direction_choice, config, seconds,
             if mode == '當沖' and tick and tick > 0:
                 bid = _safe_number(row.get('買價'))
                 ask = _safe_number(row.get('賣價'))
-                spread_ticks = (ask - bid) / tick if bid is not None and ask is not None and ask >= bid else None
+                spread_ticks = (ask - bid) / tick if bid is not None and ask is not None and bid > 0 and ask > 0 and ask >= bid else None
                 if spread_ticks is not None and spread_ticks > 3:
                     eligible = False
                     rule = f'觀察：買賣價差 {spread_ticks:.0f} 跳過寬'
@@ -26880,7 +27119,7 @@ def get_strategy_intraday_history(api, contract, asset='stock', wait=False, copy
         if state.get('connection_down') or state.get('auth_error') or state.get('retired') or entry['epoch'] != state.get('model_stream_epoch', 0):
             return pd.DataFrame()
     quote = _stream_quote_for_contract(api, contract)
-    if asset == 'stock' and quote is not None and getattr(quote, 'source', None) == 'snapshot_seed':
+    if asset == 'stock' and quote is not None and getattr(quote, 'source', None) in ('snapshot_seed', 'stream_book'):
         quote = None
     if asset == 'stock' and not entry['data'].empty and quote is not None:
         import stock_history as _stock_history
@@ -27048,7 +27287,8 @@ def refresh_daytrade_metrics_for_codes(stock_data, sj_logged_in=False, sj_api=No
                 seen_time = getattr(seen, 'updated_at', None)
                 quiet_stream = (
                     connection_ok and seen is not None
-                    and getattr(seen, 'source', None) == 'stream'
+                    and getattr(seen, 'source', None) in ('stream', 'stream_book', 'snapshot_seed')
+                    and (getattr(seen, 'close', None) or 0) > 0
                     and seen_time is not None
                     and _stream_datetime(seen_time).date() == now_tw.date()
                 )
@@ -27492,16 +27732,34 @@ def _collect_futures_quote_map(universe_df, target_keys=None, *, throttle_second
             key_by_contract.append(str(row['契約鍵']))
     if contracts:
         sync_strategy_stream_scope(api, contracts, scope)
-        snapshots = get_stream_quotes(api, contracts, snapshot_fallback=False)
-        for key_str, snap in zip(key_by_contract, snapshots or []):
-            if snap is None or not fresh_strategy_stream_quote(snap):
+        snapshots = list(get_stream_quotes(api, contracts, snapshot_fallback=False) or [])
+        seeder = globals().get('_seed_missing_or_quiet_display_snapshots')
+        seeded = seeder(api, contracts) if callable(seeder) else {}
+        now_local = datetime.now(pytz.timezone('Asia/Taipei')).replace(tzinfo=None)
+        for idx, (key_str, contract) in enumerate(zip(key_by_contract, contracts)):
+            snap = snapshots[idx] if idx < len(snapshots) else None
+            contract_codes = _stream_contract_codes(contract) if callable(globals().get('_stream_contract_codes')) else [str(getattr(contract, 'code', ''))]
+            seed_snap = next((seeded[c] for c in contract_codes if c in seeded), None) if seeded else None
+            is_fresh = bool(snap is not None and fresh_strategy_stream_quote(snap))
+            chosen = snap if is_fresh else (snap if snap is not None else seed_snap)
+            if not is_fresh and seed_snap is not None and snap is not None:
+                snap_vol = _safe_number(getattr(snap, 'total_volume', None))
+                seed_vol = _safe_number(getattr(seed_snap, 'total_volume', None))
+                if seed_vol is not None and (snap_vol is None or seed_vol > snap_vol):
+                    chosen = seed_snap
+            if chosen is None:
+                continue
+            updated = _stream_datetime(getattr(chosen, 'updated_at', None)) if getattr(chosen, 'updated_at', None) is not None else None
+            if not is_fresh and (updated is None or updated.date() != now_local.date()):
+                continue
+            close_val = _safe_number(getattr(chosen, 'close', None))
+            bid_val = _safe_number(getattr(chosen, 'buy_price', None))
+            ask_val = _safe_number(getattr(chosen, 'sell_price', None))
+            vol_val = _safe_number(getattr(chosen, 'total_volume', None))
+            if not ((close_val is not None and close_val > 0) or (bid_val is not None and bid_val > 0) or (ask_val is not None and ask_val > 0)):
                 continue
             entry = dict(quote_map.get(key_str, {}))
-            close_val = _safe_number(getattr(snap, 'close', None))
-            bid_val = _safe_number(getattr(snap, 'buy_price', None))
-            ask_val = _safe_number(getattr(snap, 'sell_price', None))
-            vol_val = _safe_number(getattr(snap, 'total_volume', None))
-            if close_val is not None:
+            if close_val is not None and close_val > 0:
                 entry['收盤價'] = close_val
             if bid_val is not None:
                 entry['買價'] = bid_val
@@ -27509,8 +27767,8 @@ def _collect_futures_quote_map(universe_df, target_keys=None, *, throttle_second
                 entry['賣價'] = ask_val
             if vol_val is not None:
                 entry['當日成交口數'] = int(vol_val)
-            entry['報價時間'] = _stream_datetime(snap.updated_at).isoformat()
-            entry['_data_stale'] = False
+            entry['報價時間'] = (getattr(chosen, 'snapshot_ts', None) or updated).isoformat()
+            entry['_data_stale'] = not is_fresh
             quote_map[key_str] = entry
     return quote_map
 
@@ -29121,10 +29379,34 @@ def render_stock_auction_prices(rows, room, mode=None, direction_choice='系統�
                 key = stream.get('aliases', {}).get(code, code)
                 last = stream['quotes'].get(key, {})
                 stamp = last.get('updated_at')
+                last_src = last.get('source')
+                last_close = _safe_number(last.get('close'))
+                last_vol = _safe_number(last.get('total_volume'))
+                seed = (stream.get('snapshot_seeds') or {}).get(key, {})
+                seed_stamp = seed.get('updated_at')
+                seed_close = _safe_number(seed.get('close'))
+                seed_vol = _safe_number(seed.get('total_volume'))
+                seed_same_day = bool(
+                    seed_stamp and seed_stamp.date() == local.date()
+                    and dt_time(9) <= seed_stamp.time()
+                    and seed_close and seed_close > 0
+                )
                 if (stamp and stamp.date() == local.date() and dt_time(9) <= stamp.time()
-                        and last.get('source') in ('stream', 'stream_stale') and (last.get('close') or 0) > 0
+                        and last_src in ('stream', 'stream_stale') and (last_close or 0) > 0
                         and (local - stamp).total_seconds() > 30):
-                    quiet[code] = dict(time=stamp, price=last['close'], change=last.get('change_price'))
+                    if (seed_same_day and seed_vol is not None and last_vol is not None
+                            and seed_vol > last_vol):
+                        display_time = seed.get('snapshot_ts') or seed_stamp
+                        quiet[code] = dict(time=display_time, price=seed_close, change=seed.get('change_price'))
+                    else:
+                        quiet[code] = dict(time=stamp, price=last_close, change=last.get('change_price'))
+                elif (stamp and stamp.date() == local.date() and dt_time(9) <= stamp.time()
+                        and last_src in ('stream_book', 'snapshot_seed') and (last_close or 0) > 0):
+                    display_time = last.get('snapshot_ts') or stamp
+                    quiet[code] = dict(time=display_time, price=last_close, change=last.get('change_price'))
+                elif seed_same_day and (not stamp or stamp.date() != local.date() or (last_close or 0) <= 0):
+                    display_time = seed.get('snapshot_ts') or seed_stamp
+                    quiet[code] = dict(time=display_time, price=seed_close, change=seed.get('change_price'))
                 item = stream.get('stock_intraday_trials', {}).get(key)
                 if (item and not stream.get('connection_down') and not stream.get('retired')
                         and (not stamp or item['time'] > stamp)
@@ -30421,7 +30703,7 @@ if tab1.open and stock_strategy_tab.open:
                         ask = _safe_number(row.get('_quote_ask'))
                         reference_price = _safe_number(row.get('收盤價'))
                         tick = get_tick_size(reference_price) if reference_price is not None else 0.01
-                        spread_ticks = (ask - bid) / tick if bid is not None and ask is not None and ask >= bid and tick > 0 else None
+                        spread_ticks = (ask - bid) / tick if bid is not None and ask is not None and bid > 0 and ask > 0 and ask >= bid and tick > 0 else None
                         market_alignment = calculate_market_alignment(row_direction, market_bias)
                         current_price = (
                             _safe_number(row.get('_daytrade_close')) if is_daytrade_mode else None
@@ -31106,7 +31388,7 @@ if tab1.open and stock_strategy_tab.open:
                                 tick = get_tick_size(reference_price) if reference_price is not None else 0.01
                                 spread_ticks = (
                                     (ask - bid) / tick
-                                    if bid is not None and ask is not None and ask >= bid and tick > 0 else None
+                                    if bid is not None and ask is not None and bid > 0 and ask > 0 and ask >= bid and tick > 0 else None
                                 )
                                 market_alignment = calculate_market_alignment(row_direction, market_bias)
                                 current_price = (
