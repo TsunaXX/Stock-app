@@ -350,3 +350,399 @@ def test_collect_futures_quote_map_seeds_cold_start_and_keeps_same_day_quiet():
     assert qmap['CDF:202702']['買價'] == 1001.0
     assert qmap['CDF:202702']['賣價'] == 1003.0
     assert '收盤價' not in qmap['CDF:202702']
+
+
+def test_parse_shioaji_snapshot_ts_disambiguates_tw_wall_clock_and_utc():
+    from stock_limit_view import parse_shioaji_snapshot_ts
+
+    tz = pytz.timezone('Asia/Taipei')
+    # Intraday 09:03:00 TW wall-clock ns vs UTC ns (now = 09:05:00).
+    now_intraday = tz.localize(datetime(2026, 12, 30, 9, 5, 0))
+    wall_intraday_ns = pd.Timestamp('2026-12-30 09:03:00').value
+    parsed = parse_shioaji_snapshot_ts(wall_intraday_ns, now_tw=now_intraday)
+    assert parsed is not None and parsed.hour == 9 and parsed.minute == 3 and parsed.date() == now_intraday.date()
+
+    # Close 13:30:00 TW wall-clock ns vs UTC epoch ns (legacy test compat).
+    now_close = tz.localize(datetime(2026, 11, 17, 13, 35, 0))
+    wall_close_ns = pd.Timestamp('2026-11-17 13:30:00').value
+    utc_close_ns = pd.Timestamp('2026-11-17 13:30:00+08:00').value
+    parsed_wall_close = parse_shioaji_snapshot_ts(wall_close_ns, now_tw=now_close, closing_day=now_close.date())
+    parsed_utc_close = parse_shioaji_snapshot_ts(utc_close_ns, now_tw=now_close, closing_day=now_close.date())
+    assert parsed_wall_close.strftime('%Y-%m-%d %H:%M:%S') == '2026-11-17 13:30:00'
+    assert parsed_utc_close.strftime('%Y-%m-%d %H:%M:%S') == '2026-11-17 13:30:00'
+
+    # Night session FOP 20:00:00 (now = 20:02:00).
+    now_night = tz.localize(datetime(2026, 12, 30, 20, 2, 0))
+    wall_night_ns = pd.Timestamp('2026-12-30 20:00:00').value
+    utc_night_ns = pd.Timestamp('2026-12-30 20:00:00+08:00').value
+    assert parse_shioaji_snapshot_ts(wall_night_ns, now_tw=now_night, is_fop=True).hour == 20
+    assert parse_shioaji_snapshot_ts(utc_night_ns, now_tw=now_night, is_fop=True).hour == 20
+
+    # ISO strings and +2s clock skew tolerance.
+    skew_ts = tz.localize(datetime(2026, 12, 30, 9, 5, 1)).isoformat()
+    parsed_iso = parse_shioaji_snapshot_ts(skew_ts, now_tw=now_intraday)
+    assert parsed_iso is not None and parsed_iso.second == 1
+    assert parsed_iso <= pd.Timestamp(now_intraday) + pd.Timedelta(seconds=2)
+
+
+def test_cold_start_snapshot_limit_locks_and_strategy_row_limit_state():
+    from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
+    from stock_limit_view import limit_state, snapshot_limit_lock
+
+    tz = pytz.timezone('Asia/Taipei')
+    now_local = datetime(2026, 12, 30, 9, 30, 0)
+    now_tz = tz.localize(now_local)
+    state = _make_state()
+    ns = _load_app_symbols(
+        '_stream_number', '_stream_datetime', '_stream_contract_codes',
+        '_stream_store_snapshot', 'strategy_row_limit_state',
+        'render_stock_auction_prices', 'parse_strategy_data_time',
+        'stock_limit_state', 'futures_limit_state', '_safe_number',
+        'calculate_limits', 'apply_tick_rules', 'get_tick_size',
+        'round_to_tick', 'get_taiwan_tick_size', 'move_tick',
+    )
+    ns.update(
+        Decimal=Decimal, ROUND_CEILING=ROUND_CEILING, ROUND_FLOOR=ROUND_FLOOR, ROUND_HALF_UP=ROUND_HALF_UP,
+        _stream_state=lambda api: state,
+        datetime=SimpleNamespace(now=lambda tz=None: now_tz if tz else now_local),
+        model_market_open=lambda *a: True,
+        latest_completed_stock_trading_date=lambda *a: datetime(2026, 12, 29).date(),
+        stock_close_display_day=lambda now: None,
+        saved_stock_closing_quotes=lambda day: {},
+        is_market_closed_func=lambda d: False,
+        st=SimpleNamespace(session_state={'sj_api': object(), 'stock_auto_timer_seconds': 5}, caption=lambda *a: None),
+        stock_close_display_rows=lambda rows, q: rows.assign(
+            收盤價=rows['代號'].map(lambda c: f"{q[c]['price']}" if c in q else rows.loc[rows['代號'] == c, '收盤價'].iloc[0])
+        ),
+        fmt_price=lambda v: f'{float(v):g}',
+        apply_opening_reference=lambda *a, **k: None,
+        stock_gap_reference=lambda *a, **k: None,
+    )
+    api = object()
+    snap_ts_ns = pd.Timestamp('2026-12-30 09:12:00').value
+    # 6865 limit-up snapshot with average_price and LimitUp change_type.
+    ns['_stream_store_snapshot'](
+        api,
+        SimpleNamespace(code='6865', security_type='STK'),
+        SimpleNamespace(
+            code='6865', close=69.7, change_price=6.3, average_price=68.0,
+            total_volume=469, buy_volume=428, sell_volume=0,
+            change_type=SimpleNamespace(name='LimitUp', value=1), ts=snap_ts_ns,
+        ),
+    )
+    # 1234 limit-down snapshot with sell_volume > 0, buy_volume == 0.
+    ns['_stream_store_snapshot'](
+        api,
+        SimpleNamespace(code='1234', security_type='STK'),
+        SimpleNamespace(
+            code='1234', close=90.0, change_price=-10.0, avg_price=92.0,
+            total_volume=300, buy_volume=0, sell_volume=120,
+            change_type=SimpleNamespace(name='LimitDown', value=5), ts=snap_ts_ns,
+        ),
+    )
+    # Zero-close update must NOT overwrite existing positive seed/quote.
+    ns['_stream_store_snapshot'](
+        api, SimpleNamespace(code='6865', security_type='STK'),
+        SimpleNamespace(code='6865', close=0.0, total_volume=469, ts=snap_ts_ns),
+    )
+    saved_up = state['quotes']['6865']
+    assert saved_up['close'] == 69.7
+    assert saved_up['avg_price'] == 68.0
+    assert saved_up['change_type'] == 'LimitUp'
+    assert saved_up['snapshot_ts'].strftime('%H:%M:%S') == '09:12:00'
+    assert '6865' not in state['model_tick_buffers']
+
+    assert snapshot_limit_lock(saved_up, 69.7, 57.1) == ('漲停鎖單(快照)', 1)
+    assert snapshot_limit_lock(state['quotes']['1234'], 110.0, 90.0) == ('跌停鎖單(快照)', -1)
+
+    # limit_state accepts snapshot_seed when total_volume > 0 and 5-level market_queue matches.
+    book_up = {
+        'time': now_local - timedelta(seconds=5),
+        'bid_price': [0.0, 69.7, 69.6, 69.5, 69.4], 'bid_volume': [100, 20, 5, 3, 2],
+        'ask_price': [0.0]*5, 'ask_volume': [0.0]*5,
+    }
+    assert limit_state(now_local, saved_up, book_up, None, 69.7, 57.1)[:2] == ('漲停市價鎖單', 1)
+
+    # strategy_row_limit_state uses _strategy_close prior-day fallback when 漲跌幅 is None,
+    # rejects rate == 0, and rejects same-day _strategy_data_as_of.
+    assert ns['strategy_row_limit_state']({
+        '收盤價': 69.7, '漲跌幅': None, '_quote_time': '2026/12/30 09:12:00',
+        '_strategy_close': 63.4, '_strategy_data_as_of': '2026/12/29',
+    }, stock=True, now_tw=now_tz) == 'up'
+    assert ns['strategy_row_limit_state']({
+        '收盤價': 90.0, '漲跌幅': None, '_quote_time': '2026/12/30 09:12:00',
+        '_strategy_close': 100.0, '_strategy_data_as_of': '2026/12/29',
+    }, stock=True, now_tw=now_tz) == 'down'
+    assert ns['strategy_row_limit_state']({
+        '收盤價': 69.7, '漲跌幅': 0.0, '_quote_time': '2026/12/30 09:12:00',
+        '_strategy_close': 63.4, '_strategy_data_as_of': '2026/12/29',
+    }, stock=True, now_tw=now_tz) == ''
+    assert ns['strategy_row_limit_state']({
+        '收盤價': 69.7, '漲跌幅': None, '_quote_time': '2026/12/30 09:12:00',
+        '_strategy_close': 63.4, '_strategy_data_as_of': '2026/12/30',
+    }, stock=True, now_tw=now_tz) == ''
+
+    # render_stock_auction_prices displays snapshot lock + 復撮回測參考 (avg_price fallback),
+    # upgrades to 漲停市價鎖單 when quiet_quotes feeds limit_frames, and labels manual _quote_time rows.
+    rows = pd.DataFrame([
+        {'代號': '6865', '收盤價': '63.4', '_交易日漲停價': 69.7, '_交易日跌停價': 57.1, '_risk_atr14': 4.0, '_daytrade_health': '待新成交', '進出場預判': '等待'},
+        {'代號': '1234', '收盤價': '100', '_交易日漲停價': 110.0, '_交易日跌停價': 90.0, '_risk_atr14': 8.0, '_daytrade_health': '待新成交', '進出場預判': '等待'},
+        {'代號': '9999', '收盤價': '110', '_交易日漲停價': 110.0, '_交易日跌停價': 90.0, '_quote_time': '2026/12/30 09:15:00', '進出場預判': '等待'},
+    ])
+    display = ns['render_stock_auction_prices'](rows, 'stock', mode='當沖')
+    assert '漲停鎖單(快照)' in display.at[0, '狀態']
+    assert '復撮回測參考' in display.at[0, '進出場預判']
+    assert '跌停鎖單(快照)' in display.at[1, '狀態']
+    assert '復撮回測參考' in display.at[1, '進出場預判']
+    assert '末筆漲停 09:15:00' in display.at[2, '狀態']
+    assert 'model_tick_buffers' in state and not state['model_tick_buffers']
+
+    # Newer snapshot_seed in snapshot_seeds + 5-level bid book upgrades limit_frames to 漲停市價鎖單.
+    state['stock_limit_books'] = {'6865': book_up}
+    display_locked = ns['render_stock_auction_prices'](rows.iloc[[0]].copy(), 'stock', mode='當沖')
+    assert '漲停市價鎖單' in display_locked.at[0, '狀態']
+
+
+def test_broker_display_quotes_fallback_raw_and_manual_merge():
+    from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
+
+    tz = pytz.timezone('Asia/Taipei')
+    now_local = datetime(2026, 12, 30, 9, 30, 0)
+    now_tz = tz.localize(now_local)
+    state = _make_state()
+    ns = _load_app_symbols(
+        '_stream_number', '_stream_datetime', '_stream_contract_codes',
+        '_stream_store_snapshot', 'fetch_broker_stock_display_quotes',
+        'fetch_stock_display_fallback', 'merge_realtime_stock_snapshots',
+        'snapshot_change_rate', 'price_change_amount', 'stock_snapshot_limit_context',
+        'stock_limit_context', 'calculate_limits', 'apply_tick_rules',
+        'get_tick_size', 'round_to_tick', 'get_taiwan_tick_size',
+        'recalculate_row', '_safe_number',
+    )
+    ns.update(Decimal=Decimal, ROUND_CEILING=ROUND_CEILING, ROUND_FLOOR=ROUND_FLOOR, ROUND_HALF_UP=ROUND_HALF_UP)
+    ns['_stream_state'] = lambda api: state
+    ns['report_shioaji_stream_failure'] = lambda *a: None
+    ns['get_shioaji_stock_contract'] = lambda api, code: SimpleNamespace(code=code, security_type='STK')
+    ns['shioaji_contract_limits'] = lambda api, c: (69.7, 57.1) if c.code == '6865' else (110.0, 90.0)
+
+    calls = []
+    snap_ts_ns = pd.Timestamp('2026-12-30 09:29:50').value
+
+    def snapshots(batch, timeout=5000):
+        codes = [c.code for c in batch]
+        calls.append(codes)
+        if len(codes) > 1:
+            # Omit 6865 in batch call to verify single-contract retry.
+            return [SimpleNamespace(
+                code='1234', close=90.0, change_price=-10.0, change_rate=-10.0,
+                buy_price=0.0, sell_price=90.0, buy_volume=0, sell_volume=50,
+                total_volume=300, change_type=SimpleNamespace(name='LimitDown', value=5), ts=snap_ts_ns,
+            )]
+        return [SimpleNamespace(
+            code='6865', close=69.7, change_price=6.3, change_rate=9.94,
+            buy_price=69.7, sell_price=0.0, buy_volume=428, sell_volume=0,
+            total_volume=469, change_type=SimpleNamespace(name='LimitUp', value=1), ts=snap_ts_ns,
+        )]
+
+    api = SimpleNamespace(snapshots=snapshots)
+    quotes = ns['fetch_broker_stock_display_quotes'](api, ['6865', '1234'], now_tz)
+    assert calls == [['6865', '1234'], ['6865']]
+    assert quotes['6865']['price'] == 69.7
+    assert quotes['6865']['change_type'] == 'LimitUp'
+    assert quotes['6865']['limit_up'] == 69.7
+    assert quotes['6865']['limit_down'] == 57.1
+    assert quotes['6865']['total_volume'] == 469
+    assert state['snapshot_seeds']['6865']['close'] == 69.7
+
+    # twstock.realtime.get_raw recovers locked limit-up and limit-down when z='-'.
+    tlong_ms = int(pd.Timestamp('2026-12-30 09:29:55+08:00').value // 10**6)
+    ns['twstock'] = SimpleNamespace(realtime=SimpleNamespace(
+        get_raw=lambda codes: {'msgArray': [
+            {
+                'c': '6865', 'tlong': str(tlong_ms), 'z': '-', 'y': '63.4',
+                'u': '69.7', 'w': '57.1', 'o': '69.7', 'h': '69.7', 'l': '69.7',
+                'v': '469', 'b': '69.7_69.6_', 'g': '428_10_', 'a': '-', 'f': '-',
+            },
+            {
+                'c': '1234', 'tlong': str(tlong_ms), 'z': '-', 'y': '100.0',
+                'u': '110.0', 'w': '90.0', 'o': '90.0', 'h': '90.0', 'l': '90.0',
+                'v': '200', 'b': '-', 'g': '-', 'a': '90.0_90.1_', 'f': '300_20_',
+            },
+        ]},
+        get=lambda *a, **k: {},
+    ))
+    fb = ns['fetch_stock_display_fallback'](['6865', '1234'], now_tz)
+    assert fb['6865']['price'] == 69.7 and fb['6865']['change_type'] == 'LimitUp'
+    assert fb['6865']['change'] == pytest.approx(6.3)
+    assert fb['6865']['limit_up'] == 69.7 and fb['6865']['limit_down'] == 57.1
+    assert fb['1234']['price'] == 90.0 and fb['1234']['change_type'] == 'LimitDown'
+    assert fb['1234']['change'] == pytest.approx(-10.0)
+
+    # Fallback to twstock.realtime.get on flat lock when get_raw is unavailable.
+    ns['twstock'] = SimpleNamespace(realtime=SimpleNamespace(
+        get=lambda codes, retry=0: {
+            '6865': {
+                'timestamp': tlong_ms / 1000.0,
+                'realtime': {'latest_trade_price': '-', 'accumulate_trade_volume': '10', 'high': '69.7', 'low': '69.7'},
+            }
+        }
+    ))
+    fb_flat = ns['fetch_stock_display_fallback'](['6865'], now_tz)
+    assert fb_flat['6865']['price'] == 69.7 and fb_flat['6865']['change'] is None
+
+    # Intraday manual merge (price_only=False) updates 狀態, _quote_time, and limits.
+    stock_df = pd.DataFrame([
+        {'代號': '6865', '收盤價': 63.4, '漲跌幅': 0.0, '狀態': '', '戰略備註': '', '_交易日漲停價': 69.7, '_交易日跌停價': 57.1},
+        {'代號': '1234', '收盤價': 100.0, '漲跌幅': 0.0, '狀態': '', '戰略備註': '', '_交易日漲停價': 110.0, '_交易日跌停價': 90.0},
+    ])
+    snap_map = {
+        code: SimpleNamespace(
+            close=info['price'], change_price=info['change'], change_rate=info['change_rate'],
+            buy_price=info['buy_price'], sell_price=info['sell_price'],
+            updated_at=now_local - timedelta(seconds=5),
+        )
+        for code, info in {'6865': quotes['6865'], '1234': quotes['1234']}.items()
+    }
+    merged, count = ns['merge_realtime_stock_snapshots'](stock_df, snap_map, points_map={}, price_only=False)
+    assert count == 2
+    assert merged.at[0, '狀態'] == '漲停'
+    assert merged.at[1, '狀態'] == '跌停'
+    assert merged.at[0, '_quote_time'].startswith('2026/12/30 ')
+    assert merged.at[0, '_交易日漲停價'] == 69.7
+    assert merged.at[1, '_交易日跌停價'] == 90.0
+
+
+def test_sidebar_stream_status_names_aliases_and_fragment_ast():
+    state = _make_state()
+    ns = _load_app_symbols(
+        '_stream_number', '_stream_contract_codes', '_stream_quote_for_contract',
+        'ensure_market_stream_subscription', '_resolve_stream_contract_name',
+        'get_market_stream_status',
+    )
+    ns.update(
+        _stream_state=lambda api: state,
+        _install_stream_callbacks=lambda api: None,
+        _unsubscribe_market_stream=lambda *a: None,
+        _shioaji_quote_type=lambda: 'quote',
+        report_shioaji_stream_failure=lambda *a: None,
+        load_local_stock_names=lambda: ({'6865': '偉康科技'}, {}),
+        twstock=SimpleNamespace(codes={}),
+        st=SimpleNamespace(session_state={'stock_data': pd.DataFrame([{'代號': '6416', '名稱': '瑞祺電通'}])}),
+    )
+    api = SimpleNamespace(
+        quote=SimpleNamespace(subscribe=lambda *a, **k: None),
+        contracts=SimpleNamespace(info=lambda c: SimpleNamespace(name='')),
+    )
+    # Stock contract with .symbol='TSE6416' must NOT alias 6416 -> TSE6416.
+    stk_contract = SimpleNamespace(code='6416', symbol='TSE6416', name='')
+    assert ns['ensure_market_stream_subscription'](api, stk_contract)
+    assert state['aliases']['6416'] == '6416'
+
+    # Futures contract with .target_code='TXFH6' MUST preserve target_code alias.
+    fut_contract = SimpleNamespace(code='TXFA6', target_code='TXFH6', name='臺指期')
+    assert ns['ensure_market_stream_subscription'](api, fut_contract)
+    assert state['aliases']['TXFA6'] == 'TXFH6'
+
+    # Compact stock contracts without .name resolve readable names and status labels.
+    state['subscriptions']['6865'] = {'contract': SimpleNamespace(code='6865', name=''), 'status': 'active', 'last_used': 0}
+    state['subscriptions']['6416']['status'] = 'active'
+    state['subscriptions']['2330'] = {'contract': SimpleNamespace(code='2330', name=''), 'status': 'active', 'last_used': 0}
+    state['quotes']['6865'] = {'code': '6865', 'source': 'stream_book', 'close': 69.7}
+    state['quotes']['6416'] = {'code': '6416', 'source': 'snapshot_seed', 'close': 215.5}
+    status = ns['get_market_stream_status'](api)
+    by_code = {item['code']: item for item in status['fallback_products']}
+    assert by_code['6865'] == {'code': '6865', 'name': '偉康科技', 'status': '盤口報價備援'}
+    assert by_code['6416'] == {'code': '6416', 'name': '瑞祺電通', 'status': '暖機報價備援'}
+    assert by_code['2330'] == {'code': '2330', 'name': '2330', 'status': '等待串流／報價'}
+
+    # AST check: render_shioaji_recovery formats half-width name(code) and omits duplicate code(code);
+    # top-level `with st.sidebar:` no longer duplicates 暫無串流商品.
+    rec_node = next(n for n in APP_TREE.body if isinstance(n, ast.FunctionDef) and n.name == 'render_shioaji_recovery')
+    rec_src = ast.get_source_segment(APP_SOURCE, rec_node)
+    assert '暫無串流商品：' in rec_src
+    assert "{item['name']}({item['code']})：{item['status']}" in rec_src
+    assert "else f\"{item['code']}：{item['status']}\"" in rec_src
+    sidebar_nodes = [
+        n for n in APP_TREE.body
+        if isinstance(n, ast.With) and any('st.sidebar' in ast.unparse(item.context_expr) for item in n.items)
+    ]
+    assert sidebar_nodes
+    assert all('暫無串流商品' not in ast.get_source_segment(APP_SOURCE, n) for n in sidebar_nodes)
+
+
+def test_6416_ma5_extended_candidate_never_rewrites_to_pending_entry():
+    from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
+    import monitoring
+    import stock_day
+    from model_tracking import trade_display
+
+    rules_assign = next(
+        n for n in APP_TREE.body
+        if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'STOCK_PATTERN_RULES' for t in n.targets)
+    )
+    ns = _load_app_symbols(
+        'calculate_daytrade_filter_result', 'stock_pattern_confirmation', 'stock_pattern_plan',
+        'build_guarded_stock_trade_plan', 'build_trade_plan', 'check_plan_execution',
+        'apply_model_protection', 'display_trade_plan_levels', 'has_trade_prediction_signal',
+        'parse_trade_plan_numbers', 'record_model_table',
+        '_as_float', '_safe_number', 'fmt_price', 'get_tick_size', 'get_taiwan_tick_size',
+        'move_tick', 'round_to_tick', 'calculate_limits',
+    )
+    exec(compile(ast.Module(body=[rules_assign], type_ignores=[]), str(APP_PATH), 'exec'), ns)
+    ns.update(
+        Decimal=Decimal, ROUND_CEILING=ROUND_CEILING, ROUND_FLOOR=ROUND_FLOOR, ROUND_HALF_UP=ROUND_HALF_UP,
+        stock_day=stock_day,
+        monitoring=monitoring,
+        trade_display=trade_display,
+        st=SimpleNamespace(session_state={'sj_logged_in': True, 'sj_api': object()}, caption=lambda *a, **k: None),
+        get_app_secret=lambda key: '',
+        get_futures_trading_date=lambda day: day,
+        get_model_tracker=lambda url: SimpleNamespace(protection_plans=lambda *a: {}),
+    )
+    row_6416 = {
+        '代號': '6416', '契約鍵': '6416', '名稱': '瑞祺電通',
+        '收盤價': 215.5, '_strategy_close': 208.5, '_ma5': 184.0,
+        '_risk_atr14': 12.0, '_交易日漲停價': 229.0, '_交易日跌停價': 188.0,
+        '_daytrade_data_time': '2026/12/30 09:20:00',
+        '_daytrade_close': 215.5,
+        '_daytrade_or_high': 224.0, '_daytrade_or_low': 216.0,
+        '_daytrade_vwap': 223.68, '_daytrade_session_low': 215.5,
+        '_daytrade_volume_ratio': 1.17, '_daytrade_recent_volume_ratio': 1.3038,
+        '_daytrade_confirmation': '空頭', '_daytrade_adaptive': True,
+        '_daytrade_guard_ready': True, '_stock_market_bias': '盤整',
+    }
+    res = ns['calculate_daytrade_filter_result'](row_6416, '空頭', {}, [], True, True)
+    assert res['eligible'] is False
+    assert res['preview_only'] is True
+    assert '逆日 5 日線延伸逾 5%' in res['rule']
+
+    plan = ns['build_guarded_stock_trade_plan'](row_6416, '空頭', True, res)
+    assert plan['tracking_only'] is True
+    assert plan['summary'].startswith('候選｜')
+    assert not ns['has_trade_prediction_signal'](plan['summary'])
+
+    frame = pd.DataFrame([{
+        '代號': '6416', '契約鍵': '6416', '資料狀態': '🟢 即時',
+        '進出場預判': plan['summary'], '_預判僅追蹤': True, '_預判階段': 'candidate',
+    }])
+    ns['apply_model_protection'](frame, True, '當沖', 'stock')
+    ns['display_trade_plan_levels'](frame, '進出場預判', hints=True)
+    assert '待進場' not in frame.at[0, '進出場預判']
+    assert frame.at[0, '_預判階段'] != 'plan'
+    assert not ns['has_trade_prediction_signal'](frame.at[0, '進出場預判'], frame.iloc[0])
+
+    # record_model_table (auto off) must exclude _預判僅追蹤 / 候選 / 待突破 / 待跌破 rows.
+    removed = []
+    ns.update(
+        get_intraday_background=lambda: SimpleNamespace(remove=lambda r: removed.append(r)),
+        check_shioaji_connection=lambda api: True,
+        intraday_auto_settings=lambda room: (False, 5, None, None),
+    )
+    excluded_df = pd.DataFrame([
+        {'代號': '6416', '進出場預判': '候選｜開盤區間替代｜進 215.5｜停 223.5｜目 203.5｜RR 1.50｜保 —', '_預判僅追蹤': True},
+        {'代號': '6417', '進出場預判': '待突破｜進 100｜停 98｜目 104', '_預判僅追蹤': False},
+        {'代號': '6418', '進出場預判': '待跌破｜進 100｜停 102｜目 96', '_預判僅追蹤': False},
+    ])
+    ns['record_model_table']('stock', excluded_df, True, '當沖')
+    assert removed == ['stock_model']
+
