@@ -3766,6 +3766,12 @@ def test_futures_fragment_cached_decimal_and_settings_ui():
     from streamlit.testing.v1 import AppTest
     source = APP_PATH.read_text(encoding='utf-8')
     setup = """
+_now_tw_fixture = datetime.now(pytz.timezone('Asia/Taipei'))
+_prev_day_fixture = _now_tw_fixture.date() - timedelta(days=1)
+while is_market_closed_func(_prev_day_fixture):
+    _prev_day_fixture -= timedelta(days=1)
+_prev_day_str = _prev_day_fixture.strftime('%Y/%m/%d')
+_quote_time_str = _now_tw_fixture.strftime('%Y/%m/%d %H:%M:%S')
 st.session_state.strategy_room_active_tab = '🧭 期貨戰略室'
 fixture_rows = pd.DataFrame([{'契約鍵':'CDF:202610','期貨代碼':'CDF','契約月份':'202610',
     '名稱':'台積電期貨','標的代號':'2330','商品類型':'股票','當日成交口數':1000,
@@ -3773,9 +3779,9 @@ fixture_rows = pd.DataFrame([{'契約鍵':'CDF:202610','期貨代碼':'CDF','契
     '漲跌幅':1,'當日漲停價':110,'當日跌停價':90,'所需保證金':26000,
     '維持保證金':20000,'原始保證金率':13,'維持保證金率':10,'乘數':2000,
     '指數期貨':False,'ETF期貨':False,'小型期貨':False,'次月期貨':False,
-    '月份順位':0,'交易時段':'日盤+夜盤','資料日期':'2026/09/30'}])
-fetch_futures_strategy_universe = lambda *a, **kw: (fixture_rows.copy(), {'updated':'2026/09/30','errors':[]})
-load_futures_strategy_state = lambda: {'live_cache':{'CDF:202610':{'收盤價':100.5,'VWAP':'—','報價時間':'2026/09/30 16:00:00',
+    '月份順位':0,'交易時段':'日盤+夜盤','資料日期':_prev_day_str}])
+fetch_futures_strategy_universe = lambda *a, **kw: (fixture_rows.copy(), {'updated':_prev_day_str,'errors':[]})
+load_futures_strategy_state = lambda: {'live_cache':{'CDF:202610':{'收盤價':100.5,'VWAP':'—','報價時間':_quote_time_str,
     '_daytrade_guard_side':'long','_last_intraday_stop':99.5,'_last_intraday_session':'night'}}}
 original_futures_levels = calculate_futures_strategy_levels
 def verify_futures_live_cache(row, *args, **kwargs):

@@ -790,9 +790,24 @@ def get_stream_quotes(api, contracts, snapshot_fallback=True, subscribe=True):
                 is_stale_quote = False
                 if quote is not None:
                     updated_at = _stream_datetime(getattr(quote, 'updated_at', None))
+                    age_seconds = (now_tw - updated_at).total_seconds()
+                    is_other_day = updated_at.date() != now_tw.date()
+                    codes_upper = codes[0].upper() if codes else ''
+                    security_text = str(getattr(contract, 'security_type', '')).upper()
+                    is_fop = (
+                        'FUT' in security_text or 'OPT' in security_text
+                        or hasattr(contract, 'delivery_month') or hasattr(contract, 'option_right')
+                    )
+                    close_cutoff = dt_time(13, 45) if (is_fop and not codes_upper.startswith('IX')) else dt_time(13, 30)
+                    missed_day_close = (
+                        now_tw.weekday() < 5
+                        and age_seconds >= 30
+                        and updated_at.time() < close_cutoff <= now_tw.time()
+                    )
                     is_stale_quote = (
-                        (now_tw - updated_at).total_seconds() >= 30
-                        and _is_contract_stream_session(contract, now_tw)
+                        is_other_day
+                        or missed_day_close
+                        or (age_seconds >= 30 and _is_contract_stream_session(contract, now_tw))
                     )
                 if (is_missing or is_stale_quote) and now_mono >= state['snapshot_retry_after'].get(key, 0):
                     state['snapshot_retry_after'][key] = now_mono + 30
@@ -845,7 +860,12 @@ def get_stream_quotes(api, contracts, snapshot_fallback=True, subscribe=True):
                     and _stream_datetime(cached.updated_at).date() == _stream_datetime(seed_quote.updated_at).date()):
                 seed_vol = _stream_number(getattr(seed_quote, 'total_volume', None))
                 cached_vol = _stream_number(getattr(cached, 'total_volume', None))
-                if seed_vol is not None and cached_vol is not None and seed_vol > cached_vol:
+                seed_ts = getattr(seed_quote, 'snapshot_ts', None)
+                seed_newer_ts = bool(
+                    seed_ts is not None
+                    and _stream_datetime(seed_ts) > _stream_datetime(cached.updated_at)
+                )
+                if (seed_vol is not None and cached_vol is not None and seed_vol > cached_vol) or seed_newer_ts:
                     results[index] = seed_quote
                     continue
             results[index] = cached or seed_quote
@@ -17451,6 +17471,8 @@ if 'stock_data' not in st.session_state:
 
 if 'stock_strategy_editor_revision' not in st.session_state:
     st.session_state.stock_strategy_editor_revision = 0
+if 'futures_strategy_editor_revision' not in st.session_state:
+    st.session_state.futures_strategy_editor_revision = 0
 
 if 'ignored_stocks' not in st.session_state: st.session_state.ignored_stocks = set()
 if 'all_candidates' not in st.session_state: st.session_state.all_candidates = []
@@ -18639,6 +18661,132 @@ def get_futures_session_label(session_names, fallback='未知', root=''):
         return '日盤'
     return str(fallback or '未知')
 
+
+def _parse_futures_date(value):
+    """Parse YYYYMMDD / YYYY/MM/DD / YYYY-MM-DD / date / datetime / Timestamp into a date."""
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return None
+    if isinstance(value, pd.Timestamp):
+        if pd.isna(value):
+            return None
+        if value.tzinfo is not None:
+            value = value.tz_convert('Asia/Taipei')
+        return value.date()
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            value = value.astimezone(pytz.timezone('Asia/Taipei'))
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value).strip()
+    if not text or text in ('—', 'None', 'nan', 'NaT'):
+        return None
+    match = re.search(r'(?<!\d)(\d{4})[-/]?(\d{2})[-/]?(\d{2})(?!\d)', text)
+    if not match:
+        return None
+    try:
+        return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    except ValueError:
+        return None
+
+
+def _is_futures_quote_fresh_for_row(
+    quote_time_value, *, official_date=None, session_label='', root='',
+    now_tw=None, require_current_trading_day=True,
+):
+    """Return True only when a futures quote is newer than official close and current."""
+    if quote_time_value in (None, '', '—'):
+        return False
+    tz_tw = pytz.timezone('Asia/Taipei')
+    if now_tw is None:
+        now_dt = datetime.now(tz_tw).replace(tzinfo=None)
+    else:
+        now_ts = pd.Timestamp(now_tw)
+        if pd.isna(now_ts):
+            return False
+        if now_ts.tzinfo is not None:
+            now_ts = now_ts.tz_convert(tz_tw).tz_localize(None)
+        now_dt = now_ts.to_pydatetime()
+    try:
+        quote_ts = pd.Timestamp(quote_time_value)
+        if pd.isna(quote_ts):
+            return False
+        if quote_ts.tzinfo is not None:
+            quote_ts = quote_ts.tz_convert(tz_tw).tz_localize(None)
+        quote_dt = quote_ts.to_pydatetime()
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if (quote_dt - now_dt).total_seconds() > 300:
+        return False
+
+    closed_fn = globals().get('is_market_closed_func')
+    is_closed = closed_fn if callable(closed_fn) else (lambda d: d.weekday() >= 5)
+    trade_day_fn = globals().get('get_futures_trading_date')
+
+    def _trade_day(dt_val):
+        if callable(trade_day_fn):
+            return pd.Timestamp(trade_day_fn(dt_val)).date()
+        candidate = dt_val.date()
+        if dt_val.time() >= dt_time(15, 0):
+            candidate += timedelta(days=1)
+        while is_closed(candidate):
+            candidate += timedelta(days=1)
+        return candidate
+
+    def _latest_open_day(base_day):
+        candidate = base_day
+        for _ in range(15):
+            if not is_closed(candidate):
+                return candidate
+            candidate -= timedelta(days=1)
+        return base_day
+
+    night_fn = globals().get('is_futures_night_session_product')
+    has_night_session = (
+        ('夜盤' in str(session_label or ''))
+        or (callable(night_fn) and bool(root) and bool(night_fn(root)))
+    )
+    off_day = _parse_futures_date(official_date)
+
+    if has_night_session:
+        quote_trade_day = _trade_day(quote_dt)
+        current_trade_day = _trade_day(now_dt)
+        if off_day is not None and quote_trade_day <= off_day:
+            return False
+        if require_current_trading_day:
+            if quote_trade_day == current_trade_day:
+                return True
+            if (
+                now_dt.time() >= dt_time(15, 0)
+                and not is_closed(now_dt.date())
+                and quote_trade_day == now_dt.date()
+                and (off_day is None or off_day < now_dt.date())
+            ):
+                return True
+            return False
+        return True
+
+    # Day-session-only product (e.g., mini Nan Ya PCB futures): never roll past 15:00.
+    quote_day = quote_dt.date()
+    if off_day is not None:
+        if quote_day <= off_day:
+            return False
+        if quote_dt.time() < dt_time(8, 45):
+            return False
+        if require_current_trading_day:
+            if not is_closed(now_dt.date()) and now_dt.time() >= dt_time(8, 45):
+                expected_day = now_dt.date()
+            else:
+                expected_day = _latest_open_day(now_dt.date() - timedelta(days=1))
+            if quote_day != expected_day:
+                return False
+        return True
+
+    # Fallback when no official 資料日期 is provided (e.g., isolated unit tests).
+    if quote_day < now_dt.date():
+        return False
+    return True
+
 def snapshot_change_rate(snapshot, price=None):
     """優先採券商快照漲跌幅，舊版物件缺欄位時再由漲跌價反推。"""
     direct_rate = _safe_number(getattr(snapshot, 'change_rate', None))
@@ -19566,7 +19714,7 @@ def fetch_futures_contract_kbars(api, contract, lookback_days=20):
         if data['ts'].dt.tz is not None:
             data['ts'] = data['ts'].dt.tz_convert('Asia/Taipei').dt.tz_localize(None)
         data = data.set_index('ts').sort_index()
-        stream_quote = get_stream_quotes(api, [contract], snapshot_fallback=False)
+        stream_quote = get_stream_quotes(api, [contract], snapshot_fallback=False, subscribe=False)
         return merge_stream_quote_into_intraday(
             data, stream_quote[0] if stream_quote else None, '1m'
         )
@@ -19575,16 +19723,17 @@ def fetch_futures_contract_kbars(api, contract, lookback_days=20):
 
 def update_futures_live_rows(rows, api, strategy_mode, direction_choice, include_analysis=True, stream_only=False, stream_room='futures', costs=None, market_bias=None):
     """批次更新顯示中的實際契約快照，並選擇性重算支撐壓力。"""
+    sync_fn = globals().get('sync_strategy_stream_scope')
     if rows.empty or api is None:
-        if stream_only and api is not None:
-            sync_strategy_stream_scope(api, [], stream_room)
+        if api is not None and callable(sync_fn):
+            sync_fn(api, [], stream_room)
         return rows, 0
     updated, _ = filter_active_futures_rows(rows)
     updated = updated.astype(object)
     if updated.empty:
         updated.attrs['resolved_contract_count'] = 0
-        if stream_only:
-            sync_strategy_stream_scope(api, [], stream_room)
+        if callable(sync_fn):
+            sync_fn(api, [], stream_room)
         return updated, 0
     resolved = []
     for index, row in updated.iterrows():
@@ -19592,8 +19741,8 @@ def update_futures_live_rows(rows, api, strategy_mode, direction_choice, include
         if contract is not None:
             resolved.append((index, contract))
     updated.attrs['resolved_contract_count'] = len(resolved)
-    if stream_only:
-        sync_strategy_stream_scope(api, [contract for _, contract in resolved], stream_room)
+    if callable(sync_fn):
+        sync_fn(api, [contract for _, contract in resolved], stream_room)
     if not resolved:
         return updated, 0
 
@@ -19601,7 +19750,16 @@ def update_futures_live_rows(rows, api, strategy_mode, direction_choice, include
     try:
         for start in range(0, len(resolved), 30):
             batch = resolved[start:start + 30]
-            batch_snapshots = get_stream_quotes(api, [contract for _, contract in batch], snapshot_fallback=not stream_only)
+            try:
+                batch_snapshots = get_stream_quotes(
+                    api, [contract for _, contract in batch],
+                    snapshot_fallback=not stream_only, subscribe=False,
+                )
+            except TypeError:
+                batch_snapshots = get_stream_quotes(
+                    api, [contract for _, contract in batch],
+                    snapshot_fallback=not stream_only,
+                )
             for (index, _), snapshot in zip(batch, batch_snapshots):
                 if stream_only and not fresh_strategy_stream_quote(snapshot):
                     continue
@@ -19609,6 +19767,8 @@ def update_futures_live_rows(rows, api, strategy_mode, direction_choice, include
     except Exception:
         snapshots = {}
 
+    now_tw = datetime.now(pytz.timezone('Asia/Taipei'))
+    fresh_row_fn = globals().get('_is_futures_quote_fresh_for_row')
     update_count = 0
     for index, contract in resolved:
         row = updated.loc[index].copy()
@@ -19618,9 +19778,22 @@ def update_futures_live_rows(rows, api, strategy_mode, direction_choice, include
             continue
         if include_analysis:
             updated.at[index, '_intraday_history_pending'] = kbars is None or kbars.empty
+        quote_is_fresh_for_row = False
         if snapshot is not None:
+            effective_ts = getattr(snapshot, 'snapshot_ts', None) or getattr(snapshot, 'updated_at', None)
+            quote_is_fresh_for_row = (
+                bool(fresh_row_fn(
+                    effective_ts,
+                    official_date=row.get('資料日期'),
+                    session_label=row.get('交易時段', ''),
+                    root=row.get('期貨代碼', ''),
+                    now_tw=now_tw,
+                ))
+                if callable(fresh_row_fn)
+                else True
+            )
             price = _safe_number(getattr(snapshot, 'close', None)) or _safe_number(getattr(snapshot, 'open', None))
-            if price is not None and price > 0:
+            if quote_is_fresh_for_row and price is not None and price > 0:
                 updated.at[index, '收盤價'] = price
                 updated.at[index, '開盤價'] = _safe_number(getattr(snapshot, 'open', None), updated.loc[index].get('開盤價'))
                 live_change_rate = snapshot_change_rate(snapshot, price)
@@ -19635,7 +19808,7 @@ def update_futures_live_rows(rows, api, strategy_mode, direction_choice, include
                 updated.at[index, '當日成交口數'] = int(_safe_number(getattr(snapshot, 'total_volume', None), updated.at[index, '當日成交口數']) or 0)
                 updated.at[index, '買價'] = _safe_number(getattr(snapshot, 'buy_price', None))
                 updated.at[index, '賣價'] = _safe_number(getattr(snapshot, 'sell_price', None))
-                updated.at[index, '報價時間'] = _stream_datetime(getattr(snapshot, 'updated_at', None)).strftime('%Y/%m/%d %H:%M:%S')
+                updated.at[index, '報價時間'] = _stream_datetime(effective_ts).strftime('%Y/%m/%d %H:%M:%S')
                 limit_up, limit_down = shioaji_contract_limits(api, contract)
                 if limit_up is not None:
                     updated.at[index, '當日漲停價'] = limit_up
@@ -19660,7 +19833,7 @@ def update_futures_live_rows(rows, api, strategy_mode, direction_choice, include
                     updated.at[index, '所需保證金'] = round(price * multiplier * initial_rate / 100)
                     updated.at[index, '維持保證金'] = round(price * multiplier * maintenance_rate / 100)
                 update_count += 1
-        live_vwap = _safe_number(getattr(snapshot, 'avg_price', None)) if snapshot is not None else None
+        live_vwap = _safe_number(getattr(snapshot, 'avg_price', None)) if (snapshot is not None and quote_is_fresh_for_row) else None
         if include_analysis:
             updated.at[index, '_live_vwap'] = live_vwap
         if include_analysis:
@@ -19678,7 +19851,7 @@ def update_futures_live_rows(rows, api, strategy_mode, direction_choice, include
             levels = parse_trade_plan_numbers(plan_text)
             session = analysis.get('_daytrade_guard_session')
             if all(value is not None for value in levels.values()):
-                if snapshot is not None and fresh_strategy_stream_quote(snapshot):
+                if snapshot is not None and quote_is_fresh_for_row and fresh_strategy_stream_quote(snapshot):
                     if session:
                         analysis.update({'_last_intraday_stop': levels['stop'], '_last_intraday_direction': analysis['方向'],
                                          '_last_intraday_session': session, '_last_intraday_summary': plan_text})
@@ -19701,7 +19874,7 @@ def update_futures_live_rows(rows, api, strategy_mode, direction_choice, include
     return updated, update_count
 
 def update_futures_universe_live(rows, api):
-    """以共享串流更新完整期貨清單，供盤中／夜盤提前重排成交量。"""
+    """以批次快照更新完整期貨清單（不建立串流訂閱），供盤中／夜盤提前重排成交量。"""
     if rows.empty or api is None:
         return rows, 0
     updated, _ = filter_active_futures_rows(rows)
@@ -19754,7 +19927,10 @@ def update_futures_universe_live(rows, api):
     for start in range(0, len(resolved), 200):
         batch = resolved[start:start + 200]
         try:
-            batch_snapshots = get_stream_quotes(api, [contract for _, contract in batch])
+            batch_snapshots = get_stream_quotes(
+                api, [contract for _, contract in batch],
+                snapshot_fallback=True, subscribe=False,
+            )
         except Exception:
             continue
         for (index, _), snapshot in zip(batch, batch_snapshots):
@@ -19763,8 +19939,20 @@ def update_futures_universe_live(rows, api):
     now_tw = datetime.now(pytz.timezone('Asia/Taipei'))
     update_time = now_tw.strftime('%Y/%m/%d %H:%M:%S')
     is_night_session = now_tw.time() >= dt_time(15, 0) or now_tw.time() < dt_time(5, 0)
+    fresh_row_fn = globals().get('_is_futures_quote_fresh_for_row')
     update_count = 0
     for index, snapshot in snapshots.items():
+        if snapshot is None:
+            continue
+        effective_ts = getattr(snapshot, 'snapshot_ts', None) or getattr(snapshot, 'updated_at', None)
+        if callable(fresh_row_fn) and not fresh_row_fn(
+            effective_ts,
+            official_date=updated.at[index, '資料日期'] if '資料日期' in updated.columns else None,
+            session_label=updated.at[index, '交易時段'] if '交易時段' in updated.columns else '',
+            root=updated.at[index, '期貨代碼'] if '期貨代碼' in updated.columns else '',
+            now_tw=now_tw,
+        ):
+            continue
         price = _safe_number(getattr(snapshot, 'close', None)) or _safe_number(getattr(snapshot, 'open', None))
         total_volume = _safe_number(getattr(snapshot, 'total_volume', None))
         if price is None and total_volume is None:
@@ -19782,7 +19970,10 @@ def update_futures_universe_live(rows, api):
         updated.at[index, '當日低'] = _safe_number(getattr(snapshot, 'low', None), updated.at[index, '當日低'])
         updated.at[index, '買價'] = _safe_number(getattr(snapshot, 'buy_price', None))
         updated.at[index, '賣價'] = _safe_number(getattr(snapshot, 'sell_price', None))
-        updated.at[index, '報價時間'] = update_time
+        updated.at[index, '報價時間'] = (
+            _stream_datetime(effective_ts).strftime('%Y/%m/%d %H:%M:%S')
+            if effective_ts is not None else update_time
+        )
         update_count += 1
     if update_count:
         updated = updated.sort_values(
@@ -24643,8 +24834,11 @@ def render_intraday_auto_controls(room):
             }
             persist_shared_display_setting('auto_update_settings', all_settings, updated_keys=[room])
         if not config.get('enabled', False) and st.session_state.get('sj_api') is not None:
-            stop_intraday_background(room)
-            sync_strategy_stream_scope(st.session_state.sj_api, [], room)
+            _clear_strategy_room_stream_scopes(
+                st.session_state.sj_api,
+                (room,),
+                worker=st.session_state.get('_intraday_background'),
+            )
         if room == 'stock':
             st.session_state['_stock_auto_settings_changed'] = True
 
@@ -24746,6 +24940,73 @@ def sync_strategy_stream_scope(api, contracts, room, retained_codes=()):
         if ensure_market_stream_subscription(api, contract) and not existed:
             with state['lock']:
                 owned[code] = dict(state['subscriptions'][code])
+
+
+def _prune_futures_scope_to_rows(api, rows, room):
+    """Shrink an already-active futures stream scope to match currently visible rows."""
+    if api is None:
+        return
+    state = _stream_state(api)
+    with state['lock']:
+        has_scope = bool(
+            state.get('strategy_stream_scopes', {}).get(room)
+            or state.get('strategy_owned_subscriptions', {}).get(room)
+        )
+    if not has_scope:
+        return
+    contracts = []
+    if isinstance(rows, pd.DataFrame) and not rows.empty:
+        for _, row in rows.iterrows():
+            contract = resolve_shioaji_futures_contract(api, row.get('期貨代碼'), row.get('契約月份'))
+            if contract is not None:
+                contracts.append(contract)
+    sync_strategy_stream_scope(api, contracts, room)
+
+
+def _clear_strategy_room_stream_scopes(api, rooms, extra_scopes=(), worker=None):
+    """Stop background jobs and unsubscribe all direct/worker/extra scopes for given rooms."""
+    if api is None:
+        return
+    room_list = [str(r) for r in (rooms or ()) if r]
+    stop_fn = globals().get('stop_intraday_background')
+    scopes_to_clear = []
+    seen = set()
+
+    def _queue(name):
+        if name and name not in seen:
+            seen.add(name)
+            scopes_to_clear.append(name)
+
+    for room in room_list:
+        if callable(stop_fn):
+            stop_fn(room)
+        _queue(room)
+        if worker is not None:
+            _queue(f'{room}_{id(worker)}')
+            _queue(f'{room}_model_{id(worker)}')
+
+    state_fn = globals().get('_stream_state')
+    if callable(state_fn) and room_list:
+        state = state_fn(api)
+        patterns = [re.compile(rf'{re.escape(room)}(?:_model)?_\d+') for room in room_list]
+        with state['lock']:
+            known = set(state.get('strategy_stream_scopes', {})) | set(
+                state.get('strategy_owned_subscriptions', {})
+            )
+        for scope_name in sorted(known):
+            if any(pattern.fullmatch(str(scope_name)) for pattern in patterns):
+                _queue(str(scope_name))
+
+    for extra in (extra_scopes or ()):
+        _queue(str(extra))
+
+    sync_fn = globals().get('sync_strategy_stream_scope')
+    st_obj = globals().get('st')
+    for scope_name in scopes_to_clear:
+        if callable(sync_fn):
+            sync_fn(api, [], scope_name)
+        if st_obj is not None and hasattr(st_obj, 'session_state'):
+            st_obj.session_state.pop(f'_fut_quote_keys_{scope_name}', None)
 
 
 def intraday_auto_interval(room, enabled, seconds, start=None, end=None):
@@ -25229,6 +25490,15 @@ def background_intraday_rows(room, rows, visible_codes=None, strategy_mode='當�
                             except Exception:
                                 pass
                     else:
+                        fresh_row_fn = globals().get('_is_futures_quote_fresh_for_row')
+                        if callable(fresh_row_fn) and not fresh_row_fn(
+                            cand_time,
+                            official_date=refreshed.at[row_idx, '資料日期'] if '資料日期' in refreshed.columns else None,
+                            session_label=refreshed.at[row_idx, '交易時段'] if '交易時段' in refreshed.columns else '',
+                            root=refreshed.at[row_idx, '期貨代碼'] if '期貨代碼' in refreshed.columns else '',
+                            now_tw=now_tw_seed,
+                        ):
+                            continue
                         updates = {
                             '收盤價': cand_price,
                             '買價': _safe_number(getattr(candidate, 'buy_price', None)),
@@ -28049,25 +28319,37 @@ if 'pending_unignore' in st.session_state and st.session_state.pending_unignore:
 
 
 def render_futures_quick_add(universe, container, persist):
+    st.session_state.setdefault('futures_strategy_manual', [])
+    st.session_state.setdefault('futures_strategy_ignored', set())
+    st.session_state.setdefault('futures_strategy_editor_revision', 0)
     labels = {
         str(row['契約鍵']): f"{row['期貨代碼']} {row['契約月份']}｜{row['名稱']}｜成交 {int(row['當日成交口數']):,} 口"
         for _, row in universe.iterrows()
     }
-    saved = list(st.session_state.futures_strategy_manual)
+    saved = list(st.session_state.get('futures_strategy_manual', []))
     for key in saved:
         labels.setdefault(key, key + '｜暫無有效行情')
     st.session_state['futures_quick_add'] = saved
 
     def changed():
-        selected = list(st.session_state['futures_quick_add'])
-        removed = set(st.session_state.futures_strategy_manual) - set(selected)
-        st.session_state.futures_strategy_manual = selected
+        selected = list(st.session_state.get('futures_quick_add', []))
+        previous_manual = list(st.session_state.get('futures_strategy_manual', []))
+        removed = set(previous_manual) - set(selected)
+        st.session_state['futures_strategy_manual'] = selected
+        ignored = st.session_state.get('futures_strategy_ignored')
+        if not isinstance(ignored, set):
+            ignored = set(ignored or ())
+            st.session_state['futures_strategy_ignored'] = ignored
         for key in selected:
-            st.session_state.futures_strategy_ignored.discard(key)
+            ignored.discard(key)
         for name in ('futures_strategy_live_cache', 'futures_strategy_rank_cache'):
-            for key in removed:
-                st.session_state.get(name, {}).pop(key, None)
-        st.session_state.futures_strategy_editor_revision += 1
+            cache_obj = st.session_state.get(name)
+            if isinstance(cache_obj, dict):
+                for key in removed:
+                    cache_obj.pop(key, None)
+        st.session_state['futures_strategy_editor_revision'] = int(
+            st.session_state.get('futures_strategy_editor_revision', 0) or 0
+        ) + 1
         persist(sync_cloud=False)
 
     with container:
@@ -28192,30 +28474,62 @@ def _load_stock_pool_futures_universe():
 def _collect_futures_quote_map(universe_df, target_keys=None, *, throttle_seconds=3.0, scope='stock_linked_futures'):
     """Collect cached + throttled non-blocking stream quotes keyed by contract key."""
     quote_map = {}
+    fresh_row_fn = globals().get('_is_futures_quote_fresh_for_row')
+    now_local = datetime.now(pytz.timezone('Asia/Taipei')).replace(tzinfo=None)
+    row_meta_by_key = {}
+    if isinstance(universe_df, pd.DataFrame) and not universe_df.empty and '契約鍵' in universe_df.columns:
+        for _, urow in universe_df.iterrows():
+            ukey = str(urow.get('契約鍵', '')).strip()
+            if ukey:
+                row_meta_by_key[ukey] = {
+                    'official_date': urow.get('資料日期'),
+                    'session_label': urow.get('交易時段', ''),
+                    'root': urow.get('期貨代碼', ''),
+                }
+    target_key_set = {str(k) for k in target_keys} if target_keys is not None else None
     for cache_name in ('futures_strategy_rank_cache', 'futures_strategy_live_cache'):
         cache_obj = st.session_state.get(cache_name, {})
         if not isinstance(cache_obj, dict):
             continue
         for key, item in cache_obj.items():
             key_str = str(key)
-            if target_keys is not None and key_str not in target_keys:
+            if target_key_set is not None and key_str not in target_key_set:
                 continue
             if isinstance(item, dict):
+                if callable(fresh_row_fn):
+                    meta = row_meta_by_key.get(key_str, {})
+                    if not fresh_row_fn(
+                        item.get('報價時間'),
+                        official_date=meta.get('official_date'),
+                        session_label=meta.get('session_label', ''),
+                        root=meta.get('root', ''),
+                        now_tw=now_local,
+                    ):
+                        continue
                 merged = dict(quote_map.get(key_str, {}))
                 merged.update({k: v for k, v in item.items() if v is not None})
                 quote_map[key_str] = merged
     api = st.session_state.get('sj_api') if st.session_state.get('sj_logged_in', False) else None
-    if api is None or universe_df is None or universe_df.empty or not target_keys:
+    if api is None:
+        return quote_map
+    keys_state_key = f'_fut_quote_keys_{scope}'
+    if universe_df is None or universe_df.empty or not target_key_set:
+        sync_fn = globals().get('sync_strategy_stream_scope')
+        if callable(sync_fn):
+            sync_fn(api, [], scope)
+        st.session_state.pop(keys_state_key, None)
         return quote_map
     now_mono = time.monotonic()
     throttle_key = f'_fut_quote_ts_{scope}'
+    scope_changed = st.session_state.get(keys_state_key) != target_key_set
     last_ts = float(st.session_state.get(throttle_key) or 0.0)
-    if (now_mono - last_ts) < throttle_seconds:
+    if not scope_changed and (now_mono - last_ts) < throttle_seconds:
         return quote_map
     if not check_shioaji_connection(api):
         return quote_map
     st.session_state[throttle_key] = now_mono
-    subset = universe_df[universe_df['契約鍵'].astype(str).isin(target_keys)]
+    st.session_state[keys_state_key] = target_key_set
+    subset = universe_df[universe_df['契約鍵'].astype(str).isin(target_key_set)]
     contracts = []
     key_by_contract = []
     for _, row in subset.iterrows():
@@ -28223,9 +28537,12 @@ def _collect_futures_quote_map(universe_df, target_keys=None, *, throttle_second
         if contract is not None:
             contracts.append(contract)
             key_by_contract.append(str(row['契約鍵']))
+    sync_strategy_stream_scope(api, contracts, scope)
     if contracts:
-        sync_strategy_stream_scope(api, contracts, scope)
-        snapshots = list(get_stream_quotes(api, contracts, snapshot_fallback=False) or [])
+        try:
+            snapshots = list(get_stream_quotes(api, contracts, snapshot_fallback=False, subscribe=False) or [])
+        except TypeError:
+            snapshots = list(get_stream_quotes(api, contracts, snapshot_fallback=False) or [])
         seeder = globals().get('_seed_missing_or_quiet_display_snapshots')
         seeded = seeder(api, contracts) if callable(seeder) else {}
         now_local = datetime.now(pytz.timezone('Asia/Taipei')).replace(tzinfo=None)
@@ -28243,8 +28560,19 @@ def _collect_futures_quote_map(universe_df, target_keys=None, *, throttle_second
             if chosen is None:
                 continue
             updated = _stream_datetime(getattr(chosen, 'updated_at', None)) if getattr(chosen, 'updated_at', None) is not None else None
+            effective_ts = getattr(chosen, 'snapshot_ts', None) or updated
             if not is_fresh and (updated is None or updated.date() != now_local.date()):
                 continue
+            if callable(fresh_row_fn):
+                meta = row_meta_by_key.get(key_str, {})
+                if not fresh_row_fn(
+                    effective_ts,
+                    official_date=meta.get('official_date'),
+                    session_label=meta.get('session_label', ''),
+                    root=meta.get('root', ''),
+                    now_tw=now_local,
+                ):
+                    continue
             close_val = _safe_number(getattr(chosen, 'close', None))
             bid_val = _safe_number(getattr(chosen, 'buy_price', None))
             ask_val = _safe_number(getattr(chosen, 'sell_price', None))
@@ -28260,7 +28588,7 @@ def _collect_futures_quote_map(universe_df, target_keys=None, *, throttle_second
                 entry['賣價'] = ask_val
             if vol_val is not None:
                 entry['當日成交口數'] = int(vol_val)
-            entry['報價時間'] = (getattr(chosen, 'snapshot_ts', None) or updated).isoformat()
+            entry['報價時間'] = effective_ts.isoformat()
             entry['_data_stale'] = not is_fresh
             quote_map[key_str] = entry
     return quote_map
@@ -28397,6 +28725,94 @@ def style_futures_row(row, source_frame=None):
     return styles
 
 
+def _get_futures_display_columns(
+    enhanced_layer=True, compact_table=True, in_settlement_window=False, include_ignore=True,
+):
+    """Return canonical column order shared across futures room and stock-linked futures."""
+    futures_compact_columns = [
+        '忽略', '期貨代碼', '契約月份', '契約規格', '名稱', '收盤價', '漲跌幅', '方向',
+        '進出場點位', '支撐壓力', '訊號狀態', '信心分', '信心判讀', '市場一致',
+        '資料狀態', '可交易性', '交易時段', '當日成交口數', '未平倉量', '量倉比',
+        '到期提醒', '所需保證金'
+    ]
+    futures_full_columns = [
+        '忽略', '期貨代碼', '契約月份', '契約規格', '名稱', '收盤價', '漲跌幅', '方向',
+        '進出場點位', '支撐壓力', '觸發條件', '訊號狀態', '信心分', '信心判讀',
+        '當日漲停價', '當日跌停價',
+        '可交易性', '資料狀態', '市場一致', '買賣價差', '量倉比', '到期提醒',
+        '交易時段', '當日成交口數', '未平倉量', '所需保證金', '維持保證金'
+    ]
+    futures_basic_columns = [
+        '忽略', '期貨代碼', '契約月份', '契約規格', '名稱', '收盤價', '漲跌幅', '方向',
+        '進出場點位', '支撐壓力', '觸發條件', '當日漲停價', '當日跌停價',
+        '交易時段', '當日成交口數', '未平倉量', '所需保證金', '維持保證金'
+    ]
+    if enhanced_layer:
+        cols = list(futures_compact_columns if compact_table else futures_full_columns)
+    else:
+        cols = list(futures_basic_columns)
+    if in_settlement_window:
+        cols.insert(3, '_leg_role')
+        cols.insert(8, '近遠月價差')
+    if not include_ignore:
+        cols = [col for col in cols if col != '忽略']
+    return cols
+
+
+def _build_futures_column_config(frame=None, include_ignore=True):
+    """依實際儲存格內容收合欄寬，長訊息保留完整可讀空間。"""
+    def content_width(column, minimum, maximum=520, full_content=False):
+        values = frame.get(column) if isinstance(frame, pd.DataFrame) else None
+        return _content_column_width(values, minimum, maximum, full_content)
+
+    config = {
+        '忽略': st.column_config.CheckboxColumn('隱藏', width=40),
+        '期貨代碼': st.column_config.TextColumn(width=content_width('期貨代碼', 44, 70), disabled=True),
+        '契約月份': st.column_config.TextColumn(width=content_width('契約月份', 54, 82), disabled=True),
+        '_leg_role': st.column_config.TextColumn('月份', width=44, disabled=True),
+        '契約規格': st.column_config.TextColumn('規格', width=content_width('契約規格', 78, 125), disabled=True),
+        '名稱': st.column_config.TextColumn(width=content_width('名稱', 48, 130), disabled=True),
+        '交易時段': st.column_config.TextColumn(
+            width=content_width('交易時段', 54, 100), disabled=True,
+            help='「日盤+夜盤」代表此商品同時有日盤與夜盤；表內行情與策略計算仍採同一交易時段資料，避免混合不同時段的開高低收與成交量。',
+        ),
+        '當日成交口數': st.column_config.NumberColumn(format='%d', width=content_width('當日成交口數', 56, 100), disabled=True),
+        '未平倉量': st.column_config.NumberColumn(format='%d', width=content_width('未平倉量', 56, 100), disabled=True),
+        '方向': st.column_config.TextColumn(width=content_width('方向', 48, 86), disabled=True),
+        '近遠月價差': st.column_config.TextColumn(
+            width=content_width('近遠月價差', 78, 150), disabled=True,
+            help='遠月－近月與百分比；紅字正價差、綠字逆價差。遠月無成交價時改用中價估算或顯示「—」。',
+        ),
+        '支撐壓力': st.column_config.TextColumn(width=content_width('支撐壓力', 80), disabled=True),
+        '進出場點位': st.column_config.TextColumn(width=content_width('進出場點位', 108, full_content=True), disabled=True, help='進＝進場價、目＝目標價、停＝停損價、防＝減少虧損、本＝預估保本、保＝保護獲利。保 ≈ 是預估啟動價。待進場或觸價仍需確認成交，已進場代表模型持倉。⚠ 表示證據待確認。'),
+        '觸發條件': st.column_config.TextColumn(width=content_width('觸發條件', 72), disabled=True, help='條件成立後才評估進場；未成立時不以預判價直接下單。'),
+        '當日漲停價': st.column_config.NumberColumn(format='%.12g', width=content_width('當日漲停價', 54, 96), disabled=True, help='依期交所漲跌資料反推參考價後估算；實際限制以期交所與券商下單畫面為準。'),
+        '當日跌停價': st.column_config.NumberColumn(format='%.12g', width=content_width('當日跌停價', 54, 96), disabled=True, help='依期交所漲跌資料反推參考價後估算；實際限制以期交所與券商下單畫面為準。'),
+        '收盤價': st.column_config.TextColumn('成交價', width=content_width('收盤價', 54, 96), disabled=True),
+        '漲跌幅': st.column_config.TextColumn(width=content_width('漲跌幅', 54, 96), disabled=True),
+        '所需保證金': st.column_config.NumberColumn(format='%,.0f', width=content_width('所需保證金', 62, 110), disabled=True),
+        '維持保證金': st.column_config.NumberColumn(format='%,.0f', width=content_width('維持保證金', 62, 110), disabled=True),
+        '訊號狀態': st.column_config.TextColumn(width=content_width('訊號狀態', 64, 140), disabled=True, help='等待、接近、觸發或失效；不會自動下單。'),
+        '信心分': st.column_config.ProgressColumn('進場信心', min_value=0, max_value=100, format='%d', width=82, help='綜合觸發位置、成交量、未平倉、價差、報價與市場方向；代表條件一致度，不是勝率。'),
+        '信心判讀': st.column_config.TextColumn(width=content_width('信心判讀', 54, 96), disabled=True, help='高／中高／中／低；若追離進場點、條件失效或資料過期會自動降級。'),
+        '可交易性': st.column_config.TextColumn(width=content_width('可交易性', 64, 150), disabled=True, help='綜合成交量、未平倉量、買賣價差與報價新鮮度。'),
+        '資料狀態': st.column_config.TextColumn(width=content_width('資料狀態', 56, 150), disabled=True, help='顯示即時、官方日行情、尚未更新或報價過期。'),
+        '市場一致': st.column_config.TextColumn(width=content_width('市場一致', 56, 130), disabled=True, help='策略方向是否與近月臺指期環境一致；不改變原排序。'),
+        '買賣價差': st.column_config.TextColumn(
+            width=content_width('買賣價差', 56, 96), disabled=True,
+            help='最佳賣價－最佳買價換算成跳動單位；跳數越少通常代表進出成本較低、報價較連續。無即時買賣價時顯示「—」。'
+        ),
+        '量倉比': st.column_config.NumberColumn(format='%.12g', width=content_width('量倉比', 52, 90), disabled=True, help='當日成交口數 ÷ 未平倉量。'),
+        '到期提醒': st.column_config.TextColumn(
+            width=content_width('到期提醒', 56, 110), disabled=True,
+            help='依目前契約距到期日的天數提示。接近到期時注意流動性、轉倉與近月／次月價格差；不是強制平倉通知。'
+        ),
+    }
+    if not include_ignore:
+        config.pop('忽略', None)
+    return config
+
+
 def render_stock_pool_futures_section(
     stock_pool_df, strategy_mode, direction_choice, market_bias,
     *, enhanced_layer=True, compact_table=True, notify=False, auto_enabled=False,
@@ -28405,6 +28821,11 @@ def render_stock_pool_futures_section(
     import futures_sync
     st.markdown('#### 🔗 個股期貨(含小型)')
     if stock_pool_df is None or stock_pool_df.empty or '代號' not in stock_pool_df.columns:
+        if st.session_state.get('sj_api') is not None:
+            _clear_strategy_room_stream_scopes(
+                st.session_state.sj_api, ('stock_linked_futures',),
+                worker=st.session_state.get('_intraday_background'),
+            )
         st.info('目前選股池無對應的個股期貨（含小型）。')
         return
     universe_df = _load_stock_pool_futures_universe()
@@ -28412,6 +28833,11 @@ def render_stock_pool_futures_section(
         stock_pool_df, universe_df, include_small=True, near_month_only=True,
     )
     if matched.empty:
+        if st.session_state.get('sj_api') is not None:
+            _clear_strategy_room_stream_scopes(
+                st.session_state.sj_api, ('stock_linked_futures',),
+                worker=st.session_state.get('_intraday_background'),
+            )
         st.info('目前選股池無對應的個股期貨（含小型）。')
         return
     fut_mode = '當沖' if strategy_mode == '當沖' else '波段'
@@ -28441,19 +28867,12 @@ def render_stock_pool_futures_section(
     )
     paired = _enrich_futures_spec_and_pnl_columns(paired, fut_mode, costs=costs)
     in_window = bool(window_status.get('in_window'))
-    base_cols = [
-        '期貨代碼', '契約月份', '契約規格', '名稱', '收盤價', '漲跌幅', '方向',
-        '進出場點位', '支撐壓力', '訊號狀態',
-    ]
-    if in_window:
-        base_cols.insert(2, '_leg_role')
-        base_cols.insert(6, '近遠月價差')
-    extra_compact = ['信心分', '信心判讀', '市場一致', '資料狀態', '可交易性', '當日成交口數', '到期提醒']
-    extra_full = ['觸發條件', '信心分', '信心判讀', '當日漲停價', '當日跌停價', '可交易性', '資料狀態', '市場一致', '買賣價差', '量倉比', '到期提醒', '交易時段', '當日成交口數', '未平倉量', '所需保證金']
-    display_cols = base_cols + (extra_compact if compact_table else extra_full) if enhanced_layer else [
-        c for c in ('期貨代碼', '契約月份', '_leg_role', '契約規格', '名稱', '收盤價', '漲跌幅', '近遠月價差', '方向', '進出場點位', '支撐壓力', '當日成交口數')
-        if c not in ('_leg_role', '近遠月價差') or in_window
-    ]
+    display_cols = _get_futures_display_columns(
+        enhanced_layer=enhanced_layer,
+        compact_table=compact_table,
+        in_settlement_window=in_window,
+        include_ignore=False,
+    )
     for col in display_cols:
         if col not in paired.columns:
             paired[col] = None
@@ -28464,27 +28883,7 @@ def render_stock_pool_futures_section(
         f"連動順序與自動更新週期同步股票選股池｜{'結算 3 日窗格：近遠月並列顯示' if in_window else '標準型 (2000股)／小型 (100股) 緊鄰排列'}"
         f"｜{intraday_auto_status_text('stock', auto_enabled)}"
     )
-    col_cfg = {
-        '期貨代碼': st.column_config.TextColumn(width=_content_column_width(view_df.get('期貨代碼'), 44, 70), disabled=True),
-        '契約月份': st.column_config.TextColumn(width=_content_column_width(view_df.get('契約月份'), 54, 82), disabled=True),
-        '_leg_role': st.column_config.TextColumn('月份', width=44, disabled=True),
-        '契約規格': st.column_config.TextColumn('規格', width=_content_column_width(view_df.get('契約規格'), 78, 125), disabled=True),
-        '名稱': st.column_config.TextColumn(width=_content_column_width(view_df.get('名稱'), 48, 130), disabled=True),
-        '收盤價': st.column_config.TextColumn('成交價', width=_content_column_width(view_df.get('收盤價'), 54, 96), disabled=True),
-        '漲跌幅': st.column_config.TextColumn(width=_content_column_width(view_df.get('漲跌幅'), 54, 96), disabled=True),
-        '近遠月價差': st.column_config.TextColumn(width=_content_column_width(view_df.get('近遠月價差'), 78, 150), disabled=True, help='遠月－近月與百分比；紅字正價差、綠字逆價差。'),
-        '方向': st.column_config.TextColumn(width=_content_column_width(view_df.get('方向'), 48, 86), disabled=True),
-        '進出場點位': st.column_config.TextColumn(width=_content_column_width(view_df.get('進出場點位'), 108, full_content=True), disabled=True),
-        '支撐壓力': st.column_config.TextColumn(width=_content_column_width(view_df.get('支撐壓力'), 80), disabled=True),
-        '訊號狀態': st.column_config.TextColumn(width=_content_column_width(view_df.get('訊號狀態'), 64, 140), disabled=True),
-        '信心分': st.column_config.ProgressColumn('進場信心', min_value=0, max_value=100, format='%d', width=82),
-        '信心判讀': st.column_config.TextColumn(width=_content_column_width(view_df.get('信心判讀'), 54, 96), disabled=True),
-        '當日成交口數': st.column_config.NumberColumn(format='%d', width=_content_column_width(view_df.get('當日成交口數'), 56, 100), disabled=True),
-        '未平倉量': st.column_config.NumberColumn(format='%d', width=_content_column_width(view_df.get('未平倉量'), 56, 100), disabled=True),
-        '所需保證金': st.column_config.NumberColumn(format='%,.0f', width=_content_column_width(view_df.get('所需保證金'), 62, 110), disabled=True),
-        '當日漲停價': st.column_config.NumberColumn(format='%.12g', width=_content_column_width(view_df.get('當日漲停價'), 54, 96), disabled=True),
-        '當日跌停價': st.column_config.NumberColumn(format='%.12g', width=_content_column_width(view_df.get('當日跌停價'), 54, 96), disabled=True),
-    }
+    col_cfg = _build_futures_column_config(view_df, include_ignore=False)
     st.container(key='stock-linked-futures-grid').dataframe(
         view_df.style.apply(style_futures_row, axis=1, source_frame=paired),
         column_config=col_cfg,
@@ -28610,7 +29009,9 @@ def render_futures_strategy_room():
         st.session_state.futures_strategy_live_time = None
         st.session_state.futures_strategy_rank_cache = {}
         st.session_state.futures_strategy_rank_time = None
-        st.session_state.futures_strategy_editor_revision += 1
+        st.session_state['futures_strategy_editor_revision'] = int(
+            st.session_state.get('futures_strategy_editor_revision', 0) or 0
+        ) + 1
 
     with st.spinner("正在讀取期交所成交量與保證金..."):
         universe, universe_meta = fetch_futures_strategy_universe(
@@ -28647,13 +29048,16 @@ def render_futures_strategy_room():
         saved_meta if isinstance(saved_meta, dict) else {},
     )
 
-    # 官方交易日切換時，舊盤中排行不可覆蓋新日盤的成交量；
-    # rank cache 沒有跨日合併的意義，改由新資料重新建立。
+    # 官方交易日切換時，舊盤中排行與即時快取不可覆蓋新日盤收盤與成交量；
+    # 兩組 cache 皆無跨日合併意義，改由新資料重新建立。
     saved_updated = saved_meta.get('updated') if isinstance(saved_meta, dict) else None
-    if (
+    official_date_changed = bool(
         universe_meta.get('updated') and saved_updated
         and str(universe_meta.get('updated')) != str(saved_updated)
-    ):
+    )
+    if official_date_changed:
+        st.session_state.futures_strategy_live_cache = {}
+        st.session_state.futures_strategy_live_time = None
         st.session_state.futures_strategy_rank_cache = {}
         st.session_state.futures_strategy_rank_time = None
 
@@ -28683,6 +29087,40 @@ def render_futures_strategy_room():
             for key in settlement_removed_keys:
                 cache_value.pop(key, None)
 
+    universe_row_meta = {
+        str(row['契約鍵']): {
+            'official_date': row.get('資料日期'),
+            'session_label': row.get('交易時段', ''),
+            'root': row.get('期貨代碼', ''),
+        }
+        for _, row in universe.iterrows()
+        if str(row.get('契約鍵', '')).strip()
+    }
+    stale_cache_pruned = official_date_changed
+    now_tw_room = datetime.now(pytz.timezone('Asia/Taipei'))
+    for cache_name, time_name in (
+        ('futures_strategy_live_cache', 'futures_strategy_live_time'),
+        ('futures_strategy_rank_cache', 'futures_strategy_rank_time'),
+    ):
+        cache_value = st.session_state.get(cache_name, {})
+        if not isinstance(cache_value, dict):
+            continue
+        for key in list(cache_value):
+            entry = cache_value.get(key)
+            meta = universe_row_meta.get(str(key), {})
+            if not isinstance(entry, dict) or not _is_futures_quote_fresh_for_row(
+                entry.get('報價時間'),
+                official_date=meta.get('official_date') or universe_meta.get('updated'),
+                session_label=meta.get('session_label', ''),
+                root=meta.get('root', ''),
+                now_tw=now_tw_room,
+            ):
+                cache_value.pop(key, None)
+                stale_cache_pruned = True
+        if not cache_value and st.session_state.get(time_name):
+            st.session_state[time_name] = None
+            stale_cache_pruned = True
+
     def persist_futures_room_state(snapshot=None, sync_cloud=True):
         return save_futures_strategy_state(
             universe=snapshot if isinstance(snapshot, pd.DataFrame) else universe,
@@ -28700,14 +29138,27 @@ def render_futures_strategy_room():
 
     rank_cache = st.session_state.futures_strategy_rank_cache
     if rank_cache:
+        rank_applied = False
         for index, row in universe.iterrows():
             cached_rank = rank_cache.get(str(row['契約鍵']), {})
+            if not isinstance(cached_rank, dict) or not cached_rank:
+                continue
+            if not _is_futures_quote_fresh_for_row(
+                cached_rank.get('報價時間'),
+                official_date=row.get('資料日期') or universe_meta.get('updated'),
+                session_label=row.get('交易時段', ''),
+                root=row.get('期貨代碼', ''),
+                now_tw=now_tw_room,
+            ):
+                continue
             for column, value in cached_rank.items():
-                if column in universe.columns or column in ('買價', '賣價', '報價時間', '夜盤成交口數'):
+                if column != '交易時段' and (column in universe.columns or column in ('買價', '賣價', '報價時間', '夜盤成交口數')):
                     universe.at[index, column] = value
-        universe = universe.sort_values(
-            ['當日成交口數', '月份順位'], ascending=[False, True]
-        ).reset_index(drop=True)
+                    rank_applied = True
+        if rank_applied:
+            universe = universe.sort_values(
+                ['當日成交口數', '月份順位'], ascending=[False, True]
+            ).reset_index(drop=True)
 
     if refresh_rank:
         if not st.session_state.get('sj_logged_in', False) or st.session_state.get('sj_api') is None:
@@ -28722,25 +29173,36 @@ def render_futures_strategy_room():
                     '當日成交口數', '夜盤成交口數', '收盤價', '漲跌幅', '當日高', '當日低',
                     '買價', '賣價', '報價時間'
                 ]
+                now_tw_rank = datetime.now(pytz.timezone('Asia/Taipei'))
                 st.session_state.futures_strategy_rank_cache = {
                     str(row['契約鍵']): {
                         column: row.get(column) for column in rank_columns if column in live_universe.columns
                     }
                     for _, row in live_universe.iterrows()
+                    if _is_futures_quote_fresh_for_row(
+                        row.get('報價時間'),
+                        official_date=row.get('資料日期') or universe_meta.get('updated'),
+                        session_label=row.get('交易時段', ''),
+                        root=row.get('期貨代碼', ''),
+                        now_tw=now_tw_rank,
+                    )
                 }
-                st.session_state.futures_strategy_rank_time = datetime.now(
-                    pytz.timezone('Asia/Taipei')
-                ).strftime('%Y/%m/%d %H:%M:%S')
+                st.session_state.futures_strategy_rank_time = (
+                    now_tw_rank.strftime('%Y/%m/%d %H:%M:%S')
+                    if st.session_state.futures_strategy_rank_cache else None
+                )
                 universe = live_universe
-                st.session_state.futures_strategy_editor_revision += 1
+                st.session_state['futures_strategy_editor_revision'] = int(
+                    st.session_state.get('futures_strategy_editor_revision', 0) or 0
+                ) + 1
                 persist_futures_room_state(live_universe)
-                st.toast(f"已用即時串流更新 {live_count} 個契約並重新排序", icon="📊")
+                st.toast(f"已用快照更新 {live_count} 個契約並重新排序", icon="📊")
             else:
                 st.warning("未取得可用的期貨快照；請確認 Shioaji 契約資料與連線狀態。")
 
     saved_metadata = persisted_futures_state.get('metadata', {})
     if (
-        refresh_official or settlement_removed_keys or not saved_universe_records
+        refresh_official or settlement_removed_keys or stale_cache_pruned or not saved_universe_records
         or universe_meta.get('updated') != (saved_metadata.get('updated') if isinstance(saved_metadata, dict) else None)
     ):
         persist_futures_room_state(universe)
@@ -28851,12 +29313,25 @@ def render_futures_strategy_room():
         if futures_auto_night_scope(futures_auto_enabled, datetime.now(pytz.timezone('Asia/Taipei'))) != auto_night:
             st.rerun()
         display_rows = display_rows.copy()
+        now_tw_table = datetime.now(pytz.timezone('Asia/Taipei'))
+        cache = st.session_state.futures_strategy_live_cache
         for index, row in display_rows.iterrows():
-            cached = st.session_state.futures_strategy_live_cache.get(str(row['契約鍵']), {})
+            key_str = str(row['契約鍵'])
+            cached = cache.get(key_str, {})
+            if not isinstance(cached, dict) or not cached:
+                continue
+            if not _is_futures_quote_fresh_for_row(
+                cached.get('報價時間'),
+                official_date=row.get('資料日期') or universe_meta.get('updated'),
+                session_label=row.get('交易時段', ''),
+                root=row.get('期貨代碼', ''),
+                now_tw=now_tw_table,
+            ):
+                cache.pop(key_str, None)
+                continue
             for column, value in cached.items():
                 if column != '交易時段' and (column in display_rows.columns or column.startswith(('_daytrade_guard_', '_last_intraday_')) or column in ('支撐壓力', '進出場點位', '方向', '觸發條件', '實際契約', 'VWAP', 'ATR', '買價', '賣價', '報價時間', '_intraday_history_pending', '策略類型', '策略情境', '進場型態識別')):
                     set_futures_row_values(display_rows, index, {column: value})
-        cache = st.session_state.futures_strategy_live_cache
         for index, row in display_rows.iterrows():
             cached = cache.get(str(row['契約鍵']))
             if not cached or cached.get('_策略週期') != strategy_mode or cached.get('_分析方向') != direction_choice:
@@ -28865,9 +29340,19 @@ def render_futures_strategy_room():
         display_rows = background_intraday_rows('futures', display_rows, strategy_mode=strategy_mode,
                                                 direction_choice=direction_choice)
         for _, row in display_rows.iterrows():
-            values = row.to_dict()
-            values.update({'_策略週期': strategy_mode, '_分析方向': direction_choice})
-            cache[str(row['契約鍵'])] = values
+            key_str = str(row['契約鍵'])
+            if _is_futures_quote_fresh_for_row(
+                row.get('報價時間'),
+                official_date=row.get('資料日期') or universe_meta.get('updated'),
+                session_label=row.get('交易時段', ''),
+                root=row.get('期貨代碼', ''),
+                now_tw=now_tw_table,
+            ):
+                values = row.to_dict()
+                values.update({'_策略週期': strategy_mode, '_分析方向': direction_choice})
+                cache[key_str] = values
+            else:
+                cache.pop(key_str, None)
         render_strategy_market_caption(
             market_bias, tail='｜' + intraday_auto_status_text('futures', futures_auto_enabled),
         )
@@ -28884,13 +29369,24 @@ def render_futures_strategy_room():
                     updated_rows, updated_count = update_futures_live_rows(
                         display_rows, st.session_state.sj_api, strategy_mode, direction_choice, include_analysis=True, costs=load_model_tracking_costs(), market_bias=market_bias
                     )
+                now_tw_refresh = datetime.now(pytz.timezone('Asia/Taipei'))
                 for _, updated_row in updated_rows.iterrows():
-                    cached_row = updated_row.to_dict()
-                    cached_row['_策略週期'] = strategy_mode
-                    cached_row['_分析方向'] = direction_choice
-                    st.session_state.futures_strategy_live_cache[str(updated_row['契約鍵'])] = cached_row
-                st.session_state.futures_strategy_live_time = datetime.now(pytz.timezone('Asia/Taipei')).strftime('%Y/%m/%d %H:%M:%S')
+                    key_str = str(updated_row['契約鍵'])
+                    if _is_futures_quote_fresh_for_row(
+                        updated_row.get('報價時間'),
+                        official_date=updated_row.get('資料日期') or universe_meta.get('updated'),
+                        session_label=updated_row.get('交易時段', ''),
+                        root=updated_row.get('期貨代碼', ''),
+                        now_tw=now_tw_refresh,
+                    ):
+                        cached_row = updated_row.to_dict()
+                        cached_row['_策略週期'] = strategy_mode
+                        cached_row['_分析方向'] = direction_choice
+                        st.session_state.futures_strategy_live_cache[key_str] = cached_row
+                    else:
+                        st.session_state.futures_strategy_live_cache.pop(key_str, None)
                 if updated_count:
+                    st.session_state.futures_strategy_live_time = now_tw_refresh.strftime('%Y/%m/%d %H:%M:%S')
                     update_strategy_signal_outcomes({
                         str(row['契約鍵']): _safe_number(row.get('收盤價'))
                         for _, row in updated_rows.iterrows()
@@ -28900,7 +29396,9 @@ def render_futures_strategy_room():
                         st.session_state.stock_data, st.session_state.ignored_stocks,
                         st.session_state.all_candidates, st.session_state.saved_notes
                     )
-                    st.session_state.futures_strategy_editor_revision += 1
+                    st.session_state['futures_strategy_editor_revision'] = int(
+                        st.session_state.get('futures_strategy_editor_revision', 0) or 0
+                    ) + 1
                     st.toast(f"已更新 {updated_count} 檔期貨報價與分析", icon="✅")
                     st.rerun()
                 else:
@@ -28912,28 +29410,22 @@ def render_futures_strategy_room():
 
         settlement_window = _load_settlement_window_status()
         in_settlement_window = bool(settlement_window.get('in_window'))
-        futures_compact_columns = [
-            '忽略', '期貨代碼', '契約月份', '契約規格', '名稱', '收盤價', '漲跌幅', '方向',
-            '進出場點位', '支撐壓力', '訊號狀態', '信心分', '信心判讀', '市場一致',
-            '資料狀態', '可交易性', '交易時段', '當日成交口數', '未平倉量', '量倉比',
-            '到期提醒', '所需保證金'
-        ]
-        futures_full_columns = [
-            '忽略', '期貨代碼', '契約月份', '契約規格', '名稱', '收盤價', '漲跌幅', '方向',
-            '進出場點位', '支撐壓力', '觸發條件', '訊號狀態', '信心分', '信心判讀',
-            '當日漲停價', '當日跌停價',
-            '可交易性', '資料狀態', '市場一致', '買賣價差', '量倉比', '到期提醒',
-            '交易時段', '當日成交口數', '未平倉量', '所需保證金', '維持保證金'
-        ]
-        futures_basic_columns = [
-            '忽略', '期貨代碼', '契約月份', '契約規格', '名稱', '收盤價', '漲跌幅', '方向',
-            '進出場點位', '支撐壓力', '觸發條件', '當日漲停價', '當日跌停價',
-            '交易時段', '當日成交口數', '未平倉量', '所需保證金', '維持保證金'
-        ]
-        if in_settlement_window:
-            for col_list in (futures_compact_columns, futures_full_columns, futures_basic_columns):
-                col_list.insert(3, '_leg_role')
-                col_list.insert(8, '近遠月價差')
+        if st.session_state.get('sj_api') is not None:
+            _prune_futures_scope_to_rows(st.session_state.sj_api, display_rows, 'futures')
+            if not in_settlement_window:
+                sync_strategy_stream_scope(st.session_state.sj_api, [], 'futures_settlement_far')
+        futures_compact_columns = _get_futures_display_columns(
+            enhanced_layer=True, compact_table=True,
+            in_settlement_window=in_settlement_window, include_ignore=True,
+        )
+        futures_full_columns = _get_futures_display_columns(
+            enhanced_layer=True, compact_table=False,
+            in_settlement_window=in_settlement_window, include_ignore=True,
+        )
+        futures_basic_columns = _get_futures_display_columns(
+            enhanced_layer=False, compact_table=False,
+            in_settlement_window=in_settlement_window, include_ignore=True,
+        )
         if enhanced_layer:
             display_rows = enrich_futures_strategy_rows(display_rows, strategy_mode, market_bias)
             futures_display_columns = (
@@ -28965,57 +29457,7 @@ def render_futures_strategy_room():
         )
 
         def futures_column_config(frame=None, include_ignore=True):
-            """依實際儲存格內容收合欄寬，長訊息保留完整可讀空間。"""
-            def content_width(column, minimum, maximum=520, full_content=False):
-                values = frame.get(column) if isinstance(frame, pd.DataFrame) else None
-                return _content_column_width(values, minimum, maximum, full_content)
-
-            config = {
-                '忽略': st.column_config.CheckboxColumn('隱藏', width=40),
-                '期貨代碼': st.column_config.TextColumn(width=content_width('期貨代碼', 44, 70), disabled=True),
-                '契約月份': st.column_config.TextColumn(width=content_width('契約月份', 54, 82), disabled=True),
-                '_leg_role': st.column_config.TextColumn('月份', width=44, disabled=True),
-                '契約規格': st.column_config.TextColumn('規格', width=content_width('契約規格', 78, 125), disabled=True),
-                '名稱': st.column_config.TextColumn(width=content_width('名稱', 48, 130), disabled=True),
-                '交易時段': st.column_config.TextColumn(
-                    width=content_width('交易時段', 54, 100), disabled=True,
-                    help='「日盤+夜盤」代表此商品同時有日盤與夜盤；表內行情與策略計算仍採同一交易時段資料，避免混合不同時段的開高低收與成交量。',
-                ),
-                '當日成交口數': st.column_config.NumberColumn(format='%d', width=content_width('當日成交口數', 56, 100), disabled=True),
-                '未平倉量': st.column_config.NumberColumn(format='%d', width=content_width('未平倉量', 56, 100), disabled=True),
-                '方向': st.column_config.TextColumn(width=content_width('方向', 48, 86), disabled=True),
-                '近遠月價差': st.column_config.TextColumn(
-                    width=content_width('近遠月價差', 78, 150), disabled=True,
-                    help='遠月－近月與百分比；紅字正價差、綠字逆價差。遠月無成交價時改用中價估算或顯示「—」。',
-                ),
-                '支撐壓力': st.column_config.TextColumn(width=content_width('支撐壓力', 80), disabled=True),
-                '進出場點位': st.column_config.TextColumn(width=content_width('進出場點位', 108, full_content=True), disabled=True, help='進＝進場價、目＝目標價、停＝停損價、防＝減少虧損、本＝預估保本、保＝保護獲利。保 ≈ 是預估啟動價。待進場或觸價仍需確認成交，已進場代表模型持倉。⚠ 表示證據待確認。'),
-                '觸發條件': st.column_config.TextColumn(width=content_width('觸發條件', 72), disabled=True, help='條件成立後才評估進場；未成立時不以預判價直接下單。'),
-                '當日漲停價': st.column_config.NumberColumn(format='%.12g', width=content_width('當日漲停價', 54, 96), disabled=True, help='依期交所漲跌資料反推參考價後估算；實際限制以期交所與券商下單畫面為準。'),
-                '當日跌停價': st.column_config.NumberColumn(format='%.12g', width=content_width('當日跌停價', 54, 96), disabled=True, help='依期交所漲跌資料反推參考價後估算；實際限制以期交所與券商下單畫面為準。'),
-                '收盤價': st.column_config.TextColumn('成交價', width=content_width('收盤價', 54, 96), disabled=True),
-                '漲跌幅': st.column_config.TextColumn(width=content_width('漲跌幅', 54, 96), disabled=True),
-                '所需保證金': st.column_config.NumberColumn(format='%,.0f', width=content_width('所需保證金', 62, 110), disabled=True),
-                '維持保證金': st.column_config.NumberColumn(format='%,.0f', width=content_width('維持保證金', 62, 110), disabled=True),
-                '訊號狀態': st.column_config.TextColumn(width=content_width('訊號狀態', 64, 140), disabled=True, help='等待、接近、觸發或失效；不會自動下單。'),
-                '信心分': st.column_config.ProgressColumn('進場信心', min_value=0, max_value=100, format='%d', width=82, help='綜合觸發位置、成交量、未平倉、價差、報價與市場方向；代表條件一致度，不是勝率。'),
-                '信心判讀': st.column_config.TextColumn(width=content_width('信心判讀', 54, 96), disabled=True, help='高／中高／中／低；若追離進場點、條件失效或資料過期會自動降級。'),
-                '可交易性': st.column_config.TextColumn(width=content_width('可交易性', 64, 150), disabled=True, help='綜合成交量、未平倉量、買賣價差與報價新鮮度。'),
-                '資料狀態': st.column_config.TextColumn(width=content_width('資料狀態', 56, 150), disabled=True, help='顯示即時、官方日行情、尚未更新或報價過期。'),
-                '市場一致': st.column_config.TextColumn(width=content_width('市場一致', 56, 130), disabled=True, help='策略方向是否與近月臺指期環境一致；不改變原排序。'),
-                '買賣價差': st.column_config.TextColumn(
-                    width=content_width('買賣價差', 56, 96), disabled=True,
-                    help='最佳賣價－最佳買價換算成跳動單位；跳數越少通常代表進出成本較低、報價較連續。無即時買賣價時顯示「—」。'
-                ),
-                '量倉比': st.column_config.NumberColumn(format='%.12g', width=content_width('量倉比', 52, 90), disabled=True, help='當日成交口數 ÷ 未平倉量。'),
-                '到期提醒': st.column_config.TextColumn(
-                    width=content_width('到期提醒', 56, 110), disabled=True,
-                    help='依目前契約距到期日的天數提示。接近到期時注意流動性、轉倉與近月／次月價格差；不是強制平倉通知。'
-                ),
-            }
-            if not include_ignore:
-                config.pop('忽略')
-            return config
+            return _build_futures_column_config(frame, include_ignore=include_ignore)
 
         edited = pd.DataFrame()
         futures_editor_key = None
@@ -29030,7 +29472,7 @@ def render_futures_strategy_room():
 
             table_signature = abs(hash(tuple(display_rows['契約鍵'].astype(str))))
             futures_editor_key = (
-                f"futures_strategy_editor_{st.session_state.futures_strategy_editor_revision}_{table_signature}"
+                f"futures_strategy_editor_{int(st.session_state.get('futures_strategy_editor_revision', 0) or 0)}_{table_signature}"
             )
             _prune_session_keys_with_prefix("futures_strategy_editor_", futures_editor_key)
             editor_display = display_rows[futures_display_columns].copy()
@@ -29061,7 +29503,9 @@ def render_futures_strategy_room():
                     key = display_key_map.get(f"{hidden['期貨代碼']}:{hidden['契約月份']}")
                     if key:
                         st.session_state.futures_strategy_ignored.add(key)
-                st.session_state.futures_strategy_editor_revision += 1
+                st.session_state['futures_strategy_editor_revision'] = int(
+                    st.session_state.get('futures_strategy_editor_revision', 0) or 0
+                ) + 1
                 persist_futures_room_state()
                 st.rerun()
 
@@ -29107,7 +29551,9 @@ def render_futures_strategy_room():
             current_ignored = {ignored_options[label] for label in selected_ignored}
             if current_ignored != st.session_state.futures_strategy_ignored:
                 st.session_state.futures_strategy_ignored = current_ignored
-                st.session_state.futures_strategy_editor_revision += 1
+                st.session_state['futures_strategy_editor_revision'] = int(
+                    st.session_state.get('futures_strategy_editor_revision', 0) or 0
+                ) + 1
                 persist_futures_room_state()
                 st.rerun()
 
@@ -29150,7 +29596,9 @@ def render_futures_strategy_room():
         if st.session_state.get('sj_logged_in', False) and st.session_state.get('sj_api') is not None:
             with st.spinner("正在取得實際契約報價與 K 棒..."):
                 independent_rows, _ = update_futures_live_rows(
-                    independent_rows, st.session_state.sj_api, strategy_mode, direction_choice, include_analysis=True, costs=load_model_tracking_costs(), market_bias=market_bias
+                    independent_rows, st.session_state.sj_api, strategy_mode, direction_choice,
+                    include_analysis=True, stream_room='futures_independent',
+                    costs=load_model_tracking_costs(), market_bias=market_bias,
                 )
         else:
             for index, row in independent_rows.iterrows():
@@ -29211,17 +29659,19 @@ def render_futures_strategy_room():
             _flush_sound()
         apply_opening_reference(independent_rows, False, strategy_mode)
         display_trade_plan_levels(independent_rows, '進出場點位', hints=strategy_mode == '當沖')
+        indep_window = _load_settlement_window_status()
+        indep_in_window = bool(indep_window.get('in_window'))
+        if st.session_state.get('sj_api') is not None:
+            _prune_futures_scope_to_rows(st.session_state.sj_api, independent_rows, 'futures_independent')
+            if independent_rows.empty or not indep_in_window:
+                sync_strategy_stream_scope(st.session_state.sj_api, [], 'futures_indep_settlement_far')
         if not independent_rows.empty:
-            if enhanced_layer:
-                independent_source_columns = (
-                    futures_compact_columns if independent_compact_futures else futures_full_columns
-                )
-            else:
-                independent_source_columns = futures_basic_columns
-            independent_columns = [
-                column for column in independent_source_columns if column != '忽略'
-            ]
-            indep_window = _load_settlement_window_status()
+            independent_columns = _get_futures_display_columns(
+                enhanced_layer=enhanced_layer,
+                compact_table=independent_compact_futures,
+                in_settlement_window=indep_in_window,
+                include_ignore=False,
+            )
             indep_quotes = (
                 _collect_futures_quote_map(
                     universe,
@@ -29229,7 +29679,7 @@ def render_futures_strategy_room():
                     throttle_seconds=3.0,
                     scope='futures_indep_settlement_far',
                 )
-                if indep_window.get('in_window') else None
+                if indep_in_window else None
             )
             independent_rows, indep_window, indep_advice = _apply_settlement_window_view(
                 independent_rows, universe, live_quotes=indep_quotes, window_status=indep_window,
@@ -29245,7 +29695,7 @@ def render_futures_strategy_room():
             independent_display['漲跌幅'] = independent_display['漲跌幅'].apply(_signed_percent)
             st.container(key='futures-independent-grid').dataframe(
                 independent_display.style.apply(style_futures_row, axis=1, source_frame=independent_rows),
-                column_config=futures_column_config(independent_display, include_ignore=False),
+                column_config=_build_futures_column_config(independent_display, include_ignore=False),
                 hide_index=True, width='stretch', row_height=30
             )
             _render_settlement_rollover_advice(indep_advice, indep_window)
@@ -30444,20 +30894,24 @@ with tab1:
         key="strategy_room_active_tab", on_change="rerun",
     )
     if st.session_state.get('sj_api') is not None:
+        _nav_worker = st.session_state.get('_intraday_background')
         if not tab1.open or not stock_strategy_tab.open:
             retain_open_model_positions(st.session_state.sj_api, '股期戰略室', stock=True)
-            stop_intraday_background('stock')
-            sync_strategy_stream_scope(st.session_state.sj_api, [], 'stock')
-            stop_intraday_background('stock_independent')
-            sync_strategy_stream_scope(st.session_state.sj_api, [], 'stock_independent')
+            _clear_strategy_room_stream_scopes(
+                st.session_state.sj_api,
+                ('stock', 'stock_independent', 'stock_linked_futures'),
+                worker=_nav_worker,
+            )
         if not tab1.open or not futures_strategy_tab.open:
             from monitoring import enabled as monitoring_enabled
             if monitoring_enabled('handoff'):
                 retain_open_model_positions(st.session_state.sj_api, '股期戰略室', futures=True)
-            stop_intraday_background('futures')
-            sync_strategy_stream_scope(st.session_state.sj_api, [], 'futures')
-            stop_intraday_background('futures_independent')
-            sync_strategy_stream_scope(st.session_state.sj_api, [], 'futures_independent')
+            _clear_strategy_room_stream_scopes(
+                st.session_state.sj_api,
+                ('futures', 'futures_independent'),
+                extra_scopes=('futures_settlement_far', 'futures_indep_settlement_far'),
+                worker=_nav_worker,
+            )
     with stock_strategy_tab:
         stock_strategy_container = st.container()
     with futures_strategy_tab:
@@ -30927,7 +31381,10 @@ if tab1.open and stock_strategy_tab.open:
                     risk_max_extension = float(st.session_state.get('risk_filter_max_extension', 2.0) or 2.0)
                     risk_block_attention = bool(st.session_state.get('risk_filter_block_attention', True))
                     risk_show_only_eligible = bool(st.session_state.get('risk_filter_show_eligible', False))
-                    stock_compact_table = bool(st.session_state.get('stock_strategy_compact_table', True))
+                    stock_compact_table = bool(st.session_state.get(
+                        'stock_strategy_compact_table',
+                        st.session_state.get('_stock_strategy_compact_table_value', True),
+                    ))
                     stock_notify = bool(st.session_state.get('stock_strategy_notify', True))
                     st.session_state.pop('_reopen_stock_strategy_settings', None)
                     if strategy_settings_open:
@@ -30972,9 +31429,10 @@ if tab1.open and stock_strategy_tab.open:
                             risk_block_attention = st.checkbox("封鎖注意累計 ≥ 2", value=True, key="risk_filter_block_attention")
                             risk_show_only_eligible = st.checkbox("只顯示可操作候選", value=False, key="risk_filter_show_eligible")
                             stock_compact_table = st.checkbox(
-                                "精簡主表", value=True, key='stock_strategy_compact_table',
+                                "精簡主表", value=stock_compact_table, key='stock_strategy_compact_table',
                                 help='戰略備註維持原樣；其餘細節移到個股明細。'
                             )
+                            st.session_state['_stock_strategy_compact_table_value'] = bool(stock_compact_table)
                         with risk_col4:
                             stock_notify = st.checkbox(
                                 "🔔 訊號變化提醒", value=True, key='stock_strategy_notify',
