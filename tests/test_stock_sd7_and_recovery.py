@@ -56,7 +56,7 @@ def test_sd7_version_string_and_label():
         )},
     )
     exec(compile(ast.Module(body=[fn_node], type_ignores=[]), 'app.py', 'exec'), fn_ns)
-    assert fn_ns['get_model_rules_version'](True).endswith('-sd8-rr12')
+    assert fn_ns['get_model_rules_version'](True).endswith('-sd9-rr12')
     assert fn_ns['get_model_rules_version'](False).endswith('-fd2')
     ns = load_app_symbols('model_version_display_labels', '_model_market_version_key', '_model_version_first_date')
     ns.update(_RUNTIME_FILE_LOCK=threading.RLock(), load_config=lambda: {},

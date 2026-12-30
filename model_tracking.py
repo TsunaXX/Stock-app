@@ -185,6 +185,56 @@ def plan_scope(row):
     return '|'.join(str(row.get(key, '')) for key in ('市場', '商品鍵', '策略', '策略版本')) + '|' + '|'.join(plan_labels(row).values())
 
 
+def _is_cross_room_futures_signal(row):
+    return (
+        isinstance(row, dict)
+        and row.get('市場') == '期貨'
+        and not row.get('選擇權腿')
+        and not row.get('短波鎖定')
+        and row.get('計畫來源') != '指數操作計畫'
+        and not index_policy.policy(row)
+    )
+
+
+def _futures_contract_key(row):
+    for field in ('契約鍵', '商品鍵', '標的'):
+        value = str(row.get(field) or '').strip()
+        if value:
+            return value.upper()
+    return ''
+
+
+def _futures_room_priority(row):
+    source = str(row.get('來源房間') or row.get('計畫來源') or '').strip()
+    if source in ('futures', '股期戰略室', '期貨戰略室'):
+        return 0
+    if source in ('stock_linked_futures', '股票連動期貨'):
+        return 1
+    return 2
+
+
+def _deduplicate_futures_batch(signals):
+    if not signals:
+        return signals
+    passthrough = []
+    chosen = {}
+    for sig in signals:
+        if not _is_cross_room_futures_signal(sig):
+            passthrough.append(sig)
+            continue
+        key = _futures_contract_key(sig)
+        if not key:
+            passthrough.append(sig)
+            continue
+        strategy = str(sig.get('策略') or '當沖')
+        day = str(sig.get('交易日') or '') if strategy == '當沖' else ''
+        dedup_id = (key, strategy, day)
+        normalized = sig if sig.get('商品鍵') else {**sig, '商品鍵': key}
+        if dedup_id not in chosen or _futures_room_priority(normalized) < _futures_room_priority(chosen[dedup_id]):
+            chosen[dedup_id] = normalized
+    return passthrough + list(chosen.values())
+
+
 def waiting(record, ts, category, reason):
     changed = record.get('最後進場等待原因') != reason or record.get('未進場分類') != category
     record.update({'來源時間': ts, '進場等待原因': reason, '最後進場等待原因': reason,
@@ -1778,6 +1828,7 @@ class ModelTracker:
         return receipt
 
     def submit(self, signals, quotes, *, receipt=None):
+        signals = _deduplicate_futures_batch(signals)
         batch = (signals, quotes) if receipt is None else (signals, quotes, receipt)
         if not signals and quotes and all(quote.get('盤前評估') for quote in quotes.values()):
             try:
@@ -2282,7 +2333,7 @@ class ModelTracker:
                     event(row, '監控中斷', datetime.now(TZ).isoformat(), '記錄佇列滿載，成交證據未確認')
                     self.store(db, row)
                     self.revision += 1
-            for signal in signals:
+            for signal in _deduplicate_futures_batch(signals):
                 row = new_trade(signal)
                 if row.get('失效重觸規則') == 'executable-reset-v1':
                     quality = entry_economics(row, row['進場價'])
@@ -2297,6 +2348,17 @@ class ModelTracker:
                 open_rows = db.execute("SELECT body FROM trades WHERE slot=? AND state IN ('等待進場','模擬持倉','監控中斷','資料不足')", (slot,)).fetchall()
                 same_open = any(r.get('狀態') in ACTIVE and (row['策略'] != '當沖' or r.get('交易日') == row['交易日']) and all(r.get(k) == row.get(k) for k in ('商品鍵', '市場', '策略', '策略版本', '方向'))
                                 for r in (json.loads(x[0]) for x in open_rows))
+                if not same_open and _is_cross_room_futures_signal(row):
+                    futures_prefix = row['商品鍵'] + '|期貨|' + row['策略'] + '|'
+                    if row['策略'] == '當沖':
+                        same_open = db.execute("""SELECT 1 FROM trades WHERE slot>=? AND slot<?
+                            AND state IN ('等待進場','模擬持倉','監控中斷','資料不足')
+                            AND json_extract(body,'$.交易日')=? LIMIT 1""",
+                            (futures_prefix, futures_prefix + '\uffff', row['交易日'])).fetchone() is not None
+                    else:
+                        same_open = db.execute("""SELECT 1 FROM trades WHERE slot>=? AND slot<?
+                            AND state IN ('等待進場','模擬持倉','監控中斷','資料不足') LIMIT 1""",
+                            (futures_prefix, futures_prefix + '\uffff')).fetchone() is not None
                 if not same_open and row.get('進場型態識別'):
                     prefix = row['商品鍵'] + '|股票|當沖|'
                     same_open = db.execute("""SELECT 1 FROM trades WHERE slot>=? AND slot<?
@@ -2653,8 +2715,19 @@ class ModelTracker:
                         if active:
                             continue
                         if stock_day.enabled(row):
+                            extra = {}
+                            if callable(getattr(stock_day, 'sd9', None)) and stock_day.sd9(row):
+                                slot_prefix = f"{row.get('商品鍵', '')}|股票|{row.get('策略', '')}|"
+                                filled_today = db.execute(
+                                    "SELECT COUNT(*) FROM trades WHERE state='已平倉' "
+                                    "AND slot>=? AND slot<? "
+                                    "AND json_extract(body,'$.交易日')=? "
+                                    "AND json_extract(body,'$.模擬進場價') IS NOT NULL",
+                                    (slot_prefix, slot_prefix + '\uffff', row.get('交易日')),
+                                ).fetchone()[0]
+                                extra['daily_reentries'] = max(0, filled_today - 1)
                             reason = stock_day.retry_reason(row, current_candidate, sample.get('指標快照') or {},
-                                                            (evaluated - closed_time).total_seconds())
+                                                            (evaluated - closed_time).total_seconds(), **extra)
                             if reason:
                                 row['重入等待原因'] = reason
                                 continue

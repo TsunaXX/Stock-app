@@ -7,7 +7,7 @@ def enabled(row):
     return (
         row.get("市場") == "股票"
         and row.get("策略") == "當沖"
-        and any(tag in str(row.get("策略版本", "")) for tag in ("-sd2-", "-sd3-", "-sd4-", "-sd5-", "-sd6-", "-sd7-", "-sd8-"))
+        and any(tag in str(row.get("策略版本", "")) for tag in ("-sd2-", "-sd3-", "-sd4-", "-sd5-", "-sd6-", "-sd7-", "-sd8-", "-sd9-"))
     )
 
 
@@ -17,6 +17,25 @@ def adaptive_exit(row):
 
 PLAN_LIFETIME_SECONDS = 12 * 60
 FAILED_EXITS = ("停損", "突破未守穩", "假突破快砍", "動能反轉")
+
+# SD9 parameters (2026-12-30 intraday review: early leaders, anti-chase, anti-whipsaw)
+SD9_EARLY_START = "09:05"
+SD9_STANDARD_START = "09:10"
+SD9_EARLY_MIN_VOL_RATIO = 0.85
+SD9_EARLY_MIN_RECENT_VOL_RATIO = 1.20
+SD9_EARLY_MIN_SESSION_EXT_ATR = 0.20
+SD9_LIMIT_HEADROOM_MIN_PCT = 0.015
+SD9_LIMIT_HEADROOM_MIN_TICKS = 3
+SD9_LIMIT_HEADROOM_MIN_R = 1.25
+SD9_WHIPSAW_VWAP_BUFFER_TICKS = 2
+SD9_WHIPSAW_VWAP_BUFFER_PCT = 0.002
+SD9_WHIPSAW_SOFT_R = 0.40
+SD9_WHIPSAW_HARD_CAP_R = 0.65
+SD9_REENTRY_VOL_RATIO_MIN = 1.15
+SD9_REENTRY_COOLDOWN_SECONDS = 90
+SD9_REENTRY_HARD_STOP_COOLDOWN_SECONDS = 180
+SD9_REENTRY_REPEAT_COOLDOWN_SECONDS = 300
+SD9_MAX_DAILY_REENTRIES = 2
 
 
 def sd4(row):
@@ -36,7 +55,11 @@ def sd7(row):
 
 
 def sd8(row):
-    return enabled(row) and "-sd8-" in str(row.get("策略版本", ""))
+    return enabled(row) and ("-sd8-" in str(row.get("策略版本", "")) or sd9(row))
+
+
+def sd9(row):
+    return enabled(row) and "-sd9-" in str(row.get("策略版本", ""))
 
 
 def awaiting_auction(row, last, now):
@@ -70,10 +93,15 @@ def weakness(row, quote, ts, entered, sign, price, decision):
         return ""
     seconds = (ts - entered).total_seconds()
     peak = row["MFE(R)"]
+    is_sd9 = sd9(row)
     if sd6(row) and seconds >= 120:
         entry_ref = row.get("模擬進場價") or row["進場價"]
         risk = row.get("初始風險") or abs(entry_ref - row["停損價"])
         adverse = sign * (entry_ref - price)
+        if is_sd9 and peak < 0.25 and risk > 0 and adverse >= SD9_WHIPSAW_HARD_CAP_R * risk:
+            row.pop("快砍序號", None)
+            row.pop("未守穩序號", None)
+            return "假突破快砍" if seconds < 300 or peak < 0.15 else "突破未守穩"
         prev = row.pop("快砍序號", None)
         seq, stream = quote.get("序號"), quote.get("串流識別")
         if peak < 0.15 and risk > 0 and adverse >= 0.55 * risk and seq is not None and stream:
@@ -85,6 +113,8 @@ def weakness(row, quote, ts, entered, sign, price, decision):
     if peak < .15:
         row.setdefault("動能偏弱時間", ts.isoformat())
     if seconds < 300 or sign * (price - row["進場價"]) >= 0:
+        if is_sd9 and sign * (price - row["進場價"]) >= 0:
+            row.pop("未守穩序號", None)
         return ""
     if peak < .25:
         pullback_kinds = ("盤中回測型", "假突破反轉型", "回測支撐／壓力型") if sd8(row) else ("盤中回測型", "假突破反轉型")
@@ -93,6 +123,25 @@ def weakness(row, quote, ts, entered, sign, price, decision):
             risk = row.get("初始風險") or abs(entry_ref - row["停損價"])
             adverse = sign * (entry_ref - price)
             vwap = (quote.get("指標快照") or {}).get("VWAP")
+            if is_sd9:
+                prev_wb = row.pop("未守穩序號", None)
+                tick = _num(row, "跳動點") or 0.0
+                if vwap and vwap > 0:
+                    raw_buf = max(SD9_WHIPSAW_VWAP_BUFFER_TICKS * tick, vwap * SD9_WHIPSAW_VWAP_BUFFER_PCT)
+                    vwap_buf = min(raw_buf, 0.20 * risk) if risk > 0 else raw_buf
+                    lost_vwap = sign * (vwap - price) >= vwap_buf - 1e-9
+                else:
+                    lost_vwap = False
+                adverse_soft = bool(risk > 0 and adverse >= SD9_WHIPSAW_SOFT_R * risk - 1e-9)
+                if lost_vwap or adverse_soft:
+                    seq, stream = quote.get("序號"), quote.get("串流識別")
+                    if seq is not None and stream:
+                        if prev_wb == [stream, seq - 1]:
+                            return "突破未守穩"
+                        row["未守穩序號"] = [stream, seq]
+                        return ""
+                    return "突破未守穩"
+                return ""
             lost_vwap = bool(vwap and vwap > 0 and sign * (price - vwap) < 0)
             if (risk > 0 and adverse >= 0.35 * risk) or lost_vwap:
                 return "突破未守穩"
@@ -208,7 +257,47 @@ def wait_reason(clock, evidence, stretch, against, distance, minutes):
     return ""
 
 
-def retry_reason(previous, candidate, evidence, elapsed):
+def retry_reason(previous, candidate, evidence, elapsed, *, daily_reentries=None):
+    if sd9(previous):
+        if previous.get("出場原因") not in FAILED_EXITS:
+            return ""
+        if daily_reentries is not None:
+            reentry_count = int(daily_reentries)
+        elif previous.get("當日重入次數") is not None:
+            reentry_count = int(previous["當日重入次數"])
+        else:
+            reentry_count = max(0, int(previous.get("進場次數", 1) or 1) - 1)
+        if reentry_count >= SD9_MAX_DAILY_REENTRIES:
+            return "當日已達重入上限（最多2次）"
+        exit_reason = previous.get("出場原因")
+        whipsaw_exit = exit_reason in ("突破未守穩", "假突破快砍")
+        old = abs(previous["進場價"] - previous["停損價"])
+        wider = old > 0 and abs(candidate["進場價"] - candidate["停損價"]) > 1.5 * old
+        repeated = previous.get("連續停損", 0) >= 1
+        recent_vol = evidence.get("近5分量比") or 0
+        vol_recovered = recent_vol >= SD9_REENTRY_VOL_RATIO_MIN
+        if repeated:
+            cooldown = SD9_REENTRY_REPEAT_COOLDOWN_SECONDS
+        elif whipsaw_exit and vol_recovered:
+            cooldown = SD9_REENTRY_COOLDOWN_SECONDS
+        else:
+            cooldown = SD9_REENTRY_HARD_STOP_COOLDOWN_SECONDS
+        sign = 1 if previous["方向"] == "多頭" else -1
+        vwap = evidence.get("VWAP")
+        reclaimed_vwap = bool(vwap and vwap > 0 and sign * (candidate["進場價"] - vwap) > 0)
+        prev_anchor = previous.get("模擬進場價") or previous.get("進場價")
+        reclaimed_anchor = bool(prev_anchor and prev_anchor > 0 and sign * (candidate["進場價"] - prev_anchor) >= 0)
+        structure_ok = bool(evidence.get("回測守穩") or evidence.get("急勢"))
+        if (
+            elapsed < cooldown
+            or not reclaimed_vwap
+            or not evidence.get("兩分突破")
+            or not vol_recovered
+            or ((repeated or wider) and not structure_ok)
+            or (whipsaw_exit and not repeated and not (reclaimed_anchor or structure_ok))
+        ):
+            return "洗盤後等量價收復" if (whipsaw_exit and not repeated) else "失敗後等量價重啟"
+        return ""
     if sd7(previous):
         if previous.get("出場原因") not in FAILED_EXITS:
             return ""
@@ -262,24 +351,56 @@ def _num(row, key):
         return None
 
 
-def pullback_setup(row, direction, move, rounded, tick_fn):
+def limit_chase_blocked(row, direction, entry, stop=None, tick_fn=None, *, close=None):
+    """Return a non-empty reason string when an SD9 entry is too close to daily limit-up/down."""
+    if direction not in ("多頭", "空頭") or entry is None or not isfinite(entry) or entry <= 0:
+        return ""
+    limit_up = _num(row, "_交易日漲停價") or _num(row, "當日漲停價")
+    limit_down = _num(row, "_交易日跌停價") or _num(row, "當日跌停價")
+    if None in (limit_up, limit_down) or limit_down >= limit_up:
+        return ""
+    side = 1 if direction == "多頭" else -1
+    limit = limit_up if side > 0 else limit_down
+    ref_price = float(entry)
+    if close is not None and isfinite(close) and close > 0:
+        ref_price = max(ref_price, float(close)) if side > 0 else min(ref_price, float(close))
+    headroom = side * (limit - ref_price)
+    label = "漲停" if side > 0 else "跌停"
+    action = "不追價" if side > 0 else "不追殺"
+    if headroom <= 0:
+        return f"已觸{label}，{action}"
+    tick = tick_fn(ref_price) if tick_fn is not None else 0.0
+    if tick > 0 and headroom < SD9_LIMIT_HEADROOM_MIN_TICKS * tick - 1e-9:
+        return f"接近{label}，{action}"
+    if headroom / ref_price < SD9_LIMIT_HEADROOM_MIN_PCT - 1e-9:
+        return f"接近{label}，{action}"
+    risk = abs(float(entry) - float(stop)) if stop is not None and isfinite(stop) else None
+    if risk is not None and risk > 0 and headroom < SD9_LIMIT_HEADROOM_MIN_R * risk - 1e-9:
+        return f"距{label}空間不足，{action}"
+    return ""
+
+
+def pullback_setup(row, direction, move, rounded, tick_fn, *, sd9=False):
     """VWAP/structure pullback-reclaim entry without chasing session extremes."""
     if direction not in ("多頭", "空頭"):
         return None
     clock = str(row.get("_daytrade_data_time") or "")[11:16]
+    start_clock = SD9_EARLY_START if sd9 else SD9_STANDARD_START
     if (
-        not ("09:10" <= clock < "13:15")
+        not (start_clock <= clock < "13:15")
         or row.get("_daytrade_open_confirmed") != True
         or row.get("_daytrade_adaptive") != True
         or bool(row.get("_data_stale", False))
     ):
         return None
+    is_early_open = bool(sd9 and SD9_EARLY_START <= clock < SD9_STANDARD_START)
     guard_ready = row.get("_daytrade_guard_ready") == True
     guard_pb = row.get("_daytrade_guard_pullback_zone") == True
     guard_reason = str(row.get("_daytrade_guard_reason") or "")
+    max_crosses = 1 if is_early_open else 2
     if (
         not (guard_ready or guard_pb)
-        or (row.get("_daytrade_guard_crosses") or 0) > 2
+        or (row.get("_daytrade_guard_crosses") or 0) > max_crosses
         or "反覆穿越" in guard_reason
         or "斜率反向" in guard_reason
     ):
@@ -310,7 +431,8 @@ def pullback_setup(row, direction, move, rounded, tick_fn):
     side = 1 if direction == "多頭" else -1
     tick = tick_fn(close)
     session_extreme = session_high if side > 0 else session_low
-    if side * (session_extreme - open_p) <= 0 or side * (session_extreme - vwap) < max(2 * tick, 0.15 * atr):
+    min_session_ext = max(3 * tick, SD9_EARLY_MIN_SESSION_EXT_ATR * atr) if is_early_open else max(2 * tick, 0.15 * atr)
+    if side * (session_extreme - open_p) <= 0 or side * (session_extreme - vwap) < min_session_ext:
         return None
     if side * (session_extreme - close) < tick:
         return None
@@ -327,7 +449,11 @@ def pullback_setup(row, direction, move, rounded, tick_fn):
     if side * (pullback_extreme - vwap) < -max(2 * tick, 0.25 * atr):
         return None
     max_vwap_dist = max(3 * tick, min(0.25 * atr, 0.015 * vwap))
-    if not (-max(tick, 0.10 * atr) <= side * (close - vwap) <= max_vwap_dist):
+    min_vwap_dist = 0.0 if is_early_open else -max(tick, 0.10 * atr)
+    if is_early_open:
+        if side * (close - vwap) <= 0 or side * (close - vwap) > max_vwap_dist:
+            return None
+    elif not (min_vwap_dist <= side * (close - vwap) <= max_vwap_dist):
         return None
     ma5 = _num(row, "_ma5")
     if ma5 is not None and -side * (close - ma5) >= 0.05 * ma5:
@@ -336,13 +462,19 @@ def pullback_setup(row, direction, move, rounded, tick_fn):
         return None
     if side * (last_close - vwap) < 0 or side * (last_close - pullback_extreme) < tick:
         return None
-    if not (side * (close - last_close) > 0 or side * (last_close - prev_close) > 0):
+    if is_early_open:
+        if side * (close - last_close) <= 0:
+            return None
+    elif not (side * (close - last_close) > 0 or side * (last_close - prev_close) > 0):
         return None
     vol = _num(row, "_daytrade_volume_ratio")
     recent = _num(row, "_daytrade_recent_volume_ratio")
     adverse = row.get("_stock_market_bias") == ("偏空" if side > 0 else "偏多")
     if adverse:
         if vol is None or vol < 1.5 or recent is None or recent < 1.25:
+            return None
+    elif is_early_open:
+        if vol is None or vol < SD9_EARLY_MIN_VOL_RATIO or recent is None or recent < SD9_EARLY_MIN_RECENT_VOL_RATIO:
             return None
     elif (vol is not None and vol < 0.45) or not ((vol is not None and vol >= 0.55) or (recent is not None and recent >= 0.85)):
         return None
@@ -372,12 +504,14 @@ def pullback_setup(row, direction, move, rounded, tick_fn):
         or side * (close - stop) <= 0
     ):
         return None
+    if sd9 and limit_chase_blocked(row, direction, entry, stop, tick_fn, close=close):
+        return None
     if side * (entry - close) > max(2 * tick, 0.30 * atr) or side * (close - entry) > 0.25 * risk + 1e-9:
         return None
     target = rounded(min(limit_up, max(limit_down, entry + side * risk * 1.6)))
     if side * (target - entry) / risk < 1.25 - 1e-9:
         return None
-    return {
+    result = {
         "kind": "盤中回測型",
         "label": "VWAP回測轉折",
         "anchor": anchor,
@@ -386,9 +520,12 @@ def pullback_setup(row, direction, move, rounded, tick_fn):
         "target": target,
         "pullback_entry": True,
     }
+    if sd9:
+        result["early_open"] = is_early_open
+    return result
 
 
-def orb_failure_setup(row, direction, move, rounded, tick_fn):
+def orb_failure_setup(row, direction, move, rounded, tick_fn, *, sd9=False):
     """Opening-range failed-breakout reversal once price re-enters range across VWAP."""
     if direction not in ("多頭", "空頭"):
         return None
@@ -452,6 +589,8 @@ def orb_failure_setup(row, direction, move, rounded, tick_fn):
         stop = rounded(raw_stop)
     risk = side * (entry - stop)
     if risk <= 0:
+        return None
+    if sd9 and limit_chase_blocked(row, direction, entry, stop, tick_fn, close=close):
         return None
     target = rounded(min(limit_up, max(limit_down, entry + side * risk * 1.6)))
     if (
