@@ -1571,11 +1571,39 @@ def test_stock_price_only_refresh_preserves_every_strategy_field():
         refreshed[strategy_columns], source[strategy_columns], check_dtype=False,
     )
 
+    full_symbols = load_app_symbols(
+        "_safe_number", "snapshot_change_rate", "price_change_amount",
+        "merge_realtime_stock_snapshots", "recalculate_row", "_stream_datetime",
+    )
+    full_symbols["stock_snapshot_limit_context"] = lambda *a, **k: None
+    full_source = pd.DataFrame([{
+        "代號": "2330", "收盤價": 100, "漲跌幅": 2,
+        "戰略備註": "95-100平-105", "_points": [{"val": 100, "tag": "平"}],
+        "_strategy_close": 100, "_ma5": 100, "狀態": "命中",
+        "_交易日漲停價": 110, "_交易日跌停價": 90,
+        "當日漲停價": 110, "當日跌停價": 90, "成交價價差": 2,
+    }])
+    limit_snapshot = type("Snapshot", (), {"close": 110, "change_rate": 10})()
+    full_refreshed, full_count = full_symbols["merge_realtime_stock_snapshots"](
+        full_source, {"2330": limit_snapshot}, points_map={}, price_only=False,
+    )
+    assert full_count == 1 and full_refreshed.at[0, "收盤價"] == 110
+    assert full_refreshed.at[0, "漲跌幅"] == 10
+    assert full_refreshed.at[0, "成交價價差"] == pytest.approx(10)
+    assert full_refreshed.at[0, "狀態"] == "漲停"
+    assert str(full_refreshed.at[0, "_quote_time"]).strip() != ""
+    pd.testing.assert_frame_equal(
+        full_refreshed[["戰略備註", "_points", "_strategy_close", "_ma5"]],
+        full_source[["戰略備註", "_points", "_strategy_close", "_ma5"]],
+        check_dtype=False,
+    )
+
     app_source = APP_PATH.read_text(encoding="utf-8")
     button_start = app_source.index('"⏱️ 即時更新最新成交價"')
     button_end = app_source.index("if btn_clear_notes:", button_start)
     button_source = app_source[button_start:button_end]
-    assert "price_only=True" in button_source
+    assert "price_only=False" in button_source
+    assert "recalculate_row(" in button_source
     assert "refresh_persisted_stock_rows" not in button_source
     assert "update_strategy_signal_outcomes" not in button_source
 

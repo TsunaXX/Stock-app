@@ -1,5 +1,25 @@
 # Stock-app 專案狀態
 
+## 2026-12-30 冷啟動漲跌停快照判定與手動更新、側邊欄名稱／代號修復、注意處置更新機制盤點、6416 候選誤標待進場修正
+
+- 基準 `main` `f27b8a2`（PR #214 合併後狀態提交）；分支 `fix/limit-coldstart-sidebar-candidate`（未合併前為分支狀態，非 GitHub `main` 最新狀態）。未更動任何 `inspect.getsource` 策略指紋函式（`get_model_rules_version`／`get_operation_model_version`）、`stock_day.py`、`model_tracking.py`、`index_policy.json`、`render_postclose_maintenance`／`postclose_maintenance_window` 或歷史交易資料。
+- **項目 1 — 冷啟動漲跌停判定與手動「即時更新最新成交價」（`stock_limit_view.py`、`app.py`）**：
+  - **根因**：(a) 永豐 Shioaji Python SDK 的 `Snapshot.ts` 為台灣牆鐘時間 naive epoch ns，原 `pd.to_datetime(..., utc=True).tz_convert('Asia/Taipei')` 誤加 8 小時成未來時間，快照被 `source_time > now` 捨棄且 `strategy_row_limit_state` 判定失效；(b) `twstock.realtime.get` 漲跌停鎖死無新成交時回傳 `z='-'` 且不含 `y`/`u`/`w`；(c) `snapshot_limit_lock`／`limit_state` 尚未支援冷啟動 `snapshot_seed`／`stream_book`；(d) 手動按鈕 `btn_rt_update` 採 `price_only=True` 未更新 `_quote_time`、漲跌停價與 `狀態`。
+  - **修正**：`stock_limit_view.py` 新增 `parse_shioaji_snapshot_ts`（區辨台灣牆鐘與 UTC epoch ns／ISO 字串，容許 `+2s` 時鐘偏移）、`snapshot_limit_lock` 並讓 `limit_state` 支援具成交量之 `stream_book`／`snapshot_seed`；`app.py` 強化 `_stream_store_snapshot`（`average_price`→`avg_price`、`change_type`、零價保護）、`_seed_missing_or_quiet_display_snapshots`（冷啟動補交易所備援）、`fetch_broker_stock_display_quotes`（每批 30 檔＋單檔重試與寫入顯示用 `snapshot_seed`）、`fetch_stock_display_fallback`（優先 `twstock.realtime.get_raw` 解析 `msgArray` 並於 `z='-'`、`v>0` 還原漲跌停鎖單價與 `change`/`change_rate`）、`strategy_row_limit_state` 與 `background_intraday_rows`（`漲跌幅` 缺值時以前一交易日 `_strategy_close` 推算，並限制 `_strategy_data_as_of < 當日`）、`render_stock_auction_prices`（以 `quiet_quotes` 優先供 `limit_frames` 判定 `漲停市價鎖單`／`跌停市價鎖單`，補 `avg_price` 回測參考與手動 `_quote_time` 末筆標示）、`render_stock_main_table` 冷啟動可見代號推導與主／獨立表獨立 `狀態` 重算迴圈（維持既有 `ma5_val` AST 形狀）；`btn_rt_update` 改為 `price_only=False` 並回寫 `limit_up`/`limit_down`、`狀態` 與 `exchange_fallback` 顯示快照快取（同步更新按鈕說明）。所有顯示用快照／備援均不進入 `model_tick_buffers` 或模型交易證據。
+- **項目 2 — 側邊欄「6416（6416）」顯示異常修復（`app.py`）**：
+  - **根因**：`ensure_market_stream_subscription` 原將 `_stream_contract_codes` 的第 2 欄（股票 `.symbol` 如 `TSE6416`）誤設為別名；精簡契約缺少 `Contract.name` 導致回退為代號；且側邊欄串流狀態寫在頂層靜態區塊而非 5 秒 `@st.fragment` 內，畫面停留在初期暫態標的。
+  - **修正**：僅以 `contract.target_code` 建立期貨別名；新增 `_resolve_stream_contract_name` 於鎖外解析名稱（`contract.name` → 快取 → `load_local_stock_names` → `api.contracts.info` → `stock_data` → `twstock.codes`）；將串流狀態與 `⚠️ 暫無串流商品：` 移入 5 秒更新之 `render_shioaji_recovery()`，統一為半形 `名稱(代號)：狀態`（名稱等於代號時省略括號）並區分 `盤口報價備援`／`暖機報價備援`／`等待串流／報價`。
+- **項目 3 — 上市／上櫃注意與處置名單更新機制盤點（唯讀未改邏輯）**：
+  - 為「時段條件自動更新＋啟動還原快取＋手動按鈕」併行：`render_postclose_maintenance()`（`@st.fragment(run_every=60)`）僅在 `sources_open=True`（開盤前 `<08:30`、收盤後 `>14:30`／`21:00+` 與休市日）自動檢查更新（失敗／不完整每 15 分鐘重試）；盤中 `08:30–14:30` 凍結不自動抓取，僅還原本機／Google Sheet 快取（實測 `app_cache` `market_risk_data.updated = 2026/12/29 20:01:01`、`errors=[]`）。手動按鈕為「`🔄 更新上市／上櫃注意與處置名單`」與「`🔄 更新注意／處置名單`」。
+- **項目 4 — `6416 瑞祺電通` 顯示「空·待進場」卻未模擬進場（`app.py`）**：
+  - **根因**：實盤資料（`215.5` 相較 `MA5=184` 延伸 `+17.1%`）經策略正確阻擋（`觀察：逆日 5 日線延伸逾 5%，暫不逆勢進場`、`eligible=False`、`preview_only=True`、`tracking_only=True`）並產生 `候選｜...` 追蹤列，未建立模擬交易；但 `apply_model_protection` 的 `valid_candidate` 未排除 `_預判僅追蹤`／`reference`／`候選`／`待突破`／`待跌破`／`參考`，誤改寫為「`空·待進場`」。
+  - **修正**：於 `apply_model_protection`、`has_trade_prediction_signal` 與 `record_model_table`（非自動更新情境）排除上述非可進場候選／參考列。
+- **測試與驗證**：
+  - 擴充 `tests/test_shioaji_limit_quotes.py`（`12 passed`）並更新 `tests/test_core_calculations.py` `test_stock_price_only_refresh_preserves_every_strategy_field`（同時驗證 `price_only=True` 與 `price_only=False` 及按鈕契約）。
+  - `python3 -m py_compile app.py stock_limit_view.py tests/test_shioaji_limit_quotes.py tests/test_core_calculations.py` 與 `ruff check *.py tests --select=E9,F63,F7,F82` 通過；`PROTECTED CHANGED: []`。
+  - 完整 `pytest -n auto -q`：**1269 passed**，另 `test_slow_cloud_does_not_block_ordered_local_evidence_or_retry[False/True]` 2 項為本機 SQLite 寫入超過 `10s` 之既有時序測試不穩（未修改 `model_tracking.py`；循序重跑 `[True]` 通過、`[False]` 因本機磁碟逾時仍偶發失敗，待 CI 複驗）。
+- **狀態**：待開 PR／CI 驗證；正式部署與盤中實機驗收（6865、6690、側邊欄名稱刷新、手動更新按鈕、6416 候選顯示）：待部署／待驗收。
+
 ## 2026-12-30 修復永豐 Shioaji 漲停鎖死個股（6865 抓不到、6690 遲緩）報價，並比對跌停與期貨
 
 - 基準 `main` `13e6935`；分支 `fix/shioaji-limit-locked-quotes`（未合併前為本機／分支狀態，非 GitHub `main` 最新狀態）。
