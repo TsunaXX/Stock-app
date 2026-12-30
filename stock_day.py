@@ -7,7 +7,7 @@ def enabled(row):
     return (
         row.get("市場") == "股票"
         and row.get("策略") == "當沖"
-        and any(tag in str(row.get("策略版本", "")) for tag in ("-sd2-", "-sd3-", "-sd4-", "-sd5-", "-sd6-", "-sd7-"))
+        and any(tag in str(row.get("策略版本", "")) for tag in ("-sd2-", "-sd3-", "-sd4-", "-sd5-", "-sd6-", "-sd7-", "-sd8-"))
     )
 
 
@@ -32,7 +32,11 @@ def sd6(row):
 
 
 def sd7(row):
-    return enabled(row) and "-sd7-" in str(row.get("策略版本", ""))
+    return enabled(row) and ("-sd7-" in str(row.get("策略版本", "")) or sd8(row))
+
+
+def sd8(row):
+    return enabled(row) and "-sd8-" in str(row.get("策略版本", ""))
 
 
 def awaiting_auction(row, last, now):
@@ -83,7 +87,8 @@ def weakness(row, quote, ts, entered, sign, price, decision):
     if seconds < 300 or sign * (price - row["進場價"]) >= 0:
         return ""
     if peak < .25:
-        if sd7(row) and row.get("策略類型") in ("盤中回測型", "假突破反轉型"):
+        pullback_kinds = ("盤中回測型", "假突破反轉型", "回測支撐／壓力型") if sd8(row) else ("盤中回測型", "假突破反轉型")
+        if sd7(row) and row.get("策略類型") in pullback_kinds:
             entry_ref = row.get("模擬進場價") or row["進場價"]
             risk = row.get("初始風險") or abs(entry_ref - row["停損價"])
             adverse = sign * (entry_ref - price)
@@ -263,7 +268,7 @@ def pullback_setup(row, direction, move, rounded, tick_fn):
         return None
     clock = str(row.get("_daytrade_data_time") or "")[11:16]
     if (
-        not ("09:05" <= clock < "13:15")
+        not ("09:10" <= clock < "13:15")
         or row.get("_daytrade_open_confirmed") != True
         or row.get("_daytrade_adaptive") != True
         or bool(row.get("_data_stale", False))
@@ -331,7 +336,7 @@ def pullback_setup(row, direction, move, rounded, tick_fn):
         return None
     if side * (last_close - vwap) < 0 or side * (last_close - pullback_extreme) < tick:
         return None
-    if not (side * (close - last_close) >= 0 or side * (last_close - prev_close) > 0):
+    if not (side * (close - last_close) > 0 or side * (last_close - prev_close) > 0):
         return None
     vol = _num(row, "_daytrade_volume_ratio")
     recent = _num(row, "_daytrade_recent_volume_ratio")
@@ -339,10 +344,17 @@ def pullback_setup(row, direction, move, rounded, tick_fn):
     if adverse:
         if vol is None or vol < 1.5 or recent is None or recent < 1.25:
             return None
-    elif not ((vol is not None and vol >= 0.55) or (recent is not None and recent >= 0.85)):
+    elif (vol is not None and vol < 0.45) or not ((vol is not None and vol >= 0.55) or (recent is not None and recent >= 0.85)):
         return None
     anchor = last_high if side > 0 else last_low
     entry = move(anchor, side)
+    max_entry_vwap_dist = max(4 * tick, min(0.30 * atr, 0.015 * vwap))
+    if side * (entry - vwap) > max_entry_vwap_dist + 1e-9:
+        return None
+    if ma5 is not None and -side * (entry - ma5) >= 0.05 * ma5:
+        return None
+    if side * (close - entry) < 0 and (recent is None or recent < 0.90):
+        return None
     raw_stop = move(min(pullback_extreme, vwap) if side > 0 else max(pullback_extreme, vwap), -side)
     raw_risk = side * (entry - raw_stop)
     min_risk = max(3 * tick, 0.18 * atr)
@@ -420,11 +432,13 @@ def orb_failure_setup(row, direction, move, rounded, tick_fn):
         return None
     vol = _num(row, "_daytrade_volume_ratio")
     recent = _num(row, "_daytrade_recent_volume_ratio")
-    if not ((vol is not None and vol >= 0.75) or (recent is not None and recent >= 1.15)):
+    if (vol is not None and vol < 0.45) or not ((vol is not None and vol >= 0.75) or (recent is not None and recent >= 1.15)):
         return None
     tick = tick_fn(close)
     anchor = last_high if side > 0 else last_low
     entry = move(anchor, side)
+    if ma5 is not None and -side * (entry - ma5) >= 0.05 * ma5:
+        return None
     stop_ref = min(last_low, vwap) if side > 0 else max(last_high, vwap)
     raw_stop = move(stop_ref, -side)
     raw_risk = side * (entry - raw_stop)

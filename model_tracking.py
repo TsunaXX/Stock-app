@@ -261,7 +261,7 @@ def merge_trades(remote, local):
         if row.get('識別版本') == 2 and old:
             row['同步確認'] = bool(old.get('同步確認') or incoming.get('同步確認'))
             for key in ('重入解除', '重入來源時間', '重入最後序號', '重入串流識別', '重入前次累計成交量', '重入等待原因',
-                        '新計畫解除', '新計畫來源時間', '新計畫最後序號', '新計畫串流識別', '新訊號觸發狀態'):
+                        '新計畫解除', '新計畫來源時間', '新計畫最後序號', '新計畫串流識別', '新計畫前次累計成交量', '新訊號觸發狀態'):
                 candidates = [item for item in (old, incoming) if key in item]
                 if candidates:
                     row[key] = max(candidates, key=lambda item: str(item.get('新計畫來源時間' if key.startswith(('新計畫', '新訊號')) else '重入來源時間', '')))[key]
@@ -2517,7 +2517,7 @@ class ModelTracker:
                 if current_time is not None and (previous_time is None or current_time >= previous_time):
                     self.entry_permissions[identity] = {
                         field: quote.get(field) for field in ('進場缺項', '進場品質許可', '進場品質方向', '進場品質時間', '進場型態識別', '指標快照', '進場型態版本',
-                                                           '有效', '交易日', '串流識別', '候選已重估', '候選計畫', '市場環境')}
+                                                           '有效', '交易日', '串流識別', '候選已重估', '候選計畫', '市場環境', '條件快照', '觸發條件')}
         return applied_source
 
     def reenter(self, db, quotes):
@@ -2589,7 +2589,7 @@ class ModelTracker:
                     if permit_bridge and before <= ts < current:
                         sample.update({field: permission.get(field) for field in (
                             '進場品質許可', '進場品質方向', '進場品質時間', '進場型態識別', '指標快照', '進場型態版本',
-                            '候選已重估', '候選計畫', '市場環境')})
+                            '候選已重估', '候選計畫', '市場環境', '條件快照', '觸發條件')})
                     sequential = bool(stream == cursor_stream and seq is not None and cursor_seq is not None and seq == cursor_seq + 1)
                     volume_delta = None
                     if row.get('市場') == '股票':
@@ -2783,6 +2783,7 @@ class ModelTracker:
                 cursor_time = stamp(row.get('新計畫來源時間', row['訊號失效時間']))
                 cursor_seq = row.get('新計畫最後序號', row.get('最後序號'))
                 stream = row.get('新計畫串流識別', row.get('串流識別'))
+                cursor_total = number(row.get('新計畫前次累計成交量', row.get('前次累計成交量')))
                 cleared = row.get('新計畫解除')
                 if quote.get('休市') or not quote.get('有效'):
                     cleared = None
@@ -2792,12 +2793,34 @@ class ModelTracker:
                         continue
                     if tick.get('串流識別') == stream and seq is not None and cursor_seq is not None and seq <= cursor_seq:
                         continue
-                    continuous = (cursor_time is not None and 0 <= (ts-cursor_time).total_seconds() <= gap_limit
-                                  and stream == tick.get('串流識別') and seq is not None and cursor_seq is not None and seq == cursor_seq+1)
+                    sequential = bool(stream == tick.get('串流識別') and seq is not None and cursor_seq is not None and seq == cursor_seq + 1)
+                    volume_delta = None
+                    if row.get('市場') == '股票':
+                        previous_total = cursor_total
+                        cursor_total = None
+                        volumes = tick.get('股票成交量')
+                        if isinstance(volumes, (list, tuple)) and len(volumes) == 2:
+                            tick_volume, current_total = map(number, volumes)
+                            if tick_volume is not None and current_total is not None and 0 <= tick_volume <= current_total and current_total > 0:
+                                cursor_total = current_total
+                                if sequential and previous_total is not None and cursor_time is not None and cursor_time.date() == ts.date():
+                                    volume_delta = current_total - previous_total - tick_volume
+                    elapsed = (ts - cursor_time).total_seconds() if cursor_time is not None else None
+                    quiet_stock = bool(row.get('市場') == '股票' and sequential and volume_delta == 0
+                                       and cursor_time is not None and cursor_time.date() == ts.date()
+                                       and elapsed is not None and elapsed >= 0)
+                    continuous = bool(cursor_time is not None and sequential
+                                      and (volume_delta is None or volume_delta <= 0)
+                                      and (0 <= elapsed <= gap_limit or quiet_stock))
                     if not continuous or not tick.get('有效'):
                         cleared = None
                     cursor_time, cursor_seq, stream = ts, seq, tick.get('串流識別')
                     row.update({'新計畫來源時間':ts.isoformat(), '新計畫最後序號':seq, '新計畫串流識別':stream})
+                    if row.get('市場') == '股票':
+                        if cursor_total is not None:
+                            row['新計畫前次累計成交量'] = cursor_total
+                        else:
+                            row.pop('新計畫前次累計成交量', None)
                     price = number(tick.get('價格'))
                     if not tick.get('有效') or price is None or price <= 0 or stream != quote.get('串流識別'):
                         continue

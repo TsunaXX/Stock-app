@@ -1,5 +1,18 @@
 # 股期戰略室維護參考
 
+## 股票戰略室盤中檢討與 SD8 修正（2026-12-29）
+
+- **盤中唯讀檢討（`台股全盤戰略室` `model_day:20261229`／`model_patch:20261229`）**：2026-12-29 09:00–13:30 共建立 6 筆股票當沖計畫（1 筆失效、5 筆完整驗證結案、0 缺口），**1 勝 4 敗、淨損 -7,654 元**：`4540` 多頭 `VWAP回測轉折` 保利 `+329`、`2464` 多頭 `VWAP回測轉折` 假突破快砍 `-4,442`、`4540` 空頭 `回測|74.9` 假突破快砍 `-1,770`、`6588` 多頭 `開盤假突破反轉` 失效、`6588` 多頭 `VWAP回測轉折` 假突破快砍 `-1,202`、`4540` 空頭 `回測|74.9`（2 次）突破未守穩 `-569`。跨日核對 12/22–12/29 共 20 筆無缺口平倉淨損 `-22,201` 元（SD7 12/24–12/29 11 筆淨損 `-8,989` 元）。
+- **股票當沖 `SD8`（`-sd8-rr12`／顯示 `-SD8`，隔離保留 `SD2`–`SD7`）**：
+  - `stock_day.py`：`enabled()` 支援 `-sd8-`，新增 `sd8()` 並由 `sd7()` 涵蓋 `sd8()`（繼承 `0.70R → 0.20R`、失敗冷卻與缺口恢復保護）；`weakness()` 對 `SD8` 的 `回測支撐／壓力型` 一併套用回測雜訊保護。
+  - `stock_day.pullback_setup`：起始時間由 `09:05` 移至 `09:10`；轉折方向改嚴格 `>`；非逆大盤分支補累積量底線 `vol >= 0.45`；算出 `entry` 後補驗 `entry - vwap <= max(4*tick, min(0.30*atr, 0.015*vwap))`、進場價逆日 `MA5 >= 5%` 阻擋、以及預先接近進場（`close < entry`）須 `recent >= 0.90`。
+  - `stock_day.orb_failure_setup`：補累積量底線 `vol >= 0.45` 與進場價逆日 `MA5 >= 5%` 阻擋。
+  - `app.py`：`stock_pattern_plan` 將 `stretched` 改為方向一致（`side * (close - ma20)`／`side * change`），避免多頭大漲股被誤判為空頭乖離回測；`calculate_daytrade_filter_result` 對 `local_breakout` 補 `0.45 <= volume_ratio < 1` 並新增全當沖統一逆日 `MA5 >= 5%` 阻擋；`get_model_rules_version` 升為 `-sd8-rr12`、`model_version_display_labels` 新增 `-SD8`；`model_tracking_samples` 優先以 `plan['blocking_reason']` 填寫未建立原因；同步更新 UI 說明（保留既有指紋函式 docstring 與測試必要關鍵字）。
+- **重入與重擬補強（`model_tracking.py`）**：
+  - `entry_permissions` 與 `reenter()` `permit_bridge` 補齊橋接 `條件快照` 與 `觸發條件`。
+  - `replan()` 比照 `reenter()` 追蹤 `新計畫前次累計成交量`（並加入 `merge_trades` 合併欄位），同日序號連續且 `volume_delta == 0` 時視為靜盤連續，有缺量（`volume_delta > 0`）仍嚴格重置 `cleared`。
+- **測試**：新增純標準庫 `tests/test_stock_sd8_review.py`，更新 `tests/test_stock_sd7_and_recovery.py` 與 `tests/test_fresh_reentry.py`。未更動 `google_apps_script.gs`、Google Sheet 結構／歷史交易、`index_policy.json` 或期貨 `FD2`。
+
 ## 全局提醒音效與進場提示音強化（2026-12-29）
 
 - **全局開關移至側邊欄（`app.py`）**：將 `🔔 提醒音效`（`alert_sound_enabled`，預設開啟，同步本機 `CONFIG_FILE` 與共用 `display_settings['alert_settings']`）由 `if active_plan:` 移至 `with st.sidebar:` 之「🔔 全局提醒」區塊，全分頁共用單一設定並於所有 `@st.fragment` 前完成初始化。

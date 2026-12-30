@@ -17889,7 +17889,7 @@ def render_stock_strategy_explanation():
     with st.expander("📖 股票戰略室說明", expanded=False):
         st.markdown("""
 - **選股**　用週轉率排行、CSV 或快速查詢加入股票，選好模式後按「執行分析」。
-- **看訊號**　先看方向和訊號狀態。盤前點位供開盤參考，盤中 SD7（承接 SD6）支援 VWAP 回測轉折、開盤假突破反轉、回測續攻與突破；回測／反轉收緊均價距離並避開逆日 5 日線逾 5% 延伸，日 K 乖離偏高時僅待回測或反轉。待進場滿 12 分鐘重估，停損／弱勢失敗出場後冷卻 180 秒（連敗 300 秒）等新結構與量能恢復，不設當日同向次數上限。
+- **看訊號**　先看方向和訊號狀態。盤前點位供開盤參考，盤中 SD8（承接 SD6／SD7）支援 VWAP 回測轉折、開盤假突破反轉、回測續攻與突破；09:10 後啟用 VWAP 回測轉折並收緊進場價距 VWAP ≤ 1.5%、全當沖策略避開逆日 5 日線逾 5% 延伸且設累積量底線 0.45 倍，日 K 乖離偏高時僅待回測或反轉。待進場滿 12 分鐘重估，停損／弱勢失敗出場後冷卻 180 秒（連敗 300 秒）等新結構與量能恢復，不設當日同向次數上限。
 - **看風險**　信心分表示條件一致程度。「下個開盤日處置」是預告，「未查核」表示官方名單尚未齊全。
 - **追蹤**　登入永豐後，在「選股條件與進場信心設定」開啟主表自動更新。
 - **報價**　重抓日 K、更新盤中條件或更新注意／處置名單時，會一併更新可取得的即時報價。只看價格可按「即時更新最新成交價」。
@@ -22353,7 +22353,10 @@ def stock_pattern_plan(row, direction, opening_price=None, *, reference=False, c
             edge = pattern['high'] if side > 0 else pattern['low']
             setups.append(('整理區間突破型', '區間', edge, edge - side * offset, 3))
         change = _safe_number(row.get('_strategy_change_rate'), 0) * close / 100
-        stretched = abs(close - ma20) >= atr * settings['extension_atr'] or abs(change) >= atr * settings['impulse_atr']
+        stretched = (
+            side * (close - ma20) >= atr * settings['extension_atr']
+            or side * change >= atr * settings['impulse_atr']
+        )
         if stretched:
             supports = [value for value in prices if tick <= side * (close - value) <= settings['pullback_distance_atr'] * atr]
             if supports:
@@ -22517,7 +22520,7 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
     aligned = (adaptive and ma5 is not None and ma5 > 0 and vwap_aligned
                and (close >= ma5 if is_long else close <= ma5)
                and row.get('_daytrade_confirmation') == direction)
-    local_breakout = (not is_opening_micro and volume_ratio is not None and volume_ratio < 1
+    local_breakout = (not is_opening_micro and volume_ratio is not None and 0.45 <= volume_ratio < 1
                       and recent_ratio is not None and recent_ratio >= (1.25 if aligned else 1.5))
     # Once the opening range is fixed, steady participation can confirm a same-direction move.
     against_ma5 = ma5 is not None and ma5 > 0 and (close < ma5 if is_long else close > ma5)
@@ -22801,6 +22804,13 @@ def calculate_daytrade_filter_result(row, direction, attention_counts=None, disp
             eligible, preview = False, True
             rule = '觀察：日 K 乖離偏高，僅待回測或假突破反轉'
             missing.append('回測')
+    if eligible and adaptive and ma5 is not None and ma5 > 0:
+        entry_ref = _as_float((setup or {}).get('entry'))
+        if (-side * (close - ma5) >= 0.05 * ma5
+                or (entry_ref is not None and -side * (entry_ref - ma5) >= 0.05 * ma5)):
+            eligible, preview = False, True
+            rule = '觀察：逆日 5 日線延伸逾 5%，暫不逆勢進場'
+            missing.append('均線')
     if eligible and adaptive and not pullback_triggered:
         if len(clock) == 5 and clock[2] == ':' and clock.replace(':','').isdigit():
             stretch = side * (close - vwap) / atr if atr and atr > 0 else 0
@@ -24655,7 +24665,7 @@ def get_model_rules_version(stock):
                      futures_day.plan_intraday_setup, futures_day.floor_distance, futures_day.weakness)
     functions += (model_tracking_samples, strategy_execution_terms, check_plan_execution, entry_economics, executable_entry_band)
     fingerprint = data_version([PROTECTION_POLICY, *([STOCK_PATTERN_RULES] if stock else []), *[inspect.getsource(f) for f in functions]])[:10]
-    return MODEL_VERSION + '-exec2-' + fingerprint + ('-sd7-rr12' if stock else '-fd2')
+    return MODEL_VERSION + '-exec2-' + fingerprint + ('-sd8-rr12' if stock else '-fd2')
 
 
 def model_market_open(row, now_value=None):
@@ -25665,6 +25675,7 @@ def model_tracking_samples(rows, stock, mode, direction_choice, config, seconds,
         quote['成交證據'] = ticks
         quotes[market + '|' + key] = quote
         setup_fields = {}
+        plan_blocking = ''
         if stock:
             if '進出場預判' in row and not (recalculate or reentry_policy):
                 levels = parse_trade_plan_numbers(row.get('進出場預判'))
@@ -25689,6 +25700,7 @@ def model_tracking_samples(rows, stock, mode, direction_choice, config, seconds,
                     result['eligible'] = False
                     result['rule'] = '盤前門檻未通過（' + daily['rule'] + '）'
                 plan = build_trade_plan(row, direction, mode == '當沖', result, config.get('costs', DEFAULT_COSTS)) if execution_policy else build_trade_plan(row, direction, mode == '當沖', result)
+                plan_blocking = str(plan.get('blocking_reason') or '')
                 quality = plan.get('execution', {})
                 state = classify_signal_state(result['rule'], result['eligible'], result['score'], config.get('min_score', 75))
                 eligible = bool(plan.get('valid'))
@@ -25738,7 +25750,8 @@ def model_tracking_samples(rows, stock, mode, direction_choice, config, seconds,
                                                {**config.get('fee_schedule', {}), **costs})
                 if quality['未建立原因'] or (quality.get('原始RR') or 0) + 1e-9 < (1.2 if adaptive else 1.3):
                     eligible = False
-        reason = (quality.get('未建立原因') or ('策略條件未放行：' + rule if not eligible or None in levels.values() else '')
+        reason = (quality.get('未建立原因') or (plan_blocking if not eligible and plan_blocking else '')
+                  or ('策略條件未放行：' + rule if not eligible or None in levels.values() else '')
                   or ('行情不完整或來源過期' if not signal_valid else '') or ('目前休市' if quote['休市'] else ''))
         if execution_policy:
             quote['候選診斷'] = {**quality, '名稱':str(row.get('名稱', key)), '商品鍵':key,
@@ -25974,7 +25987,9 @@ def model_version_display_labels(records):
                 date_code = first_seen if first_seen > '20261001' else '20261001'
                 generation = 'V1.2' if raw.startswith('V1.2') else ('V1.1' if raw.startswith('V1.1') else 'V1.0')
                 base = f'{generation}-{market}-{date_code}' + ('-保利' if generation != 'V1.0' else '')
-                if market == 'stock' and '-sd7-' in raw:
+                if market == 'stock' and '-sd8-' in raw:
+                    base += '-SD8'
+                elif market == 'stock' and '-sd7-' in raw:
                     base += '-SD7'
                 elif market == 'stock' and '-sd6-' in raw:
                     base += '-SD6'
@@ -26088,14 +26103,14 @@ def _model_history_overview(frame):
 def _model_column_config(frame):
     descriptions = {
         '停損淨額差異': '實際模擬淨損益減原訂停損淨損益；負數代表比計畫多虧，兩者均含成本。',
-        '保利價': '微台 IG7 短波共振 0.5R 縮減風險、0.7R 起保本、1R→0.4R、1.4R→0.8R、1.75R+ 留 0.6R 回撤，非共振沿用 IG6（0.45R 起護本、0.7R→0.25R、0.95R→0.55R、1.25R+ 留 0.45R 回撤）；IG7 15 分 K 持倉遇盤中反向突破會收緊保利或縮減風險；IG6～IG4 與舊倉沿用發布版本。股票當沖 SD3～SD5 在 0.5R 縮減風險，於 0.5～0.65R 嘗試保本；SD6 與期貨 FD2 在 0.45R 縮減風險、達門檻保本、0.85R 鎖 +0.40R、1.15R 鎖 +0.70R、1.45R 起留 0.45R 回撤；SD7 新增 0.70R 鎖 +0.20R。其餘達 1R 後移動保護。',
+        '保利價': '微台 IG7 短波共振 0.5R 縮減風險、0.7R 起保本、1R→0.4R、1.4R→0.8R、1.75R+ 留 0.6R 回撤，非共振沿用 IG6（0.45R 起護本、0.7R→0.25R、0.95R→0.55R、1.25R+ 留 0.45R 回撤）；IG7 15 分 K 持倉遇盤中反向突破會收緊保利或縮減風險；IG6～IG4 與舊倉沿用發布版本。股票當沖 SD3～SD5 在 0.5R 縮減風險，於 0.5～0.65R 嘗試保本；SD6 與期貨 FD2 在 0.45R 縮減風險、達門檻保本、0.85R 鎖 +0.40R、1.15R 鎖 +0.70R、1.45R 起留 0.45R 回撤；SD7／SD8 新增 0.70R 鎖 +0.20R。其餘達 1R 後移動保護。',
         '保利淨額': '選擇權以實際各腿權利金計算的淨損益保護下限（元），不是指數點位。',
         '保利狀態': '未啟動、縮減風險、保利中、反向收緊保利、保利出場、恢復保利出場或資料待確認。',
         '初始風險': '進場時固定的 1R；股期／指數為點位距離，選擇權為實際建倉最大風險金額。',
         '初始風險單位': '股期／指數使用點位；選擇權使用實際建倉最大風險金額（元）。',
         '保利最大浮盈(R)': '保利規則使用的最大浮盈倍數；選擇權以各腿扣除費用後的淨浮盈計算。',
         'MFE(R)': '原有標的點位最大浮盈倍數；選擇權的現金保利倍數另見保利最大浮盈(R)。',
-        '保利規則': '股票當沖 SD2～SD7、期貨當沖 FD2 和短波鎖定4、5（IG4～IG7）採分段保護，IG7 15 分 K 另含反向收緊保護，其餘均衡移動達 1R 啟動。',
+        '保利規則': '股票當沖 SD2～SD8、期貨當沖 FD2 和短波鎖定4、5（IG4～IG7）採分段保護，IG7 15 分 K 另含反向收緊保護，其餘均衡移動達 1R 啟動。',
         '原始RR': '原計畫目標距離／停損距離；股票當沖兩根同向分 K 確認後最低 1.2，其餘股期當沖 1.3。',
         '淨RR': '發布時依相同成本與雙邊滑價計算的淨報酬／淨風險，至少 1；實際成交再驗證。',
         '計畫可執行性': '按原進場價成交是否通過成本檢查；不代表已成交。',
@@ -26318,9 +26333,9 @@ def render_model_tracking_room():
 - **開始記錄**　登入永豐，開啟股期戰略室自動更新。指數與選擇權請在各自的操作計畫開啟「記錄新交易」。
 - **查交易**　預設查今天。夜盤開盤後可在「日期區間」選「明天（下個開盤日）」，再依來源、版本和商品篩選。展開歷史明細可查進出場時間與原因。
 - **看績效**　完整驗證只計入證據齊全、已確認的平倉交易。缺口參考另列有進出場與損益的缺口交易，合併參考包含兩組。
-- **股票當沖 SD7（承接 SD6）／期貨 FD2**　支援 VWAP 回測轉折／承接、開盤假突破反轉與期貨 12 分鐘壓縮突破。進場後 120 秒內浮盈不足 0.15R 且連續兩筆逆走達 0.55R 觸發假突破快砍；0.45R 減風險、達門檻保本、0.70R 鎖 +0.20R（SD7）、0.85R 鎖 +0.40R、1.15R 鎖 +0.70R、1.45R 起留 0.45R 回撤。SD7 失敗出場（停損／突破未守穩／假突破快砍／動能反轉）冷卻 180 秒（連敗 300 秒）重驗結構，不設當日同向次數上限；回測／反轉型避免 1～3 跳雜訊洗出，並於缺口恢復後執行保利。舊版 SD2～SD6 與舊期貨交易沿用原規則。
+- **股票當沖 SD8（承接 SD6／SD7）／期貨 FD2**　支援 VWAP 回測轉折／承接、開盤假突破反轉與期貨 12 分鐘壓縮突破。SD8 改為 09:10 後啟用 VWAP 回測轉折並嚴格要求轉折方向、進場價距 VWAP ≤ 1.5%、全當沖策略避開逆日 5 日線逾 5% 延伸且設累積量底線 0.45 倍（預先接近進場需近 5 分量比 ≥ 0.90）；日 K 乖離改採方向一致判斷。進場後 120 秒內浮盈不足 0.15R 且連續兩筆逆走達 0.55R 觸發假突破快砍；0.45R 減風險、達門檻保本、0.70R 鎖 +0.20R（SD7／SD8）、0.85R 鎖 +0.40R、1.15R 鎖 +0.70R、1.45R 起留 0.45R 回撤。SD7／SD8 失敗出場（停損／突破未守穩／假突破快砍／動能反轉）冷卻 180 秒（連敗 300 秒）重驗結構，不設當日同向次數上限；回測／反轉型（SD8 含回測支撐／壓力型）避免 1～3 跳雜訊洗出，並於缺口恢復後執行保利。舊版 SD2～SD7 與舊期貨交易沿用原規則。
 - **獨立模擬 A2**　可加碼／可攤平為候選，5 秒內下一筆連續成交再確認。已加碼／已攤平顯示同量一次後的均價。微台 IG6／IG7 短波停用攤平並須 ≥1R 才可順勢加碼。選擇權以淨權利金計，負值代表收取。原交易及正式勝率不變。
-- **看保價**　1R 是進場時的風險。微台 IG7 短波共振 0.5R 縮減風險、0.7R 起保本、1R→0.4R、1.4R→0.8R、1.75R+ 留 0.6R 回撤，非共振沿用 IG6（0.45R 起護本、0.7R→0.25R、0.95R→0.55R、1.25R+ 留 0.45R 回撤）；IG7 15 分 K 持倉遇盤中反向突破會主動收緊保利或縮減風險；IG6～IG4 與舊倉沿用發布版本。股票當沖 SD3～SD5 達 0.5R 減風險，逆勢或 12:30 後 0.5R、一般 0.55R、順勢放量 0.65R 嘗試保本、1R 保護至少 0.3R、1.3R 起跟隨高點保留 0.7R 回撤。SD7／SD6 與期貨 FD2 見上方說明。其他策略沿用均衡保利。SD7 與 IG6／IG7 短波缺口恢復後仍執行保護（維持缺口標記），其餘舊版恢復參考保價只供查看。
+- **看保價**　1R 是進場時的風險。微台 IG7 短波共振 0.5R 縮減風險、0.7R 起保本、1R→0.4R、1.4R→0.8R、1.75R+ 留 0.6R 回撤，非共振沿用 IG6（0.45R 起護本、0.7R→0.25R、0.95R→0.55R、1.25R+ 留 0.45R 回撤）；IG7 15 分 K 持倉遇盤中反向突破會主動收緊保利或縮減風險；IG6～IG4 與舊倉沿用發布版本。股票當沖 SD3～SD5 達 0.5R 減風險，逆勢或 12:30 後 0.5R、一般 0.55R、順勢放量 0.65R 嘗試保本、1R 保護至少 0.3R、1.3R 起跟隨高點保留 0.7R 回撤。SD8／SD7／SD6 與期貨 FD2 見上方說明。其他策略沿用均衡保利。SD7／SD8 與 IG6／IG7 短波缺口恢復後仍執行保護（維持缺口標記），其餘舊版恢復參考保價只供查看。
 - **調成本**　「費用設定」套用於新訊號。模型依成交證據估算滑價、手續費與稅費，不會送出券商委託。
         """)
     tracker = get_model_tracker(get_app_secret('gsheet_api_url') or '')
