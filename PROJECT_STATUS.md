@@ -2,7 +2,7 @@
 
 ## 2026-12-30 冷啟動漲跌停快照判定與手動更新、側邊欄名稱／代號修復、注意處置更新機制盤點、6416 候選誤標待進場修正
 
-- 基準 `main` `f27b8a2`（PR #214 合併後狀態提交）；分支 `fix/limit-coldstart-sidebar-candidate`（未合併前為分支狀態，非 GitHub `main` 最新狀態）。未更動任何 `inspect.getsource` 策略指紋函式（`get_model_rules_version`／`get_operation_model_version`）、`stock_day.py`、`model_tracking.py`、`index_policy.json`、`render_postclose_maintenance`／`postclose_maintenance_window` 或歷史交易資料。
+- 功能程式基準 `93cfa6e`，基準 `main` `f27b8a2`（PR #214 合併後狀態提交）；功能分支 `fix/limit-coldstart-sidebar-candidate`（已合併刪除）。未更動任何 `inspect.getsource` 策略指紋函式（`get_model_rules_version`／`get_operation_model_version`）、`stock_day.py`、`model_tracking.py`、`index_policy.json`、`render_postclose_maintenance`／`postclose_maintenance_window` 或歷史交易資料。
 - **項目 1 — 冷啟動漲跌停判定與手動「即時更新最新成交價」（`stock_limit_view.py`、`app.py`）**：
   - **根因**：(a) 永豐 Shioaji Python SDK 的 `Snapshot.ts` 為台灣牆鐘時間 naive epoch ns，原 `pd.to_datetime(..., utc=True).tz_convert('Asia/Taipei')` 誤加 8 小時成未來時間，快照被 `source_time > now` 捨棄且 `strategy_row_limit_state` 判定失效；(b) `twstock.realtime.get` 漲跌停鎖死無新成交時回傳 `z='-'` 且不含 `y`/`u`/`w`；(c) `snapshot_limit_lock`／`limit_state` 尚未支援冷啟動 `snapshot_seed`／`stream_book`；(d) 手動按鈕 `btn_rt_update` 採 `price_only=True` 未更新 `_quote_time`、漲跌停價與 `狀態`。
   - **修正**：`stock_limit_view.py` 新增 `parse_shioaji_snapshot_ts`（區辨台灣牆鐘與 UTC epoch ns／ISO 字串，容許 `+2s` 時鐘偏移）、`snapshot_limit_lock` 並讓 `limit_state` 支援具成交量之 `stream_book`／`snapshot_seed`；`app.py` 強化 `_stream_store_snapshot`（`average_price`→`avg_price`、`change_type`、零價保護）、`_seed_missing_or_quiet_display_snapshots`（冷啟動補交易所備援）、`fetch_broker_stock_display_quotes`（每批 30 檔＋單檔重試與寫入顯示用 `snapshot_seed`）、`fetch_stock_display_fallback`（優先 `twstock.realtime.get_raw` 解析 `msgArray` 並於 `z='-'`、`v>0` 還原漲跌停鎖單價與 `change`/`change_rate`）、`strategy_row_limit_state` 與 `background_intraday_rows`（`漲跌幅` 缺值時以前一交易日 `_strategy_close` 推算，並限制 `_strategy_data_as_of < 當日`）、`render_stock_auction_prices`（以 `quiet_quotes` 優先供 `limit_frames` 判定 `漲停市價鎖單`／`跌停市價鎖單`，補 `avg_price` 回測參考與手動 `_quote_time` 末筆標示）、`render_stock_main_table` 冷啟動可見代號推導與主／獨立表獨立 `狀態` 重算迴圈（維持既有 `ma5_val` AST 形狀）；`btn_rt_update` 改為 `price_only=False` 並回寫 `limit_up`/`limit_down`、`狀態` 與 `exchange_fallback` 顯示快照快取（同步更新按鈕說明）。所有顯示用快照／備援均不進入 `model_tick_buffers` 或模型交易證據。
@@ -17,8 +17,9 @@
 - **測試與驗證**：
   - 擴充 `tests/test_shioaji_limit_quotes.py`（`12 passed`）並更新 `tests/test_core_calculations.py` `test_stock_price_only_refresh_preserves_every_strategy_field`（同時驗證 `price_only=True` 與 `price_only=False` 及按鈕契約）。
   - `python3 -m py_compile app.py stock_limit_view.py tests/test_shioaji_limit_quotes.py tests/test_core_calculations.py` 與 `ruff check *.py tests --select=E9,F63,F7,F82` 通過；`PROTECTED CHANGED: []`。
-  - 完整 `pytest -n auto -q`：**1269 passed**，另 `test_slow_cloud_does_not_block_ordered_local_evidence_or_retry[False/True]` 2 項為本機 SQLite 寫入超過 `10s` 之既有時序測試不穩（未修改 `model_tracking.py`；循序重跑 `[True]` 通過、`[False]` 因本機磁碟逾時仍偶發失敗，待 CI 複驗）。
-- **狀態**：待開 PR／CI 驗證；正式部署與盤中實機驗收（6865、6690、側邊欄名稱刷新、手動更新按鈕、6416 候選顯示）：待部署／待驗收。
+  - 本機完整 `pytest -n auto -q`：**1269 passed**，另 `test_slow_cloud_does_not_block_ordered_local_evidence_or_retry[False/True]` 2 項為本機磁碟 SQLite 寫入超過 `10s` 之既有時序測試不穩（未修改 `model_tracking.py`；循序重跑 `[True]` 通過、`[False]` 偶發逾時）。
+  - [PR #215](https://github.com/TsunaXX/Stock-app/pull/215) 已合併至 `main` `7fb66fb`；[CI](https://github.com/TsunaXX/Stock-app/actions/runs/52688706488) Python 3.12（`8m10s`）、Python 3.14（`7m5s`）與 [mirror](https://github.com/TsunaXX/Stock-app/actions/runs/52688673990/job/163059900334)（`5s`）全數通過。
+- **狀態**：已合併至 `main`；正式發布、執行／安裝版本：未知／未核對；正式部署與盤中實機驗收（6865、6690、側邊欄名稱刷新、手動更新按鈕、6416 候選顯示）：待部署／待驗收。
 
 ## 2026-12-30 修復永豐 Shioaji 漲停鎖死個股（6865 抓不到、6690 遲緩）報價，並比對跌停與期貨
 
