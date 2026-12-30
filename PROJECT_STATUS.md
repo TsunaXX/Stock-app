@@ -2,7 +2,7 @@
 
 ## 2026-12-30 連動個股期貨表對齊、期貨舊快取覆蓋收盤價修復、縮減全市場串流訂閱與 `futures_strategy_editor_revision` 初始化
 
-- 功能程式基準 `85a5ca3`，基準 `main` `b912bdb`（PR #216 合併後狀態提交）；功能分支 `fix/futures-table-price-stream-rev`。未更動任何 `inspect.getsource` 策略指紋函式（`get_model_rules_version`／`get_operation_model_version`）、`stock_day.py`、`futures_day.py`、`model_tracking.py`、`index_policy.json`、`google_apps_script.gs` 或歷史交易資料（`PROTECTED CHANGED: []`）。
+- 功能程式基準 `85a5ca3`（補齊測試 fixture `6ae1b9e`），基準 `main` `b912bdb`（PR #216 合併後狀態提交）；功能分支 `fix/futures-table-price-stream-rev`（已合併刪除）。未更動任何 `inspect.getsource` 策略指紋函式（`get_model_rules_version`／`get_operation_model_version`）、`stock_day.py`、`futures_day.py`、`model_tracking.py`、`index_policy.json`、`google_apps_script.gs` 或歷史交易資料（`PROTECTED CHANGED: []`）。
 - **1. 股票戰略室「個股期貨(含小型)」表與「精簡主表」比照期貨戰略室（`app.py`）**：
   - 抽出頂層共用 `_get_futures_display_columns(enhanced_layer, compact_table, in_settlement_window, include_ignore)` 與 `_build_futures_column_config(frame, include_ignore)`，讓「期貨戰略室」（主表／獨立計算，保留薄包裝 `futures_column_config` 相容既有檢核）與「個股期貨(含小型)」（排除 `忽略` 欄）完全共用同一套欄位順序（補齊 `交易時段`、`未平倉量`、`量倉比`、`所需保證金`、`維持保證金`、`觸發條件` 等）、結算窗格插位與欄位格式／欄寬／`help` 說明。
   - `stock_strategy_compact_table` 透過 `_stock_strategy_compact_table_value` 保留收合設定面板前的狀態，即時同步套用至 `render_stock_pool_futures_section(..., compact_table=stock_compact_table)`。
@@ -15,11 +15,12 @@
   - `update_futures_live_rows` 不論 `stream_only` 真偽皆透過 `sync_strategy_stream_scope` 同步並退訂移除之契約且呼叫 `get_stream_quotes(..., subscribe=False)`（保留 3 參數 `TypeError` 相容回退）；期貨獨立分析補傳 `stream_room='futures_independent'`。
   - 新增 `_prune_futures_scope_to_rows` 與 `_clear_strategy_room_stream_scopes`（安全清理直接、指定 `worker`、殘留 `<room>(?:_model)?_\d+` 與結算／連動 scope，不影響 `model_futures_held_*`／`index`／`options`），接線至 `render_intraday_auto_controls`、`render_stock_pool_futures_section`（空選股池／無對應契約）、`render_futures_main_table`、`render_futures_independent_table`、`_collect_futures_quote_map`（空集合清 scope、標的集合異動繞過節流立即退訂）與離開股票／期貨分頁清理。
 - **4. 修復 `AttributeError: futures_strategy_editor_revision`（`app.py`）**：
-  - 於啟動頂層補上 `if 'futures_strategy_editor_revision' not in st.session_state: st.session_state.futures_strategy_editor_revision = 0`；强化 `render_futures_quick_add` 與內部 `changed()` callback 的 `setdefault` 與安全讀寫（不依賴新增外部 helper，相容既有 AST 擷取測試）；並保護 `render_futures_strategy_room` 內所有讀寫與遞增。
+  - 於啟動頂層補上 `if 'futures_strategy_editor_revision' not in st.session_state: st.session_state.futures_strategy_editor_revision = 0`；強化 `render_futures_quick_add` 與內部 `changed()` callback 的 `setdefault` 與安全讀寫（不依賴新增外部 helper，相容既有 AST 擷取測試）；並保護 `render_futures_strategy_room` 內所有讀寫與遞增。
 - **測試與驗證**：
-  - 新增 `tests/test_futures_table_price_stream_fixes.py`（涵蓋上述 4 項行為與接線測試），並將 `tests/test_core_calculations.py` 之 `test_futures_fragment_cached_decimal_and_settings_ui` 硬編 `2026/09/30` 改為動態前開市日與目前台北時間。
-  - 本機驗證（無 `pandas`/`streamlit`）：`python3 -m py_compile app.py tests/test_futures_table_price_stream_fixes.py tests/test_core_calculations.py`、`ruff check *.py tests --select=E9,F63,F7,F82`（`All checks passed!`）、`PROTECTED CHANGED: []`、字串／AST 斷言檢查（`test_core_calculations.py:2121`、`2569-2573`）與純標準庫 `pytest -q tests/test_futures_table_price_stream_fixes.py tests/test_stock_futures_ui_sync.py tests/test_stock_indep_direction.py`（`13 passed, 6 skipped in 9.85s`）；完整 `pandas`/`streamlit` 測試交由 PR GitHub Actions CI（Python 3.12／3.14）。
-- **狀態**：待合併／待部署／待驗收；正式發布、執行／安裝版本：未知／未核對；正式環境部署與盤中／盤後實機驗收（精簡主表同步、小型南電期貨收盤價顯示、串流訂閱數收斂、`futures_quick_add` 操作）：待部署／待驗收。
+  - 新增 `tests/test_futures_table_price_stream_fixes.py`（涵蓋上述 4 項行為與接線測試；首輪 CI 因 fixture 缺 `當日高`／`當日低` 失敗，於 `6ae1b9e` 補齊），並將 `tests/test_core_calculations.py` 之 `test_futures_fragment_cached_decimal_and_settings_ui` 硬編 `2026/09/30` 改為動態前開市日與目前台北時間。
+  - 本機驗證（無 `pandas`/`streamlit`）：`python3 -m py_compile app.py tests/test_futures_table_price_stream_fixes.py tests/test_core_calculations.py`、`ruff check *.py tests --select=E9,F63,F7,F82`（`All checks passed!`）、`PROTECTED CHANGED: []`、字串／AST 斷言檢查（`test_core_calculations.py:2121`、`2569-2573`）與純標準庫 `pytest -q tests/test_futures_table_price_stream_fixes.py tests/test_stock_futures_ui_sync.py tests/test_stock_indep_direction.py`（`13 passed, 6 skipped in 9.85s`）。
+  - [PR #217](https://github.com/TsunaXX/Stock-app/pull/217) 已合併至 `main` `0f51ba6`；[CI](https://github.com/TsunaXX/Stock-app/actions/runs/52752991044) Python 3.12（`1283 passed in 464.34s`，job `8m22s`）、Python 3.14（`1283 passed in 391.11s`，job `7m9s`）與 [mirror](https://github.com/TsunaXX/Stock-app/actions/runs/52752982812/job/163274324246)（`6s`）全數通過。
+- **狀態**：已合併至 `main`；正式發布、執行／安裝版本：未知／未核對；正式環境部署與盤中／盤後實機驗收（精簡主表同步、小型南電期貨收盤價顯示、串流訂閱數收斂、`futures_quick_add` 操作）：待部署／待驗收。
 
 ## 2026-12-30 期貨與個股期貨模擬損益／損益%移入交易提醒、修復新增／查詢遺漏個股期貨（6245、2449）、更名「個股期貨(含小型)」
 
