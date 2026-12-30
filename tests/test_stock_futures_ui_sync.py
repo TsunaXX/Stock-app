@@ -58,7 +58,10 @@ def test_stock_futures_section_mounted_inside_stock_refresh_fragment():
     assert 'auto_enabled=stock_auto_enabled' in main_src
 
     sec_src = ast.get_source_segment(source, _func_node(tree, 'render_stock_pool_futures_section'))
-    assert '股票選股池—對應個股期貨（含小型）' in sec_src
+    assert '#### 🔗 個股期貨(含小型)' in sec_src
+    assert '股票選股池—對應個股期貨' not in sec_src
+    assert "'模擬損益'" not in sec_src
+    assert "'損益%'" not in sec_src
     assert '目前選股池無對應的個股期貨（含小型）。' in sec_src
     assert 'include_small=True, near_month_only=True' in sec_src
     assert "record_model_table('stock_linked_futures', working, False, fut_mode, fut_dir, sync_room='stock')" in sec_src
@@ -85,12 +88,15 @@ def test_settlement_window_and_taiwan_colors_wired_in_both_rooms():
     assert 'refresh_strategy_ranking_snapshots(' not in fut_room_src
     assert 'near_key_by_group' in fut_room_src
     assert "notify_rows" in fut_room_src
+    assert "'模擬損益'" not in fut_room_src
+    assert "'損益%'" not in fut_room_src
 
     style_src = ast.get_source_segment(source, _func_node(tree, 'style_futures_row'))
     assert '#ff7373' in style_src  # Taiwan red = up / profit / positive spread
     assert '#55d6a8' in style_src  # Taiwan green = down / loss / negative spread
     assert '近遠月價差' in style_src
-    assert '模擬損益' in style_src
+    assert '模擬損益' not in style_src
+    assert '損益%' not in style_src
     assert '契約規格' in style_src
 
     apply_src = ast.get_source_segment(source, _func_node(tree, '_apply_settlement_window_view'))
@@ -220,3 +226,123 @@ def test_apply_settlement_window_view_pairs_and_colors_with_pandas():
     spread_idx = list(pos_row.index).index('近遠月價差')
     assert '#ff7373' in pos_styles[spread_idx]
     assert '#55d6a8' in neg_styles[spread_idx]
+
+
+def test_load_stock_pool_futures_universe_prefers_full_over_compact_cache():
+    pd = pytest.importorskip('pandas')
+    import futures_sync
+
+    _, tree = _load_app_tree()
+    fn_load = _func_node(tree, '_load_stock_pool_futures_universe')
+    full_universe = pd.DataFrame([
+        {'契約鍵': 'TX:202701', '期貨代碼': 'TX', '契約月份': '202701', '標的代號': 'TX', '名稱': '臺股期貨', '商品類型': '指數', '小型期貨': False, '月份順位': 0, '交易時段': '日盤+夜盤'},
+        {'契約鍵': 'ROF:202701', '期貨代碼': 'ROF', '契約月份': '202701', '標的代號': '6245', '名稱': '立端期貨', '商品類型': '股票', '小型期貨': False, '月份順位': 0, '交易時段': '日盤'},
+        {'契約鍵': 'GRF:202701', '期貨代碼': 'GRF', '契約月份': '202701', '標的代號': '2449', '名稱': '京元電子期貨', '商品類型': '股票', '小型期貨': False, '月份順位': 0, '交易時段': '日盤'},
+        {'契約鍵': 'VOF:202701', '期貨代碼': 'VOF', '契約月份': '202701', '標的代號': '2449', '名稱': '小型京元電子期貨', '商品類型': '股票', '小型期貨': True, '月份順位': 0, '交易時段': '日盤'},
+    ])
+    # Compact cache intentionally omits 6245 and 2449 (simulating 32-row persistence cap).
+    compact_records = [
+        {'契約鍵': 'TX:202701', '期貨代碼': 'TX', '契約月份': '202701', '標的代號': 'TX', '名稱': '臺股期貨', '商品類型': '指數', '小型期貨': False, '月份順位': 0},
+    ]
+    ns = dict(
+        pd=pd,
+        st=SimpleNamespace(session_state={'_cached_futures_strategy_state': {'universe': compact_records}}),
+        futures_rollover_cache_key=lambda: '20261230_pre_settlement',
+        fetch_futures_strategy_universe=lambda key: (full_universe.copy(), {'errors': []}),
+        load_futures_strategy_state=lambda sync_cloud=False: {'universe': compact_records},
+        get_futures_session_label=lambda sessions, fallback, root: fallback,
+    )
+    exec(compile(ast.Module(body=[fn_load], type_ignores=[]), str(APP_PATH), 'exec'), ns)
+
+    loaded = ns['_load_stock_pool_futures_universe']()
+    pool = pd.DataFrame([
+        {'代號': '6245', '名稱': '立端'},
+        {'代號': '2449', '名稱': '京元電子'},
+    ])
+    matched = futures_sync.filter_stock_pool_futures(pool, loaded, include_small=True, near_month_only=True)
+    assert matched['契約鍵'].tolist() == ['ROF:202701', 'GRF:202701', 'VOF:202701']
+    assert matched['契約規格'].tolist() == ['標準型 (2000股)', '標準型 (2000股)', '小型 (100股)']
+
+    # Falls back to compact cache when fetch_futures_strategy_universe fails or returns empty.
+    ns['fetch_futures_strategy_universe'] = lambda key: (_ for _ in ()).throw(RuntimeError('offline'))
+    fallback = ns['_load_stock_pool_futures_universe']()
+    assert fallback['契約鍵'].tolist() == ['TX:202701']
+
+
+def test_futures_pnl_and_pct_rendered_in_trade_notice_matching_stock_room():
+    pd = pytest.importorskip('pandas')
+    import html
+    import re
+    import pytz
+    from model_tracking import trade_display
+
+    _, tree = _load_app_tree()
+    fn_amt = _func_node(tree, '_model_notice_amount_text')
+    fn_color = _func_node(tree, '_futures_notice_pnl_color')
+    fn_pnl_html = _func_node(tree, '_futures_record_pnl_and_pct_html')
+    fn_protect = _func_node(tree, 'apply_model_protection')
+    fn_parse = _func_node(tree, 'parse_trade_plan_numbers')
+
+    captions = []
+    records = {
+        'ROF:202701': {
+            '交易ID': 't1', '狀態': '已平倉', '出場原因': '停利', '方向': '偏多',
+            '進場價': 160.0, '停損價': 155.0, '目標價': 170.0, '模擬進場價': 160.0,
+            '模擬出場價': 165.0, '模擬損益': 9900.0, '乘數': 2000, '期貨代碼': 'ROF',
+            '結案時間': '2026-12-30T10:05:00+08:00', '識別版本': 2, '同步確認': True,
+            '成本設定': {'futures_contracts': 1},
+        },
+        'VOF:202701': {
+            '交易ID': 't2', '狀態': '已平倉', '出場原因': '停損', '方向': '偏多',
+            '進場價': 170.0, '停損價': 166.0, '目標價': 180.0, '模擬進場價': 170.0,
+            '模擬出場價': 166.0, '模擬損益': -425.0, '乘數': 100, '期貨代碼': 'VOF',
+            '結案時間': '2026-12-30T10:04:00+08:00', '識別版本': 2, '同步確認': True,
+            '成本設定': {'futures_contracts': 1},
+        },
+        'GRF:202701': {
+            '交易ID': 't3', '狀態': '模擬持倉', '方向': '偏多',
+            '進場價': 170.0, '停損價': 165.0, '目標價': 180.0, '模擬進場價': 170.0,
+            '乘數': 2000, '期貨代碼': 'GRF', '進場時間': '2026-12-30T10:06:00+08:00',
+            '成本設定': {'futures_contracts': 1},
+        },
+    }
+    ns = dict(
+        pd=pd, html=html, re=re, pytz=pytz, datetime=datetime,
+        _safe_number=lambda v, default=None: default if v is None else float(v),
+        trade_display=trade_display,
+        fmt_price=lambda v: f'{float(v):g}',
+        get_app_secret=lambda key: '',
+        get_futures_trading_date=lambda day: day,
+        get_model_tracker=lambda url: SimpleNamespace(protection_plans=lambda *a: records),
+        st=SimpleNamespace(
+            session_state={'sj_logged_in': True},
+            caption=lambda text, **kw: captions.append((text, kw)),
+            toast=lambda *a, **kw: None,
+        ),
+    )
+    exec(
+        compile(ast.Module(body=[fn_amt, fn_color, fn_pnl_html, fn_parse, fn_protect], type_ignores=[]), str(APP_PATH), 'exec'),
+        ns,
+    )
+
+    frame = pd.DataFrame([
+        {'契約鍵': 'ROF:202701', '期貨代碼': 'ROF', '名稱': '立端期貨', '收盤價': 165.0, '方向': '偏多', '進出場點位': '等待', '乘數': 2000},
+        {'契約鍵': 'VOF:202701', '期貨代碼': 'VOF', '名稱': '小型京元電子期貨', '收盤價': 166.0, '方向': '偏多', '進出場點位': '等待', '乘數': 100},
+        {'契約鍵': 'GRF:202701', '期貨代碼': 'GRF', '名稱': '京元電子期貨', '收盤價': 172.0, '方向': '偏多', '進出場點位': '等待', '乘數': 2000},
+    ])
+    for room in ('futures', 'stock_linked_futures'):
+        captions.clear()
+        ns['apply_model_protection'](frame.copy(), False, '當沖', room)
+        assert len(captions) == 1
+        text, kw = captions[0]
+        assert kw.get('unsafe_allow_html') is True
+        assert text.startswith('交易提醒：')
+        # Profit ROF (+9,900 / 320,000 = +3.09%) -> Taiwan red #ff5252
+        assert '模擬淨損益 <strong style="color:#ff5252">+9,900</strong> 元（<strong style="color:#ff5252">+3.09%</strong>）' in text
+        # Loss VOF (-425 / 17,000 = -2.5%) -> Taiwan green #00c853
+        assert '模擬淨損益 <strong style="color:#00c853">-425</strong> 元（<strong style="color:#00c853">-2.5%</strong>）' in text
+        # Holding GRF live price 172 vs entry 170 includes live colored 模擬淨損益 & 損益%
+        assert '京元電子期貨（GRF:202701） 已進場' in text
+        assert text.count('模擬淨損益 <strong style="color:') == 3
+        assert '元 元' not in text
+

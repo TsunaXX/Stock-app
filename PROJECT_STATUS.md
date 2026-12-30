@@ -1,5 +1,18 @@
 # Stock-app 專案狀態
 
+## 2026-12-30 期貨與個股期貨模擬損益／損益%移入交易提醒、修復新增／查詢遺漏個股期貨（6245、2449）、更名「個股期貨(含小型)」
+
+- 基準 `main` `a430e15`（PR #215 合併後狀態提交）；分支 `fix/futures-pnl-notice-full-universe`（未合併前為分支狀態，非 GitHub `main` 最新狀態）。未更動任何 `inspect.getsource` 策略指紋函式（`get_model_rules_version`／`get_operation_model_version`）、`stock_day.py`、`model_tracking.py`、`index_policy.json` 或歷史交易資料（`PROTECTED CHANGED: []`）。
+- **期貨戰略室與連動區塊之「模擬損益／損益%」移入「交易提醒」（`app.py`）**：
+  - 新增 `_futures_notice_pnl_color` 與 `_futures_record_pnl_and_pct_html`（比照股票戰略室色碼 `#ff5252` 紅賺／`#00c853` 綠虧／`#90a4ae` 中性與格式 `模擬淨損益 <strong style="color:...">...</strong> 元（<strong style="color:...">...%</strong>）`）。
+  - `apply_model_protection` 對期貨與連動個股期貨（`not stock`）的已進場／暫定收盤／已平倉／`模擬持倉` 紀錄，於單一 `交易提醒` 顯示 `模擬淨損益` 與 `損益%`（`模擬持倉` 依即時 `收盤價` 與 `futures_sync.evaluate_futures_trigger_and_pnl` 試算）；移除期貨戰略室（主表／獨立計算）、`render_stock_pool_futures_section` 與 `style_futures_row` 的 `模擬損益`／`損益%` 獨立欄位與樣式分支。
+- **修復增減及快速查詢含期貨股票（如 `6245 立端`、`2449 京元電子`）未顯示個股期貨（`app.py`）**：
+  - **根因**：`_load_stock_pool_futures_universe()` 原先讀取 `_cached_futures_strategy_state['universe']`（經 `compact_futures_strategy_state` 壓縮保留上限 32 筆契約），僅在為空時才呼叫 `fetch_futures_strategy_universe()`，導致未進入前 32 筆的個股期貨（實測 TAIFEX 完整清單含 `ROF:202701` 立端期貨、`GRF:202701` 京元電子期貨、`VOF:202701` 小型京元電子期貨）被靜默排除；另自動遞補股票未先補抓 `st.session_state.futures_list`。
+  - **修正**：`_load_stock_pool_futures_universe()` 改為優先呼叫 `fetch_futures_strategy_universe(futures_rollover_cache_key())`（`@st.cache_data(ttl=300)` 完整期交所清單），僅在失敗或空白時回退本機／工作階段快取；自動遞補前補上 `if not st.session_state.futures_list: st.session_state.futures_list = fetch_futures_list()`。
+- **區塊更名（`app.py`）**：「`🔗 股票選股池—對應個股期貨（含小型）`」更名為「`🔗 個股期貨(含小型)`」。
+- **測試與驗證**：更新並擴充 `tests/test_stock_futures_ui_sync.py`（新增 `6245`/`2449` 完整清單優先於 32 筆壓縮快取測試、期貨與連動區塊 `交易提醒` 紅綠 `模擬淨損益`＋`損益%` 測試）；通過 `py_compile`、`ruff check --select=E9,F63,F7,F82`、`pytest -q tests/test_stock_futures_ui_sync.py tests/test_futures_sync_and_settlement.py tests/test_offline_highlight.py tests/test_trade_status.py tests/test_shioaji_limit_quotes.py`（`58 passed`）及 `tests/test_core_calculations.py tests/test_stock_sd9.py tests/test_stock_sd8_review.py tests/test_futures_ranking_identity.py`（`222 passed`）。
+- **狀態**：待開 PR／CI 驗證；正式部署與盤中實機驗收：待部署／待驗收。
+
 ## 2026-12-30 冷啟動漲跌停快照判定與手動更新、側邊欄名稱／代號修復、注意處置更新機制盤點、6416 候選誤標待進場修正
 
 - 功能程式基準 `93cfa6e`，基準 `main` `f27b8a2`（PR #214 合併後狀態提交）；功能分支 `fix/limit-coldstart-sidebar-candidate`（已合併刪除）。未更動任何 `inspect.getsource` 策略指紋函式（`get_model_rules_version`／`get_operation_model_version`）、`stock_day.py`、`model_tracking.py`、`index_policy.json`、`render_postclose_maintenance`／`postclose_maintenance_window` 或歷史交易資料。
