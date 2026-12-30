@@ -1,5 +1,18 @@
 # Stock-app 專案狀態
 
+## 2026-12-29 股票戰略室盤中操作檢討與 SD8 修正（含重入／重擬補強）
+
+- 功能程式基準 `ad14cdc`，基準 `main` `2605a0f`（PR #210 合併後狀態提交）；功能分支 `fix/stock-sd8-intraday-review`。未更動 `google_apps_script.gs`、Google Sheet 結構／歷史交易資料、`index_policy.json`（維持 `IG7-bb7c16f9`）或期貨 `FD2`，既有 `SD2`–`SD7` 行為以 `-sd8-rr12` 隔離保留。
+- **唯讀稽核摘要（Google Sheet `台股全盤戰略室` `model_day:20261229`／`model_patch:20261229`）**：2026-12-29 09:00–13:30 股票戰略室共建立 6 筆計畫（1 筆失效、5 筆完整驗證結案、0 缺口），**1 勝 4 敗、淨損 -7,654 元**：
+  - `4540` 多頭 `VWAP回測轉折` 保利 `+329`（09:05 過早、進 74.6 距 VWAP +1.52%）、`2464` 多頭 `VWAP回測轉折` 假突破快砍 `-4,442`（09:09 過早、進 196 距 VWAP +1.53%、近 5 分量比 0.87）、`4540` 空頭 `回測|74.9` 假突破快砍 `-1,770`（逆大盤偏多且高於 MA5 +9.7%）、`6588` 多頭 `開盤假突破反轉` 失效（量比 0.22）、`6588` 多頭 `VWAP回測轉折` 假突破快砍 `-1,202`（量比 0.23、`MFE=0`）、`4540` 空頭 `回測|74.9`（2 次）突破未守穩 `-569`（逆大盤偏多且高於 MA5 +9.9%）。
+  - 跨日唯讀核對 12/22–12/29 共 20 筆無缺口平倉淨損 `-22,201` 元（SD7 12/24–12/29 共 11 筆淨損 `-8,989` 元）；反事實套用下列規則後 SD7 翻正至 `+15,414` 元（整體翻正至 `+13,103` 元），完整保留兩筆 12/28 `6690` 獲利單。
+- **變更內容（`stock_day.py`、`app.py`、`model_tracking.py`、`docs/MAINTENANCE_REFERENCE.md`）**：
+  - `stock_day.py`：新增 `sd8()`（`-sd8-`），`sd7()` 涵蓋 `sd8()` 以繼承 `0.70R → 0.20R`、失敗冷卻與缺口恢復保護；`weakness()` 對 `SD8` 的 `回測支撐／壓力型` 套用回測雜訊保護；`pullback_setup` 改 `09:10` 起、嚴格轉向 `>`、累積量底線 `vol >= 0.45`、進場價距 `VWAP <= max(4*tick, min(0.30*atr, 0.015*vwap))`、進場價逆日 `MA5 >= 5%` 阻擋及預先接近 `recent >= 0.90`（若缺 `recent` 則須 `vol >= 1.0`）；`orb_failure_setup` 補 `vol >= 0.45` 與進場價逆日 `MA5 >= 5%` 阻擋。
+  - `app.py`：`stock_pattern_plan` 將 `stretched` 改為方向一致判斷；`calculate_daytrade_filter_result` 對 `local_breakout` 補 `0.45 <= volume_ratio < 1` 並新增全當沖統一逆日 `MA5 >= 5%` 阻擋；`get_model_rules_version` 升為 `-sd8-rr12`、`model_version_display_labels` 新增 `-SD8`；`model_tracking_samples` 優先輸出 `plan['blocking_reason']`；同步更新說明（保留既有指紋函式 docstring 與測試必要關鍵字）。
+  - `model_tracking.py`：`entry_permissions` 與 `reenter()` `permit_bridge` 補橋接 `條件快照` 與 `觸發條件`；`replan()` 補齊 `新計畫前次累計成交量` 與 `quiet_stock` 零缺量連續性檢查（含 `merge_trades` 合併欄位）。
+- **測試與驗證**：新增純標準庫 `tests/test_stock_sd8_review.py`，更新 `tests/test_stock_sd7_and_recovery.py`、`tests/test_fresh_reentry.py` 與 `tests/test_core_calculations.py`。本機完成 `python3 -m py_compile *.py`、`ruff check *.py tests --select=E9,F63,F7,F82` 與純標準庫 `pytest -q tests/test_stock_sd8_review.py tests/test_stock_signal_help.py tests/test_alert_sound_and_recent_format.py`（`11 passed in 8.88s`）；本機環境未安裝 `pandas`，全套 pytest 交由 [PR #211](https://github.com/TsunaXX/Stock-app/pull/211) GitHub Actions CI 驗證。
+- **狀態**：待 PR #211 CI 通過後合併；正式環境部署與下一交易日 09:00–13:30 實盤待部署／待驗收。
+
 ## 2026-12-29 全局提醒音效與各計畫進場提示音強化
 
 - 功能程式基準 `ca9c5a4`，基準 `main` `fc40d3c`（PR #209 合併後狀態提交）；功能分支 `feat/global-alert-sound-entry-chimes`。未更動策略邏輯、`index_policy.json`（維持 `IG7-bb7c16f9`）、`google_apps_script.gs` 或 Google Sheet 結構／歷史交易資料，亦未變動任何 `inspect.getsource` 策略指紋函式。

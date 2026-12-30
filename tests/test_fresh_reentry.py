@@ -251,7 +251,8 @@ def test_fresh_reentry_triggers_on_bridged_intra_batch_tick(tmp_path):
 
     # Refresh 1: revalidated candidate (進 90.6) is published while price is still 90.4.
     candidate = seed('股票', '當沖', 進場價=90.6, 停損價=89.6, 目標價=93.0, 跳動點=0.1,
-                     指標快照={'VWAP': 90.0}, 市場環境='多方強勢')
+                     指標快照={'VWAP': 90.0}, 條件快照={'VWAP同向': True, '均線同向': True},
+                     觸發條件='觸發：舊批次確認', 市場環境='多方強勢')
     tracker.process([candidate], {key: sample(candidate, 90.4, 2)})
     assert len(tracker.records()) == 1
 
@@ -272,6 +273,8 @@ def test_fresh_reentry_triggers_on_bridged_intra_batch_tick(tmp_path):
         '候選已重估': True,
         '再入規則': 'fresh-plan-v1',
         '指標快照': {'VWAP': 90.2},
+        '條件快照': {'VWAP同向': False, '均線同向': False},
+        '觸發條件': '觀察：尾端新狀態',
         '市場環境': '多方震盪',
         '候選計畫': {**candidate, '來源時間': t3['來源時間']},
     }
@@ -282,6 +285,8 @@ def test_fresh_reentry_triggers_on_bridged_intra_batch_tick(tmp_path):
     assert child['狀態'] == '模擬持倉' and child['進場次數'] == 2
     assert child['進場價'] == 90.6 and child['訊號價'] == 90.6
     assert child['指標快照'] == {'VWAP': 90.0} and child['市場環境'] == '多方強勢'
+    assert child['條件快照'] == {'VWAP同向': True, '均線同向': True}
+    assert child['觸發條件'] == '觸發：舊批次確認'
     validate_apps_script_execution_chain(rows)
 
 
@@ -323,4 +328,55 @@ def test_fresh_reentry_quiet_stock_gap_checks_cumulative_volume(tmp_path, volume
     if should_enter:
         assert rows[1]['狀態'] == '模擬持倉' and rows[1]['進場價'] == 90.6
         validate_apps_script_execution_chain(rows)
+
+
+@pytest.mark.parametrize(('volumes', 'should_replan'), [
+    ((5, 1006), True),   # Quiet gap (> 30s) with zero missing volume keeps cleared state
+    ((5, 1020), False),  # Missing shares resets cleared state and blocks replan
+])
+def test_replan_quiet_stock_gap_checks_cumulative_volume(tmp_path, volumes, should_replan):
+    first = seed('股票', '當沖', 進場價=89.1, 停損價=88.1, 目標價=91.5, 跳動點=0.1)
+    key = '股票|2330'
+    tracker = ModelTracker(tmp_path / 'replan-quiet-gap.sqlite', start=False)
+    # Create unfilled waiting plan, then invalidate via stop hit.
+    t0 = quote(88.8, 0, 序號=1, 串流識別='desktop:0', 股票成交量=(10, 990))
+    tracker.process([first], {key: {**sample(first, 88.8, 0), **t0, '成交證據': [t0]}})
+    t1 = quote(88.0, 1, 序號=2, 串流識別='desktop:0', 股票成交量=(10, 1000))
+    tracker.process([], {key: {**sample(first, 88.0, 1), **t1, '成交證據': [t1]}})
+    inv = tracker.records()[0]
+    assert inv['狀態'] == '訊號失效' and inv['前次累計成交量'] == 1000
+
+    # Tick 2 (10s later) clears the invalidated plan while price is still below old entry.
+    t2 = quote(88.5, 11, 序號=3, 串流識別='desktop:0', 股票成交量=(1, 1001))
+    tracker.process([], {key: {**sample(first, 88.5, 11, allowed=False, 候選診斷={'方向': first['方向']}), **t2, '成交證據': [t2]}})
+    cleared_row = tracker.records()[0]
+    assert cleared_row.get('新計畫解除') is not None and cleared_row.get('新計畫前次累計成交量') == 1001
+
+    # Tick 3 arrives 45s later (> 30s default gap limit) with a fresh revalidated candidate.
+    candidate = seed('股票', '當沖', 進場價=90.6, 停損價=89.6, 目標價=93.0, 跳動點=0.1)
+    t3 = quote(90.6, 56, 序號=4, 串流識別='desktop:0', 股票成交量=volumes)
+    replan_quote = {
+        **t3,
+        '成交證據': [t3],
+        '策略': candidate['策略'],
+        '策略版本': candidate['策略版本'],
+        '計畫來源': '股期戰略室',
+        '計畫類型': candidate['計畫類型'],
+        '進場品質許可': True,
+        '進場品質方向': candidate['方向'],
+        '進場品質時間': t3['來源時間'],
+        '候選已重估': True,
+        '候選診斷': {'方向': candidate['方向']},
+        '再入規則': 'fresh-plan-v1',
+        '候選計畫': {**candidate, '來源時間': t3['來源時間']},
+    }
+    tracker.process([candidate], {key: replan_quote})
+    rows = tracker.records()
+    assert len(rows) == (2 if should_replan else 1)
+    if should_replan:
+        new_row = next(r for r in rows if r['狀態'] == '模擬持倉')
+        assert new_row['進場價'] == 90.6 and new_row['重新觸發來源ID'] == inv['交易ID']
+    else:
+        assert rows[0].get('新計畫解除') is None
+
 
