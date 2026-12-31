@@ -111,6 +111,7 @@ def test_limit_up_6865_cold_start_stream_book_and_waiting_label():
 
 def test_6690_bookless_trade_preserves_limit_book_and_higher_vol_book_goes_to_seed():
     now_local = datetime(2026, 12, 30, 9, 25, 0)
+    now_tz = pytz.timezone('Asia/Taipei').localize(now_local)
     state = _make_state()
     state['model_tick_buffers']['6690'] = deque(maxlen=100)
     ns = _load_app_symbols(
@@ -118,6 +119,11 @@ def test_6690_bookless_trade_preserves_limit_book_and_higher_vol_book_goes_to_se
         '_stream_payload', '_stream_store_snapshot',
     )
     ns['_stream_state'] = lambda api: state
+    ns['datetime'] = SimpleNamespace(
+        now=lambda tz=None: now_tz if tz else now_local,
+        combine=datetime.combine,
+        fromtimestamp=datetime.fromtimestamp,
+    )
     api = object()
 
     # Initial regular trade at 365.
@@ -197,6 +203,7 @@ def test_zero_close_fop_and_stk_never_poison_quote_or_tick_buffer():
 
 def test_seed_missing_or_quiet_display_snapshots_throttles_and_preserves_stream():
     now_local = datetime(2026, 12, 30, 9, 40, 0)
+    now_tz = pytz.timezone('Asia/Taipei').localize(now_local)
     state = _make_state()
     state['quotes']['6690'] = {
         'code': '6690', 'source': 'stream', 'close': 365.0, 'total_volume': 100.0,
@@ -208,6 +215,11 @@ def test_seed_missing_or_quiet_display_snapshots_throttles_and_preserves_stream(
         '_seed_missing_or_quiet_display_snapshots',
     )
     ns['_stream_state'] = lambda api: state
+    ns['datetime'] = SimpleNamespace(
+        now=lambda tz=None: now_tz if tz else now_local,
+        combine=datetime.combine,
+        fromtimestamp=datetime.fromtimestamp,
+    )
     ns['report_shioaji_stream_failure'] = lambda *a: None
 
     calls = []
