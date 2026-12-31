@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
 
 jobs:
   update-stock-names:
@@ -26,14 +27,28 @@ jobs:
       - name: 更新 stock_names.csv
         run: python3 scripts/update_stock_names.py
 
-      - name: 如有異動則提交並推送
+      - name: 如有異動則推送分支並建立／更新 PR
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           if git diff --quiet stock_names.csv; then
             echo "stock_names.csv 無新增或更名項目。"
             exit 0
           fi
+          BRANCH="chore/auto-update-stock-names"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
           git add stock_names.csv
           git commit -m "chore: 自動更新 stock_names.csv 最新上市櫃名單"
-          git push origin main
+          git push --force-with-lease origin "$BRANCH"
+          EXISTING_PR=$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[0].number // empty')
+          if [ -z "$EXISTING_PR" ]; then
+            gh pr create \
+              --base main \
+              --head "$BRANCH" \
+              --title "chore: 自動更新 stock_names.csv 最新上市櫃名單" \
+              --body "由 GitHub Actions 定期從 TWSE／TPEx 官方 OpenAPI 同步最新上市／上櫃股票與 ETF 名單；CI 通過後即可合併。"
+          else
+            echo "已更新現有 PR #$EXISTING_PR"
+          fi

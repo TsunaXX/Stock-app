@@ -11,7 +11,8 @@
   - `app.py`（保留 `load_local_stock_names` 原簽章與 AST 相容性）：新增 `fetch_latest_official_stock_names`（24 小時本機快取 `stock_names_live_cache.json`、last-known-good fallback）與 `get_latest_stock_names`／`_merge_stock_name_maps`（同名優先 4 碼股票），接線至 `build_stock_search_options`（透過 `globals().get` 保留獨立 AST 測試相容）與費波圖快速查詢；期貨戰略室 `refresh_official` 同步清除 `fetch_futures_list` 快取與 `st.session_state.futures_list`。
   - `.gitignore`：加入 `stock_names_live_cache.json`。
   - `tests/test_stock_names_update.py`：新增 6 項純標準庫回歸測試（`6907` 存在性、合併保留權證、過濾無效代號、同名 4 碼優先、`build_stock_search_options` 接線、`load_local_stock_names` 契約）。
-- **測試與驗證**：本機環境無 `pandas`/`streamlit`/`pytest` 且無法直連 TWSE/TPEx/TAIFEX 端點；已完成 `py_compile`、`ruff check --select=E9,F63,F7,F82`（`All checks passed!`）、`tests/test_stock_names_update.py`（6/6 通過）與既有 `test_streamlit_stability.py` 兩項 AST 契約驗證通過。完整 `pytest`（Python 3.12／3.14）待 PR CI 驗證；合併後將手動觸發 `update-stock-names.yml` 補齊其餘 2026 新上市櫃標的，正式環境部署與實機快速查詢驗收：待部署／待驗收。
+- **測試與驗證**：本機完成 `py_compile`、`ruff check --select=E9,F63,F7,F82`（`All checks passed!`）、`tests/test_stock_names_update.py`（6/6 通過）與既有 `test_streamlit_stability.py` 兩項 AST 契約驗證通過。首輪 CI 因既有 `tests/test_shioaji_limit_quotes.py` 兩項硬編 `2026-12-30` 測試未固定 `datetime.now()` 在台灣時間跨日後失敗，於 `c57dd76` 補齊固定後全數通過。[PR #218](https://github.com/TsunaXX/Stock-app/pull/218) 已合併至 `main` `ef3201a`（`build-and-test 3.12` `8m19s`、`3.14` `9m25s`、`mirror` `6s` 全過）。首次手動觸發 [Update Stock Names](https://github.com/TsunaXX/Stock-app/actions/runs/52880821898) 成功抓取 TWSE／TPEx 官方名單（新增 **188 筆**、更名 **71 筆**、總計 **47,926 筆**，含 `6907：雅特力-KY`），但直推 `main` 遭分支保護阻擋（需 2 個 required status checks），後續修正 `.github/workflows/update-stock-names.yml` 改為推至 `chore/auto-update-stock-names` 並自動建立／更新 PR。
+- **狀態**：PR #218 已合併至 `main`；workflow PR 模式待合併與正式觸發；正式環境部署與實機快速查詢驗收：待部署／待驗收。
 
 ## 2026-12-30 連動個股期貨表對齊、期貨舊快取覆蓋收盤價修復、縮減全市場串流訂閱與 `futures_strategy_editor_revision` 初始化
 
