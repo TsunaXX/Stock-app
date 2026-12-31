@@ -239,7 +239,7 @@ def test_strategy_histories_lru_and_superseded_opening_cleanup():
         "strategy_stream_scopes": {"stock": {"KEEP"}},
         "strategy_histories": {},
     }
-    today = date.today()
+    today = pd.Timestamp.now(tz="Asia/Taipei").date()
     for i in range(64):
         code = "KEEP" if i == 0 else f"S{i:03d}"
         done_future = Future()
