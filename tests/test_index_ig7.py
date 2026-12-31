@@ -378,6 +378,9 @@ def test_style_index_recent_trades_colors():
     assert '#55d6a8' in cell_css(3, '方向') and '#dbeafe' in cell_css(3, '點數差距') and '#67e8f9' in cell_css(3, '狀態') and '#fbbf24' in cell_css(3, '缺口')
     assert '#dbeafe' in cell_css(4, '點數差距') and '#dbeafe' in cell_css(4, '實際R倍數')
     assert '#fbbf24' not in cell_css(0, '缺口')
+    # Distinct timeframe text colors (5M sky blue, 15M violet, 60M orange).
+    assert '#38bdf8' in cell_css(0, '週期') and '#c084fc' in cell_css(1, '週期') and '#fb923c' in cell_css(2, '週期')
+    assert '#38bdf8' in cell_css(3, '週期') and '#38bdf8' in cell_css(4, '週期')
 
 
 def test_forming_hourly_bars_and_plan_without_waiting_full_hour():

@@ -1,5 +1,17 @@
 # Stock-app 專案狀態
 
+## 2026-12-31 指數操作計畫介面統一、移除多週期風控卡控與週期文字配色
+
+- 基準 `main` `fd9f518`（PR #221 合併後狀態提交）。本機修改尚未提交／推送。未更動 `short_wave_v4.py`、`stock_day.py`、`futures_day.py`、`model_tracking.py`、`index_policy.json` 或歷史交易資料。
+- **變更內容**：
+  1. **統一 5M／15M／60M 樣式與卡片去重（`app.py`）**：以短波當沖（5 分 K）為標準，統一 60 分 K 標題列右側方向標籤（`偏多觀察`／`偏空觀察`／`等待盤中動能`）、紅漲綠跌配色（進場／目標 `#40c4ff` 標＋紅綠值、停損 `#ffc107`、風報比 `#40c4ff`／`#ffc107`）與 `即時狀態：` 列；保留 15M／60M 的 `等待觸價`、`即時突破`、`已鎖定進場` 等 IG8 狀態卡片，並去除 15M 標題與下方狀態膠囊重複字樣；`render_hourly_index_plan` 在 `rt_info` 存在時略過重複的 `60 分 K 模型｜...` 說明列。保留 `resolve_main_index_plan_display` 原回傳契約以相容既有 IG6／IG8 測試。
+  2. **移除多週期風控與留倉設定並取消模擬進場卡控（`app.py`）**：移除 `⚙️ 多週期風控與留倉設定` expander；`render_operation_plan` 與 `record_operation_models` 停用 `max_loss_ntd`、`total_max_lots`、`counter_trend_mode` 濾除及 `allow_60m_overnight` 跨盤阻擋；決策資訊帶在未卡控時顯示 `模擬口數`（`不卡控`）。既有 `index_rt.py`、`get_index_rt_settings`／`persist_index_rt_settings` 保留以相容既有單元測試。
+  3. **週期文字配色同步（`app.py`）**：新增共用 `INDEX_TIMEFRAME_COLORS`（`5M`: `#38bdf8`、`15M`: `#c084fc`、`60M`: `#fb923c`），套用至 `style_index_recent_trades`（「最近五筆模型交易」）與 `_model_display_frame`（「交易損益室－模型勝率追蹤」歷史明細之 `週期` 欄）。
+- **驗證紀錄**：
+  - `python -m py_compile app.py tests/test_index_ig7.py tests/test_index_ig8_rt.py` 通過；`ruff check app.py tests/test_index_ig7.py tests/test_index_ig8_rt.py --select=E9,F63,F7,F82` 顯示 `All checks passed!`。
+  - `pytest --basetemp ... tests/test_index_ig6.py tests/test_index_ig7.py tests/test_index_ig8_rt.py tests/test_model_tracking_ui_cards.py`：首輪 58 passed, 1 failed（新測試漏傳 `pd`）；補齊後重跑 `test_timeframe_colors_and_uncapped_ui_contract` 通過（1 passed）。
+- **狀態**：本機修改待提交／推送與實機畫面驗收。
+
 ## 2026-12-31 指數操作計畫 IG8（15分K／60分K 即時可交易化）
 
 - 功能程式基準 `9effe71`（`index_policy.json` `revision: 8`／`IG8-3f9a4920`，與原 `IG7-bb7c16f9` 完全隔離）；基準 `main` `fdf5b42`；功能分支 `feat/index-ig8-15m-60m-rt`。未更動 `short_wave_v4.py`、`stock_day.py`、`futures_day.py`、`google_apps_script.gs`（第 21 版）、其他戰略室邏輯、自動更新時間機制與所有 `inspect.getsource` 策略指紋函式（`PROTECTED CHANGED: []`）。
