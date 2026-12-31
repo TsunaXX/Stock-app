@@ -494,3 +494,62 @@ def test_apps_script_v21_plan_identity_compatibility():
         assert b1.get(key) not in (None, '')
     # Confirm forbidden scope files remain untouched relative to git HEAD / main.
     assert 'short_wave_v4' in (REPO_ROOT / 'index_policy.py').read_text(encoding='utf8')
+
+
+def test_timeframe_colors_and_uncapped_ui_contract():
+    """Verify unified 5M/15M/60M timeframe colors in history table and removed risk-control expander."""
+    import pandas as pd
+
+    src = (REPO_ROOT / 'app.py').read_text(encoding='utf8')
+    assert "with st.expander('⚙️ 多週期風控與留倉設定'" not in src
+    assert "INDEX_TIMEFRAME_COLORS = {" in src
+
+    ns = _load_app_defs(
+        '_model_display_value',
+        '_model_display_frame',
+        '_model_time_text',
+        '_model_number_text',
+        extra_globals={'pd': pd},
+    )
+    frame = pd.DataFrame([
+        {'週期': '5M', '方向': '偏多'},
+        {'週期': '15M', '方向': '偏空'},
+        {'週期': '60M', '方向': '偏多'},
+    ])
+    styled = ns['_model_display_frame'](frame)
+    styled._compute()
+    cols = list(styled.data.columns)
+    tf_col = cols.index('週期')
+    assert '#38bdf8' in '; '.join(f'{k}: {v}' for k, v in styled.ctx[(0, tf_col)])
+    assert '#c084fc' in '; '.join(f'{k}: {v}' for k, v in styled.ctx[(1, tf_col)])
+    assert '#fb923c' in '; '.join(f'{k}: {v}' for k, v in styled.ctx[(2, tf_col)])
+
+    # Check 60M card heading and 5M-aligned colors.
+    rendered = []
+    captured_cards = []
+    fake_st = SimpleNamespace(
+        divider=lambda: None,
+        markdown=lambda text, **kw: rendered.append(str(text)),
+        caption=lambda text, **kw: rendered.append(str(text)),
+        info=lambda text, **kw: rendered.append(str(text)),
+    )
+    ns_60m = _load_app_defs(
+        'render_hourly_index_plan',
+        extra_globals={
+            'st': fake_st,
+            'render_index_plan_metric_cards': lambda cards: captured_cards.append(cards),
+            'render_index_plan_risk_cards': lambda *args: None,
+            'model_protection_text': lambda row: '保利 22,050·啟動保利',
+            'index_plan_protection_card': lambda row: None,
+        },
+    )
+    locked_60m = _make_rt_plan('日線／60分K', sign=-1, entry=22000, risk=80, reward=200,
+                               bar_start='2026-12-28T09:45:00+08:00', bar_end='2026-12-28T10:45:00+08:00',
+                               extra={'狀態': '等待進場'})
+    ns_60m['render_hourly_index_plan'](None, 22010.0, True, 300.0, 1, locked_60m, rt_info={'timeframe': '60M'})
+    assert '偏空觀察' in '\n'.join(rendered)
+    cards = captured_cards[0]
+    assert cards[0]['label_color'] == '#40c4ff' and cards[0]['color'] == '#00c853'
+    assert cards[1]['label_color'] == '#ffc107' and cards[1]['color'] == '#ffc107'
+    assert cards[2]['label_color'] == '#40c4ff' and cards[2]['color'] == '#00c853'
+    assert cards[3]['label_color'] == '#40c4ff'
