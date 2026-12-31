@@ -438,8 +438,25 @@ def test_index_operation_snapshot_allows_two_second_clock_skew(offset_seconds, e
         if expected_fresh:
             assert snap['trade_state'].get('permission') != '等待最新串流'
             assert snap.get('short_wave_permission') != '等待最新串流'
+            assert not snap.get('stale_reason')
         else:
             assert snap['trade_state'].get('permission') == '等待最新串流'
             assert snap.get('short_wave_permission') == '等待最新串流'
+            assert '報價間隔' in str(snap.get('stale_reason', ''))
     finally:
         worker.close()
+
+
+def test_2027_holidays_and_new_year_night_session_open():
+    import datetime, pytz
+    ns = load_app_symbols('get_holidays', 'is_market_closed_func', 'model_market_open',
+                          'intraday_auto_window_open', 'get_futures_trading_date')
+    h2027 = ns['get_holidays'](2027)
+    assert h2027[(1, 1)] == '元旦'
+    assert h2027[(2, 1)] == '封關日'
+    assert ns['is_market_closed_func'](datetime.date(2026, 12, 31)) is False
+    assert ns['is_market_closed_func'](datetime.date(2027, 1, 1)) is True
+    assert ns['is_market_closed_func'](datetime.date(2027, 2, 1)) is False
+    now_tw = pytz.timezone('Asia/Taipei').localize(datetime.datetime(2027, 1, 1, 1, 52))
+    assert ns['model_market_open']({'市場': '期貨', '交易時段': '日盤+夜盤'}, now_tw) is True
+    assert ns['get_futures_trading_date'](now_tw).date() == datetime.date(2027, 1, 4)

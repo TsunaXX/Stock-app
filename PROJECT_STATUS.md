@@ -1,5 +1,19 @@
 # Stock-app 專案狀態
 
+## 2027-01-01 補齊 2027 年離線休市表並細化指數操作計畫「等待最新串流」診斷原因
+
+- 基準 `main` `83866f8`（PR #223 合併後狀態提交）；功能分支 `fix/2027-holidays-and-stream-diag`。未更動任何 `inspect.getsource` 策略指紋函式、`short_wave_v4.py`、`stock_day.py`、`futures_day.py`、`model_tracking.py`、`index_policy.json` 或歷史交易資料。
+- **背景與查證**：以 `2027-01-01 01:52 +08:00` 實測日期與盤別邏輯（`is_market_closed_func(2026-12-31)=False`、`is_market_closed_func(2027-01-01)=True`、`model_market_open` 夜盤=`True`、`get_futures_trading_date=2027-01-04`、`get_near_month_futures_settlement=2027-01-20`），跨年度本身未讓夜盤誤判休市；但 `get_holidays()` 原僅內建 2025／2026 年，2027 年須依賴 TWSE 線上請求，且 `render_active_operation_plan` 僅顯示籠統的「等待最新串流或更新時段」，無法在線上直接區分 7 種觸發條件。
+- **變更內容**：
+  - `app.py`（`get_holidays`）：依 TWSE `holidaySchedule?queryYear=116` 官方資料補齊 2027 年內建國定休市表（含元旦、封關日、春節、228、清明、勞動、端午、中秋、教師節、國慶、光復、行憲、元旦補假）。
+  - `app.py`（`index_operation_snapshot`）：細分 7 種 `stale_reason`（`背景首輪更新中`、`非期貨交易時段`、`連線／背景未就緒`、`背景休市待機`、`背景錯誤:<類型>`、`尚無微台即時串流`、`報價間隔 N 秒`），保留原 `fresh`／`trade_state`／`short_wave_permission` 行為不變。
+  - `app.py`（`render_active_operation_plan`）：在 `timer_text` 異常提示後方附上 `stale_reason` 與 `最近檢查 HH:MM:SS`（保留 `等待最新串流` 子字串以相容既有測試）。
+  - `tests/test_index_background.py`：擴充 `test_index_operation_snapshot_allows_two_second_clock_skew` 斷言 `stale_reason`，並新增 `test_2027_holidays_and_new_year_night_session_open`。
+- **驗證紀錄**：
+  - `python -m py_compile app.py tests/test_index_background.py` 與 `ruff check app.py tests/test_index_background.py --select=E9,F63,F7,F82`（`All checks passed!`）。
+  - `python -m pytest -q --basetemp ... tests/test_index_background.py tests/test_index_card_refresh.py`：**22 passed in 61.43s**。
+- **狀態**：待 PR CI 通過後合併至 `main`，部署後請回報新顯示之括號診斷原因與 `最近檢查` 時間。
+
 ## 2027-01-01 修復指數操作計畫時鐘偏移誤判「等待最新串流」
 
 - 功能程式基準 `7ca5d36`（補齊跨日測試基準 `89841c4`）；基準 `main` `50af706`（PR #222 合併後）；功能分支 `fix/index-snapshot-clock-skew`（已合併刪除）。未更動任何 `inspect.getsource` 策略指紋函式、`short_wave_v4.py`、`stock_day.py`、`futures_day.py`、`model_tracking.py`、`index_policy.json` 或歷史交易資料。

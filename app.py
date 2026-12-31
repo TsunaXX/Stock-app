@@ -1256,6 +1256,20 @@ def get_holidays(year):
             (10, 9): "國慶日 補假", (10, 10): "國慶日", (10, 25): "臺灣光復暨金門古寧頭大捷紀念日", (10, 26): "臺灣光復暨金門古寧頭大捷紀念日 補假",
             (12, 25): "行憲紀念日"
         })
+    if year == 2027:
+        h.update({
+            (1, 1): "元旦", (2, 1): "封關日", (2, 2): "市場無交易", (2, 3): "市場無交易",
+            (2, 4): "春節", (2, 5): "春節", (2, 6): "春節", (2, 7): "春節",
+            (2, 8): "春節", (2, 9): "春節", (2, 10): "春節",
+            (2, 28): "和平紀念日", (3, 1): "和平紀念日 補假",
+            (4, 4): "兒童節", (4, 5): "清明節", (4, 6): "清明節 補假",
+            (4, 30): "勞動節 補假", (5, 1): "勞動節", (6, 9): "端午節",
+            (9, 15): "中秋節", (9, 28): "教師節",
+            (10, 10): "國慶日", (10, 11): "國慶日 補假",
+            (10, 25): "臺灣光復暨金門古寧頭大捷紀念日",
+            (12, 24): "行憲紀念日 補假", (12, 25): "行憲紀念日",
+            (12, 31): "元旦 補假",
+        })
     if not h:
         h.update(fetch_official_market_holidays(year))
     return h
@@ -9701,15 +9715,33 @@ def index_operation_snapshot(seed_data, seconds, *, is_visible=True):
     live = snapshot.get('live_snapshot')
     source = parse_strategy_data_time(live.get('updated')) if live else None
     age = (datetime.now(pytz.timezone('Asia/Taipei')).replace(tzinfo=None) - source.to_pydatetime()).total_seconds() if source is not None else None
-    if snapshot.get('plan') and (pending or not model_market_open({'市場': '期貨', '交易時段': '日盤+夜盤'})
-            or not ready() or result['outside'] or result['error'] or age is None or not -2 <= age <= 30):
+    stale_reason = ''
+    if snapshot.get('plan'):
+        if pending:
+            stale_reason = '背景首輪更新中'
+        elif not model_market_open({'市場': '期貨', '交易時段': '日盤+夜盤'}):
+            stale_reason = '非期貨交易時段'
+        elif not ready():
+            stale_reason = '連線／背景未就緒'
+        elif result['outside']:
+            stale_reason = '背景休市待機'
+        elif result['error']:
+            stale_reason = f"背景錯誤:{result['error']}"
+        elif age is None:
+            stale_reason = '尚無微台即時串流'
+        elif not -2 <= age <= 30:
+            stale_reason = f'報價間隔 {age:.0f} 秒'
+    if stale_reason:
         snapshot['fresh'] = False
+        snapshot['stale_reason'] = stale_reason
         snapshot['trade_state'].update(can_enter=False, permission='等待最新串流', color='#ffc107',
                                       reason='行情尚未更新；保留原點位，等待最新串流後再判斷進場。')
         if snapshot.get('short_wave'):
             if snapshot.get('short_wave_lifecycle'):
                 snapshot['short_wave_permission'] = '等待最新串流'
             snapshot['short_wave'].update(momentum_ready=False, tracking_ready=False)
+    else:
+        snapshot.pop('stale_reason', None)
     return snapshot
 
 
@@ -34895,7 +34927,15 @@ with tab_fibo:
                     if interval else '⏰ 自動追蹤：等待 Shioaji 登入；保留最近完整資料。'
                 )
                 if snapshot and (snapshot.get('outside') or snapshot.get('error') or not snapshot.get('fresh', True)):
-                    timer_text += '｜等待最新串流或更新時段；保留最近完整分析與來源時間。'
+                    detail_parts = []
+                    if snapshot.get('stale_reason'):
+                        detail_parts.append(str(snapshot['stale_reason']))
+                    elif snapshot.get('error'):
+                        detail_parts.append(f"背景錯誤:{snapshot['error']}")
+                    if snapshot.get('checked_at'):
+                        detail_parts.append(f"最近檢查 {_stream_datetime(snapshot['checked_at']).strftime('%H:%M:%S')}")
+                    detail_text = f"（{'｜'.join(detail_parts)}）" if detail_parts else ''
+                    timer_text += f'｜等待最新串流或更新時段{detail_text}；保留最近完整分析與來源時間。'
                 if option_page:
                     st.caption(timer_text)
                 else:
