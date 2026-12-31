@@ -2,7 +2,7 @@
 
 ## 2027-01-01 修復開啟記錄新交易 `TypeError` 與股市行事曆 ISM 重複顯示
 
-- 基準 `main` `a4eb87b`（PR #224 合併後狀態提交）；功能分支 `fix/ig8-expiry-typeerror-and-ism-dup`。未更動 `operation_model_samples` 或任何 `inspect.getsource` 策略指紋函式、`short_wave_v4.py`、`stock_day.py`、`futures_day.py`、`model_tracking.py`、`index_policy.json` 或歷史交易資料。
+- 功能程式基準 `a09d6e3`；基準 `main` `a4eb87b`（PR #224 合併後狀態提交）；功能分支 `fix/ig8-expiry-typeerror-and-ism-dup`（已合併刪除）。未更動 `operation_model_samples` 或任何 `inspect.getsource` 策略指紋函式、`short_wave_v4.py`、`stock_day.py`、`futures_day.py`、`model_tracking.py`、`index_policy.json` 或歷史交易資料。
 - **根因**：
   1. **開啟「記錄新交易」時出現 `背景錯誤:TypeError`**：`app.py:index_timeframe_specs`（IG8）將 15M／60M 的 `spec['到期時間']` 設為含 `+08:00` 時區之 ISO 字串（`locked['bar_end']`）；但 `operation_model_samples` 內 `source < pd.Timestamp(spec['到期時間'])` 會拿 naive 台北時間 `source` 與 tz-aware `Timestamp` 直接比較而拋出 `TypeError`。
   2. **2027 年股市行事曆重複出現 `美國 ISM 製造業指數（23:00）`**：`app.py:fetch_bls_cpi_events` 在官方 BLS 排程抓空時誤將備援呼叫寫成 `_tradingview_macro_events(year, "ism_manufacturing")`，而非 `_merge_macro_events(fallback_events, official_events)`。
@@ -12,9 +12,9 @@
   - `app.py`（`network_event_dict`）：於股市行事曆建立月曆字典時加上 `(event_date, title.strip())` 去重防呆。
   - 測試：`tests/test_index_ig8_rt.py` 新增 `test_ig8_expiry_is_naive_tw_and_compatible_with_operation_model_samples`；`tests/test_calendar_ppi.py` 新增 `test_cpi_2027_fallback_requests_cpi_not_ism`。
 - **驗證紀錄**：
-  - `python -m py_compile app.py tests/test_index_ig8_rt.py tests/test_calendar_ppi.py` 與 `ruff check --select=E9,F63,F7,F82`（`All checks passed!`）。
-  - 本機 `pytest`：`test_index_ig8_rt.py`、`test_index_background.py` 既有 36 項全數通過；補齊 fixture 後 `test_ig8_expiry_is_naive_tw_and_compatible_with_operation_model_samples`（`1 passed`）與 `tests/test_calendar_ppi.py`（`5 passed`）皆通過。
-- **狀態**：待 PR CI 通過後合併至 `main` 並於線上實機驗收。
+  - 本機：`python -m py_compile app.py tests/test_index_ig8_rt.py tests/test_calendar_ppi.py`、`ruff check --select=E9,F63,F7,F82`（`All checks passed!`）；`pytest` 既有 36 項全數通過；補齊 fixture 後 `test_ig8_expiry_is_naive_tw_and_compatible_with_operation_model_samples`（`1 passed`）與 `tests/test_calendar_ppi.py`（`5 passed`）皆通過。
+  - [PR #225](https://github.com/TsunaXX/Stock-app/pull/225) 已以 merge commit 合併至 `main` `432e4bf`；[CI](https://github.com/TsunaXX/Stock-app/actions/runs/53016391739) Python 3.12（`12m33s`）、Python 3.14（`8m13s`）與 [mirror](https://github.com/TsunaXX/Stock-app/actions/runs/53016372900/job/164158453706)（`6s`）全數通過。
+- **狀態**：已合併至 `main`（`432e4bf`）；正式部署與線上實機驗收：待部署／待驗收。
 
 ## 2027-01-01 補齊 2027 年離線休市表並細化指數操作計畫「等待最新串流」診斷原因
 
