@@ -13609,6 +13609,148 @@ def load_local_stock_names():
     return {}, {}
 
 
+STOCK_NAMES_LIVE_CACHE_FILE = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "stock_names_live_cache.json"
+)
+_STOCK_NAMES_LIVE_TTL_SECONDS = 86400
+_STOCK_CODE_PATTERN = re.compile(r"^[0-9A-Za-z]{4,7}$")
+
+
+def _extract_official_stock_name_pairs(payload, code_keys, name_keys):
+    """Extract normalized {code: name} pairs from TWSE/TPEx OpenAPI JSON rows."""
+    pairs = {}
+    if not isinstance(payload, list):
+        return pairs
+    for row in payload:
+        if not isinstance(row, dict):
+            continue
+        code = ""
+        for key in code_keys:
+            val = row.get(key)
+            if val is not None and str(val).strip():
+                code = str(val).strip().upper()
+                break
+        name = ""
+        for key in name_keys:
+            val = row.get(key)
+            if val is not None and str(val).strip():
+                name = str(val).strip()
+                break
+        if not code or not name or not _STOCK_CODE_PATTERN.match(code):
+            continue
+        if name in {"-", "N/A", "nan", "None"}:
+            continue
+        pairs[code] = name
+    return pairs
+
+
+def _merge_stock_name_maps(base_code_map, live_code_map):
+    """Merge local CSV baseline with live official names, preferring 4-digit codes on name collisions."""
+    code_map = dict(base_code_map or {})
+    for code, name in (live_code_map or {}).items():
+        clean_code = str(code or "").strip().upper()
+        clean_name = str(name or "").strip()
+        if clean_code and clean_name:
+            code_map[clean_code] = clean_name
+    name_map = {}
+    preferred_pairs = sorted(
+        ((name, code) for code, name in code_map.items()),
+        key=lambda pair: (not bool(re.fullmatch(r"\d{4}", pair[1])), len(pair[1]), pair[1]),
+    )
+    for name, code in preferred_pairs:
+        name_map.setdefault(name, code)
+    return code_map, name_map
+
+
+def _load_stock_names_live_cache():
+    try:
+        if not os.path.exists(STOCK_NAMES_LIVE_CACHE_FILE):
+            return {}, 0.0
+        with open(STOCK_NAMES_LIVE_CACHE_FILE, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        if not isinstance(payload, dict):
+            return {}, 0.0
+        names = payload.get("names")
+        updated_ts = float(payload.get("updated_ts") or 0.0)
+        if not isinstance(names, dict):
+            return {}, 0.0
+        cleaned = {
+            str(k).strip().upper(): str(v).strip()
+            for k, v in names.items()
+            if str(k).strip() and str(v).strip()
+        }
+        return cleaned, updated_ts
+    except (OSError, ValueError, TypeError):
+        return {}, 0.0
+
+
+def _save_stock_names_live_cache(code_map):
+    if not code_map:
+        return False
+    try:
+        _write_json_atomic(
+            STOCK_NAMES_LIVE_CACHE_FILE,
+            {
+                "version": 1,
+                "updated_ts": time.time(),
+                "names": dict(sorted(code_map.items())),
+            },
+            indent=0,
+        )
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+@st.cache_data(ttl=3600, max_entries=1, show_spinner=False)
+def fetch_latest_official_stock_names(force=False):
+    """Fetch latest TWSE/TPEx listed stock & ETF names with 24h local cache and last-known-good fallback."""
+    cached_map, updated_ts = _load_stock_names_live_cache()
+    if not force and cached_map and (time.time() - updated_ts) < _STOCK_NAMES_LIVE_TTL_SECONDS:
+        return cached_map
+    headers = {
+        "Accept": "application/json, text/plain, */*",
+        "User-Agent": "Mozilla/5.0 (compatible; StockApp/1.0)",
+    }
+    sources = (
+        (_TWSE_LISTED_COMPANIES_URL, ("公司代號", "Code"), ("公司簡稱", "公司名稱", "Name"), False),
+        (_TWSE_LISTED_FUNDS_URL, ("基金代號", "證券代號", "Code"), ("基金簡稱", "證券簡稱", "基金名稱", "Name"), False),
+        (_TPEX_SECURITY_LIST_URL, ("SecuritiesCompanyCode", "Code", "代號"), ("CompanyName", "CompanyAbbreviation", "Name", "名稱"), True),
+    )
+    fetched = {}
+    for url, code_keys, name_keys, use_tpex in sources:
+        try:
+            getter = _tpex_verified_session().get if use_tpex else requests.get
+            resp = getter(url, headers=headers, timeout=(3, 8))
+            resp.raise_for_status()
+            resp.encoding = "utf-8-sig"
+            pairs = _extract_official_stock_name_pairs(resp.json(), code_keys, name_keys)
+            for code, name in pairs.items():
+                fetched.setdefault(code, name)
+        except Exception as exc:
+            logger.debug("更新官方股票名單失敗（%s）：%s", url, type(exc).__name__)
+    if fetched:
+        merged = dict(cached_map)
+        merged.update(fetched)
+        _save_stock_names_live_cache(merged)
+        return merged
+    return cached_map
+
+
+def get_latest_stock_names(include_live=True):
+    """Return baseline stock_names.csv merged with cached/live official TWSE/TPEx names."""
+    base_code_map, base_name_map = load_local_stock_names()
+    if not include_live:
+        return base_code_map, base_name_map
+    try:
+        live_code_map = fetch_latest_official_stock_names()
+    except Exception:
+        live_code_map = {}
+    if not live_code_map:
+        return base_code_map, base_name_map
+    return _merge_stock_name_maps(base_code_map, live_code_map)
+
+
 def normalize_fibo_quick_tag(value, code_map=None, name_map=None):
     """Normalize persisted/user-entered tags to the selector's 名稱(代號) value."""
     raw = str(value or '').strip().replace('（', '(').replace('）', ')')
@@ -18321,7 +18463,8 @@ def _cached_fibo_search_options(allow_warrants, map_id, map_len, _code_map):
 
 def build_stock_search_options(allow_warrants=None):
     """Build one shared stock selector list for the main and independent rooms."""
-    code_map, _ = load_local_stock_names()
+    name_loader = globals().get('get_latest_stock_names') or load_local_stock_names
+    code_map, _ = name_loader()
     if allow_warrants is None:
         allow_warrants = bool(st.session_state.get('allow_warrant_search', False))
     if callable(getattr(st, 'cache_resource', None)):
@@ -29005,6 +29148,9 @@ def render_futures_strategy_room():
 
     if refresh_official:
         fetch_futures_strategy_universe.clear()
+        if hasattr(fetch_futures_list, 'clear'):
+            fetch_futures_list.clear()
+        st.session_state.futures_list = {}
         st.session_state.futures_strategy_live_cache = {}
         st.session_state.futures_strategy_live_time = None
         st.session_state.futures_strategy_rank_cache = {}
@@ -33983,7 +34129,7 @@ with tab_fibo:
 
     with tab_fibo_chart:
         if tab_fibo.open and tab_fibo_chart.open:
-            code_map_fibo, name_map_fibo = load_local_stock_names()
+            code_map_fibo, name_map_fibo = get_latest_stock_names()
             _fibo_allow_warrants = bool(st.session_state.get('allow_warrant_search', False))
             # 下方 search_list 修改對應變數
             if callable(getattr(st, 'cache_resource', None)):

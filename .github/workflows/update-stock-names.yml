@@ -1,0 +1,39 @@
+name: Update Stock Names
+
+on:
+  schedule:
+    # 週一至週五 12:30 UTC（台灣時間 20:30）自動同步最新上市／上櫃股票與 ETF 名單
+    - cron: '30 12 * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-stock-names:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 檢出原始碼
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: 設定 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 更新 stock_names.csv
+        run: python3 scripts/update_stock_names.py
+
+      - name: 如有異動則提交並推送
+        run: |
+          if git diff --quiet stock_names.csv; then
+            echo "stock_names.csv 無新增或更名項目。"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add stock_names.csv
+          git commit -m "chore: 自動更新 stock_names.csv 最新上市櫃名單"
+          git push origin main

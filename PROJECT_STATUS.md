@@ -1,5 +1,18 @@
 # Stock-app 專案狀態
 
+## 2026-12-31 股票名單自動更新（補齊 6907 雅特力-KY）與期貨名單快取連動刷新
+
+- 基準 `main` `73aadc1`（PR #217 合併後狀態提交）；功能分支 `feat/auto-update-stock-futures-lists`。未更動策略邏輯、策略指紋函式（`get_model_rules_version`／`get_operation_model_version`）、`stock_day.py`、`futures_day.py`、`model_tracking.py`、`index_policy.json`、`google_apps_script.gs` 或歷史交易資料。
+- **根因**：快速查詢原僅讀取靜態 `stock_names.csv`（`@st.cache_resource`），未納入 2026/01/29 上櫃之 `6907 雅特力-KY` 等新上市櫃標的，且無自動更新機制；期貨名單（`fetch_futures_list`／`fetch_futures_strategy_universe`）原已透過期交所 OpenAPI 即時抓取（`ttl=300`），但期貨戰略室手動「重新抓期交所清單」未同步清除 `fetch_futures_list` 快取與 `st.session_state.futures_list`。
+- **變更內容**：
+  - `stock_names.csv`：立即補齊 `6907,雅特力-KY`（保留 UTF-8 BOM 與 CRLF 格式）。
+  - `scripts/update_stock_names.py`：純標準庫腳本，從 TWSE OpenAPI（`t187ap03_L`、`t187ap47_L`、`STOCK_DAY_ALL`）與 TPEx OpenAPI（`mopsfin_t187ap03_O`、`tpex_mainboard_quotes`，沿用 `certs/twca_cyber_ssl_2023.pem` 僅放寬 `VERIFY_X509_STRICT`）合併最新上市櫃股票與 ETF，保留既有權證／歷史代號，總筆數低於 1000 時拒絕寫入，採原子替換。
+  - `.github/workflows/update-stock-names.yml`：排程週一至週五 `12:30 UTC`（台灣時間 `20:30`）及支援 `workflow_dispatch` 手動觸發，有異動時自動提交更新 `stock_names.csv` 至 `main`。
+  - `app.py`（保留 `load_local_stock_names` 原簽章與 AST 相容性）：新增 `fetch_latest_official_stock_names`（24 小時本機快取 `stock_names_live_cache.json`、last-known-good fallback）與 `get_latest_stock_names`／`_merge_stock_name_maps`（同名優先 4 碼股票），接線至 `build_stock_search_options`（透過 `globals().get` 保留獨立 AST 測試相容）與費波圖快速查詢；期貨戰略室 `refresh_official` 同步清除 `fetch_futures_list` 快取與 `st.session_state.futures_list`。
+  - `.gitignore`：加入 `stock_names_live_cache.json`。
+  - `tests/test_stock_names_update.py`：新增 6 項純標準庫回歸測試（`6907` 存在性、合併保留權證、過濾無效代號、同名 4 碼優先、`build_stock_search_options` 接線、`load_local_stock_names` 契約）。
+- **測試與驗證**：本機環境無 `pandas`/`streamlit`/`pytest` 且無法直連 TWSE/TPEx/TAIFEX 端點；已完成 `py_compile`、`ruff check --select=E9,F63,F7,F82`（`All checks passed!`）、`tests/test_stock_names_update.py`（6/6 通過）與既有 `test_streamlit_stability.py` 兩項 AST 契約驗證通過。完整 `pytest`（Python 3.12／3.14）待 PR CI 驗證；合併後將手動觸發 `update-stock-names.yml` 補齊其餘 2026 新上市櫃標的，正式環境部署與實機快速查詢驗收：待部署／待驗收。
+
 ## 2026-12-30 連動個股期貨表對齊、期貨舊快取覆蓋收盤價修復、縮減全市場串流訂閱與 `futures_strategy_editor_revision` 初始化
 
 - 功能程式基準 `85a5ca3`（補齊測試 fixture `6ae1b9e`），基準 `main` `b912bdb`（PR #216 合併後狀態提交）；功能分支 `fix/futures-table-price-stream-rev`（已合併刪除）。未更動任何 `inspect.getsource` 策略指紋函式（`get_model_rules_version`／`get_operation_model_version`）、`stock_day.py`、`futures_day.py`、`model_tracking.py`、`index_policy.json`、`google_apps_script.gs` 或歷史交易資料（`PROTECTED CHANGED: []`）。
