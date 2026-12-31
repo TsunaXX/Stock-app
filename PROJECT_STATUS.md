@@ -2,15 +2,16 @@
 
 ## 2027-01-01 修復指數操作計畫時鐘偏移誤判「等待最新串流」
 
-- 基準 `main` `50af706`（PR #222 合併後）；功能分支 `fix/index-snapshot-clock-skew`。未更動任何 `inspect.getsource` 策略指紋函式、`short_wave_v4.py`、`stock_day.py`、`futures_day.py`、`model_tracking.py`、`index_policy.json` 或歷史交易資料。
+- 功能程式基準 `7ca5d36`（補齊跨日測試基準 `89841c4`）；基準 `main` `50af706`（PR #222 合併後）；功能分支 `fix/index-snapshot-clock-skew`（已合併刪除）。未更動任何 `inspect.getsource` 策略指紋函式、`short_wave_v4.py`、`stock_day.py`、`futures_day.py`、`model_tracking.py`、`index_policy.json` 或歷史交易資料。
 - **根因**：`monitoring.snapshot`、`fresh_strategy_stream_quote`、`operation_model_samples` 等全站串流新鮮度檢查皆統一允許 `-2 <= age <= 30` 秒（容許交易所／券商串流與雲端主機間最多 2 秒時鐘偏移），唯獨 `app.py:index_operation_snapshot` 遺漏對齊仍寫死 `0 <= age <= 30`。當 Shioaji 報價時間略快於 Streamlit Cloud 容器時鐘（`-2 <= age < 0`）時，側邊欄顯示 `🟢 行情正常` 且模型收單正常，但指數操作計畫 UI 會被翻成 `fresh=False` 並鎖在「等待最新串流」。
 - **變更內容**：
   - `app.py`（`index_operation_snapshot`）：將 `not 0 <= age <= 30` 對齊為 `not -2 <= age <= 30`。
   - `tests/test_index_background.py`：新增參數化回歸測試 `test_index_operation_snapshot_allows_two_second_clock_skew`（驗證 `+1.5s`、`-1.5s` 維持 `fresh=True`，`-3.0s` 與 `+31.0s` 仍轉為 `等待最新串流`）。
+  - `tests/test_streamlit_stability.py`（`89841c4`）：將 `test_strategy_histories_lru_and_superseded_opening_cleanup` 的 `date.today()` 改為 `pd.Timestamp.now(tz="Asia/Taipei").date()`，修復跨午夜時 UTC 與台北日期不一致導致的 CI 失敗。
 - **驗證紀錄**：
-  - `python -m py_compile app.py tests/test_index_background.py` 與 `ruff check app.py tests/test_index_background.py --select=E9,F63,F7,F82`（`All checks passed!`）。
-  - `python -m pytest -q --basetemp ... tests/test_index_background.py`：**20 passed**（另 `test_index_card_refresh.py`、`test_index_ig7.py`、`test_index_ig8_rt.py` 33 項全數通過）。
-- **狀態**：待 PR CI 通過後合併至 `main` 並於線上畫面實機驗收。
+  - 本機：`python -m py_compile app.py tests/test_index_background.py tests/test_streamlit_stability.py`、`ruff check --select=E9,F63,F7,F82`（`All checks passed!`）、`tests/test_index_background.py`（**20 passed**；另 `test_index_card_refresh.py`、`test_index_ig7.py`、`test_index_ig8_rt.py` 33 項全過）。
+  - [PR #223](https://github.com/TsunaXX/Stock-app/pull/223) 已以 merge commit 合併至 `main` `528dae7`；[CI](https://github.com/TsunaXX/Stock-app/actions/runs/53008618140) Python 3.12（`7m38s`）、Python 3.14（`7m45s`）與 [mirror](https://github.com/TsunaXX/Stock-app/actions/runs/53008612338/job/164132538697)（`6s`）全數通過。
+- **狀態**：已合併至 `main`（`528dae7`）；正式部署與線上畫面實機驗收：待部署／待驗收。
 
 ## 2026-12-31 指數操作計畫介面統一、移除多週期風控卡控與週期文字配色
 
