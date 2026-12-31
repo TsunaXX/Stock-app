@@ -1,5 +1,20 @@
 # Stock-app 專案狀態
 
+## 2026-12-31 指數操作計畫 IG8（15分K／60分K 即時可交易化）
+
+- 功能程式基準 `9effe71`（`index_policy.json` `revision: 8`／`IG8-3f9a4920`，與原 `IG7-bb7c16f9` 完全隔離）；基準 `main` `fdf5b42`；功能分支 `feat/index-ig8-15m-60m-rt`。未更動 `short_wave_v4.py`、`stock_day.py`、`futures_day.py`、`google_apps_script.gs`（第 21 版）、其他戰略室邏輯、自動更新時間機制與所有 `inspect.getsource` 策略指紋函式（`PROTECTED CHANGED: []`）。
+- **變更內容**：
+  - `index_policy.json`／`index_policy.py`：保留既有 `IG1`–`IG7` 參數不變，新增 27 個 `rt_*` 參數與 `rt_rules`、`rt_15m`、`rt_60m`、`rt_chase_limit_points`、`rt_floor`（同時限定 `revision >= 8` 與 `即時鎖定`）。
+  - `index_rt.py`（新增純標準庫模組）：實作 15M／60M 開 K 整數基準鎖定、60M 寬幅 `回測限價`（逾 1.5 ATR 掛前 K 50%／區間內費波位）、15M 盤整濾網（ATR15／EMA15 斜率／VWAP 穿越次數）、以 `更新批號` 去重之連續 N 次更新站穩＋次級 K 棒收盤確認、固定滑價與 `min(risk/3, fixed_cap)` 滑價超限失效、同 K 棒禁翻單（跨方向）＋K 棒冷卻、動態口數與總口數上限、`逆大週期警示`＋`濾除逆勢單` 開關、15M 日夜盤尾盤禁開（`13:30`／`04:45`）與強制平倉（`13:40`／`04:55`）、60M 跨盤留倉開關、結算日（`12:30` 禁開）與重大數據（`CPI`／`非農`／`FOMC` 前 60 分鐘禁開）、嚴格 `指數操作計畫` 篩選隔離及失效原因歸檔。
+  - `model_tracking.py`：實作單向不可逆 `執行階段`、單筆觸及停損 `即時硬停損`、15M 1R／第一費波保本＋5 分結構收緊與 60M 階梯移動保利（1R→保本、1.5R→0.5R、2R→1.0R＋15 分結構／費波推進）、出場原因（`即時硬停損`／`移動保利`／`達標停利`／`跨盤平倉`）、SQLite 層同 K 鎖定與冷卻、`performance()` 輸出 `週期 × 策略版本` 並排除 `訊號失效` 於勝率分母；每根 K 棒寫入獨立 `到期時間` 與 `重擬有效期=True`，維持既有 `V1.2` `plan-v2`／`execution-v2` 與 Apps Script v21 相容。
+  - `app.py`：`index_operation_snapshot` 於主執行緒讀取 `get_index_rt_settings()`、結算日與非阻塞 `_collect_cached_macro_events()`；`record_operation_models` 將相同 `更新批號` 壓印至整批所有 `成交證據`；`index_timeframe_specs` 同步把 `即時鎖定`、`費波價位清單`、`第一費波目標距離` 寫入 `條件快照`；`render_hourly_index_plan` 升級為與 5M／15M 一致之獨立追蹤卡片（`確切觸發價（MIT）`／`回測限價（MIT）`、保利卡、五格決策資訊帶與 `60M 1小時窗口` 倒數、`<700px` 兩欄手機版 CSS，移除 `尚未確認成交`）；`resolve_main_index_plan_display` 鎖定 IG8 基準不漂移；新增 `⚙️ 多週期風控與留倉設定`（經 `index_rt_settings` 本機與跨裝置偏好同步）；`style_index_recent_trades` 擴充為 `週期`（`5M`/`15M`/`60M`）、`實際R倍數`、`出場原因`；模型勝率追蹤室新增 `週期` 篩選、`指數分週期 × 版本績效對照` 與 `訊號失效歸檔（不計入勝率分母）`。
+  - 測試與文件：更新 `tests/test_index_ig7.py`（凍結 `IG7_POLICY` `IG7-bb7c16f9` 與同步最近五筆欄位斷言），新增 `tests/test_index_ig8_rt.py`（涵蓋規格書 §6 全部 5 項驗收清單），同步更新 `docs/MAINTENANCE_REFERENCE.md`。
+- **本機驗證**：
+  - `python3 -m py_compile app.py index_policy.py index_rt.py model_tracking.py tests/test_index_ig7.py tests/test_index_ig8_rt.py` 通過；`ruff check *.py tests --select=E9,F63,F7,F82` 顯示 `All checks passed!`；`node tests/model_daily.cjs` 通過（`202612 完成 1`）。
+  - 純標準庫 `pytest`（`test_index_ig8_rt.py`、`test_alert_sound_and_recent_format.py`、`test_stock_signal_help.py`、`test_stock_sd8_review.py`、`test_stock_futures_ui_sync.py`）：`23 passed, 6 skipped`。
+  - 暫存 venv（`/tmp/test_venv_stock`，未安裝 `yfinance`）：既有指數與追蹤相關套件 **357 passed**，修正 `test_index_ig8_rt.py` 夾具鍵名後 `tests/test_index_ig8_rt.py` **10/10 passed**（另有 3 項需 `yfinance` 之 AppTest 測試與 2 項已知本機磁碟時序測試 `test_slow_cloud_does_not_block_ordered_local_evidence_or_retry` 交由 GitHub Actions CI 完整驗證）。
+- **狀態**：待建立 PR 與等待 GitHub Actions CI；正式發布、執行／安裝版本：未知／未核對；正式環境部署與盤中實機驗收（防重整覆寫、防同 K 翻單、滑價過濾、60M 卡片同步、版本隔離、`<700px` 手機版）：待部署／待驗收。
+
 ## 2026-12-31 股票名單自動更新（補齊 6907 雅特力-KY）與期貨名單快取連動刷新
 
 - 基準 `main` `73aadc1`（PR #217 合併後狀態提交）；功能分支 `feat/auto-update-stock-futures-lists`。未更動策略邏輯、策略指紋函式（`get_model_rules_version`／`get_operation_model_version`）、`stock_day.py`、`futures_day.py`、`model_tracking.py`、`index_policy.json`、`google_apps_script.gs` 或歷史交易資料。

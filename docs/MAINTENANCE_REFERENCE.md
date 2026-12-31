@@ -1,5 +1,24 @@
 # 股期戰略室維護參考
 
+## 指數操作計畫 IG8（15分K／60分K 即時可交易化）（2026-12-31）
+
+- **版本隔離與政策（`index_policy.json`、`index_policy.py`）**：
+  - `index_policy.json` 升版 `revision: 8`（計算標籤 `IG8-3f9a4920`），保留所有 `IG1`–`IG7` 欄位不變並新增 27 個 `rt_*` 參數（緩衝點數、連續更新次數、固定進場滑價跳數、追價比例／點數上限、盤整濾網門檻、寬幅倍數、冷卻 K 棒數、日夜盤禁開／強制平倉時點、結算禁開時點、重大數據禁開分鐘數與 15M／60M 保利階梯）。
+  - `index_policy.py` 新增 `rt_rules`、`rt_15m`、`rt_60m`、`rt_chase_limit_points` 與 `rt_floor`（同時要求 `revision >= 8` 與 `即時鎖定`），既有 `5分K` 短波規則（`short_v7`、`short_floor`）與舊版非 `即時鎖定` 之 `15M`／`60M` 紀錄皆維持原行為；`confirm()` 與 `weakness()` 在 `rt_rules(row)` 為真時略過舊規則。
+- **純標準庫執行引擎（`index_rt.py`）**：
+  - **開 K 整數基準鎖定**：`build_15m_locked_baseline` 鎖定當根 15M 整數觸發價（加緩衝）、停損、目標；`build_60m_locked_baseline` 鎖定完成 60M K 棒的 1 小時窗口，原 K 幅度逾 `1.5 ATR` 時改掛 `回測限價`（前 K 50%／區間內日線費波位）。
+  - **盤整濾網與進場確認**：`evaluate_15m_consolidation_filter` 檢查 `ATR15`、`EMA15` 斜率與 `VWAP` 穿越次數；`check_rt_entry_step` 以 `更新批號` 去重（同批多筆成交不重複計數），連續 N 次更新站穩或次級 K 棒收盤（`次級確認`）進場並計入固定滑價，偏離逾 `min(risk/3, fixed_cap)` 立即轉 `訊號失效（滑價過大）`。
+  - **防雙巴與多週期風控**：`cooldown_and_same_bar_block` 嚴格禁止同根 15M／60M 翻單或二次進場（跨多空方向）並於停損／非逾時失效後執行 K 棒冷卻；`calculate_dynamic_lots` 採 `max_loss_ntd // (stop_points * 10)` 並受 `5M+15M+60M` 總口數上限管制；`check_direction_conflict` 產生 `逆大週期警示`（支援 `分帳獨立計算`／`濾除逆勢單`）；`evaluate_session_and_event_risk` 管制 15M 日夜盤尾盤禁開（`13:30`／`04:45`）與強制平倉（`13:40`／`04:55`）、60M 跨盤留倉開關、台指期結算日（`12:30` 禁開）與重大數據（`CPI`／`非農`／`FOMC` 前 60 分鐘禁開）。
+  - **嚴格篩選隔離與失效歸檔**：`record_matches_plan_source` 嚴格隔離 `指數操作計畫`（排除選擇權腿與非指數類型，保留舊版 `計畫來源` 缺失時的 `股期戰略室`／`選擇權操作計畫` 回退）；`invalidation_archive_rows` 獨立統計失效原因並排除於勝率分母。
+- **持久化與追蹤（`model_tracking.py`）**：
+  - 單向不可逆 `執行階段`（`等待觸價` → `已鎖定進場` → `啟動保利` → `已平倉`／`已平倉（冷卻中）` 或 `訊號失效`）；進場後單筆觸及停損立即 `即時硬停損`；保利支援 15M（1R／第一費波位保本＋5 分結構／反轉收緊）與 60M（1R 保本、1.5R→0.5R、2R→1.0R 階梯推進＋15 分結構／費波位），出場原因區分 `即時硬停損`、`移動保利`、`達標停利`、`跨盤平倉`。
+  - `ModelTracker.process` 在 SQLite 層執行同 K 鎖定與冷卻阻擋；`performance()` 支援 `即時硬停損`／`移動保利` 並輸出 `週期 × 策略版本` 分組，`訊號失效` 不計入勝率分母；每根 K 棒設定 `到期時間 = bar_end` 與 `重擬有效期 = True`，沿用既有 `V1.2` `plan-v2`／`execution-v2` 與 Apps Script 第 21 版零修改相容。
+- **介面與設定（`app.py`）**：
+  - `index_operation_snapshot` 於主執行緒預先讀取 `get_index_rt_settings()`、結算日與非阻塞 `_collect_cached_macro_events()`；`record_operation_models` 將相同 `更新批號` 壓印至該批所有 `成交證據`；`index_timeframe_specs` 同步將 `即時鎖定`、`費波價位清單`、`第一費波目標距離` 寫入 `條件快照`。
+  - `render_hourly_index_plan` 升級為與 5M／15M 一致的獨立追蹤卡片（鎖定基準、`確切觸發價（MIT）`／`回測限價（MIT）`、保利卡、五格決策資訊帶與 `60M 1小時窗口` 倒數、`<700px` 兩欄手機版 CSS，移除 `尚未確認成交` 冗餘提示）；`resolve_main_index_plan_display` 鎖定 IG8 已結案／失效／等待基準不隨盤中重算漂移。
+  - 新增 `⚙️ 多週期風控與留倉設定`（經 `index_rt_settings` 本機與跨裝置偏好同步）；`style_index_recent_trades` 擴充為 `週期`（`5M`/`15M`/`60M`）、`實際R倍數`、`出場原因`；模型勝率追蹤室新增 `週期` 篩選、`指數分週期 × 版本績效對照` 與 `訊號失效歸檔（不計入勝率分母）`。
+- **不變動範圍與測試**：未修改 `short_wave_v4.py`、`stock_day.py`、`futures_day.py`、`google_apps_script.gs` 與全部 `inspect.getsource` 策略指紋函式（`PROTECTED CHANGED: []`）。新增 `tests/test_index_ig8_rt.py`（涵蓋規格書 §6 全部 5 項驗收清單），並比照 `IG6_POLICY` 慣例於 `tests/test_index_ig7.py` 凍結 `IG7_POLICY`（`IG7-bb7c16f9`）。
+
 ## 股票戰略室盤中檢討與 SD8 修正（2026-12-29）
 
 - **盤中唯讀檢討（`台股全盤戰略室` `model_day:20261229`／`model_patch:20261229`）**：2026-12-29 09:00–13:30 共建立 6 筆股票當沖計畫（1 筆失效、5 筆完整驗證結案、0 缺口），**1 勝 4 敗、淨損 -7,654 元**：`4540` 多頭 `VWAP回測轉折` 保利 `+329`、`2464` 多頭 `VWAP回測轉折` 假突破快砍 `-4,442`、`4540` 空頭 `回測|74.9` 假突破快砍 `-1,770`、`6588` 多頭 `開盤假突破反轉` 失效、`6588` 多頭 `VWAP回測轉折` 假突破快砍 `-1,202`、`4540` 空頭 `回測|74.9`（2 次）突破未守穩 `-569`。跨日核對 12/22–12/29 共 20 筆無缺口平倉淨損 `-22,201` 元（SD7 12/24–12/29 11 筆淨損 `-8,989` 元）。

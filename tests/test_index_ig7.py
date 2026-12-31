@@ -15,9 +15,27 @@ from test_operation_model_tracking import NOW
 from test_short_wave_v4 import at, draft, step
 
 
+IG7_POLICY = {
+    "revision": 7, "ema_clear_atr": 0.08, "same_dir_cooldown_seconds": 180,
+    "short_chase_r": 0.15, "published_chase_ticks": 2, "short_reduce_r": 0.5,
+    "short_min_confirm_seconds": 2, "max_short_risk_points": 45,
+    "short_max_target_r": 1.8, "early_cover_r": 0.4, "retry_seconds": 180,
+    "retry_radius_r": 0.5, "extension_atr": 1.25, "failure_window": 600,
+    "fast_loss_r": 0.35, "fast_peak_r": 0.12, "weak_floor_r": 0.45,
+    "hold_seconds": 5, "failure_seconds": [90, 180, 360],
+    "weak_peak_r": 0.15, "failure_loss_r": 0.25, "night_start_r": 0.7,
+    "night_trail_r": 0.45, "trend_trail_r": 1.2, "reset_r": 0.15,
+    "max_short_risk_daily_atr": 0.12, "max_short_risk_cap_points": 90,
+    "breakout_volume_ratio": 1.3, "breakout_chase_r": 0.25,
+    "breakout_publish_max_r": 0.75, "breakout_extension_atr": 1.6,
+    "short_trend_max_target_r": 2.4, "trend_short_trail_r": 0.6,
+    "short_weak_break_seconds": 120, "short_weak_ema_seconds": 180,
+    "tag": "IG7-bb7c16f9",
+}
+
+
 def cfg7(**overrides):
-    cfg = dict(policy.current())
-    assert cfg['revision'] == 7
+    cfg = dict(IG7_POLICY)  # Frozen IG7 fixture; index_policy.json is now IG8.
     cfg.update(overrides)
     return cfg
 
@@ -36,18 +54,19 @@ def wave_snapshot(direction='偏多', volume_ratio=1.5, aligned=True, atr=100, p
 
 
 def test_ig7_policy_validation_and_short_v7_tag(tmp_path, monkeypatch):
-    cfg = policy.current()
+    cfg = cfg7()
     assert cfg['tag'].startswith('IG7-') and cfg['failure_seconds'] == [90, 180, 360]
     assert cfg['max_short_risk_cap_points'] == 90 and cfg['short_trend_max_target_r'] == 2.4
-    row = plan(policy.KINDS[0], 1, aligned=True, night=True)
+    row = plan(policy.KINDS[0], 1, aligned=True, night=True, settings=cfg)
     assert policy.short_v7(row) is cfg and policy.short_v6(row) is cfg
     old = plan(policy.KINDS[0], 1, aligned=True, night=True, settings=dict(cfg, revision=6))
     assert policy.short_v7(old) is None and policy.short_v6(old)
     path = tmp_path / 'policy.json'
     monkeypatch.setattr(policy, 'FILE', path)
-    for bad in (dict(cfg, breakout_volume_ratio=0.5), dict(cfg, max_short_risk_cap_points=40),
-                dict(cfg, breakout_chase_r=0.1), dict(cfg, breakout_extension_atr=1.0),
-                dict(cfg, short_trend_max_target_r=1.0), dict(cfg, short_weak_break_seconds=5)):
+    raw_cfg = {k: v for k, v in cfg.items() if k != 'tag'}
+    for bad in (dict(raw_cfg, breakout_volume_ratio=0.5), dict(raw_cfg, max_short_risk_cap_points=40),
+                dict(raw_cfg, breakout_chase_r=0.1), dict(raw_cfg, breakout_extension_atr=1.0),
+                dict(raw_cfg, short_trend_max_target_r=1.0), dict(raw_cfg, short_weak_break_seconds=5)):
         policy._read.cache_clear()
         path.write_text(json.dumps(bad), encoding='utf8')
         assert policy.current() is None
@@ -66,7 +85,7 @@ def test_momentum_channel_relaxes_extension_chase_and_publish_gap(sign):
     plain = {'計畫類型': policy.KINDS[0], '方向': direction, '進場價': 40000, '條件快照': {}}
     policy.attach([plain], wave_snapshot(direction, volume_ratio=1.0, price=40000 + sign * 100), cfg)
     assert '動能通道' not in plain['條件快照'] and plain['條件快照']['延伸'] is True
-    row = plan(policy.KINDS[0], sign, aligned=True, night=True)
+    row = plan(policy.KINDS[0], sign, aligned=True, night=True, settings=cfg)
     assert policy.short_chase_limit(row) == cfg['short_chase_r']
     row['條件快照']['動能通道'] = True
     assert policy.short_chase_limit(row) == cfg['breakout_chase_r'] == 0.25
@@ -147,7 +166,7 @@ def test_ig7_weakness_seconds_and_resonant_floor_steps():
             above_entry_below_ema = 40000 + sign * 5
             assert wave4.weakness(dict(row), quote, NOW + timedelta(seconds=ema_s - 1), above_entry_below_ema, sign) == ''
             assert wave4.weakness(dict(row), quote, NOW + timedelta(seconds=ema_s), above_entry_below_ema, sign) == ema_reason
-    row = plan(policy.KINDS[0], 1, aligned=True, night=True)
+    row = plan(policy.KINDS[0], 1, aligned=True, night=True, settings=cfg)
     row['進場共振'] = True
     risk, cost, tick = 100, 1, 1
     expected = [(49, None), (50, -45), (69, -45), (70, cost + tick), (99, cost + tick), (100, 40), (139, 40),
@@ -321,23 +340,29 @@ def test_style_index_recent_trades_colors():
     rows = [
         {'計畫類型': '短波5分K', '原始計畫ID': 'plan-win-long', '方向': '偏多',
          '進場時間': '2026-12-28T09:00:00+08:00', '結案時間': '2026-12-28T09:10:00+08:00',
-         '模擬進場價': 38000.0, '模擬出場價': 38050.0, '模擬損益': 420.0, '狀態': '已平倉', '出場原因': '停利'},
+         '模擬進場價': 38000.0, '模擬出場價': 38050.0, '模擬損益': 420.0, '實際R倍數': 1.25,
+         '狀態': '已平倉', '出場原因': '停利'},
         {'計畫類型': '日線／15分K', '原始計畫ID': 'plan-win-short', '方向': '偏空',
          '進場時間': '2026-12-28T09:20:00+08:00', '結案時間': '2026-12-28T09:40:00+08:00',
          '模擬進場價': 38000.0, '模擬出場價': 37940.0, '狀態': '已平倉', '出場原因': '收盤'},
         {'計畫類型': '日線／60分K', '原始計畫ID': 'plan-loss-long', '方向': '偏多',
          '進場時間': '2026-12-28T10:00:00+08:00', '結案時間': '2026-12-28T10:15:00+08:00',
-         '模擬進場價': 38000.0, '模擬出場價': 37950.0, '模擬損益': -540.0, '狀態': '已平倉', '出場原因': '停損'},
+         '模擬進場價': 38000.0, '模擬出場價': 37950.0, '模擬損益': -540.0, '結果(R)': -1.0,
+         '狀態': '已平倉', '出場原因': '停損'},
         {'計畫類型': '短波5分K', '原始計畫ID': 'plan-open-gap', '方向': '偏空',
          '進場時間': '2026-12-28T10:20:00+08:00', '模擬進場價': 37950.0,
          '狀態': '模擬持倉', '資料缺口': True},
         {'計畫類型': '短波5分K', '原始計畫ID': 'plan-flat', '方向': '偏空',
          '進場時間': '2026-12-28T10:30:00+08:00', '結案時間': '2026-12-28T10:35:00+08:00',
-         '模擬進場價': 38000.50, '模擬出場價': 38000.50, '狀態': '已平倉', '出場原因': '保利'},
+         '模擬進場價': 38000.50, '模擬出場價': 38000.50, '實際R倍數': 0.0,
+         '狀態': '已平倉', '出場原因': '保利'},
     ]
     styled = ns['style_index_recent_trades'](rows)
     cols = list(styled.data.columns)
-    assert cols == ['類型', '計畫', '方向', '進場時間', '出場時間', '模擬進場', '模擬出場', '點數差距', '狀態', '缺口']
+    assert cols == ['週期', '計畫', '方向', '進場時間', '出場時間', '模擬進場', '模擬出場', '點數差距', '實際R倍數', '出場原因', '狀態', '缺口']
+    assert styled.data['週期'].tolist() == ['5M', '15M', '60M', '5M', '5M']
+    assert styled.data['出場原因'].tolist() == ['停利', '收盤', '停損', '—', '保利']
+    assert styled.data['實際R倍數'].tolist() == ['+1.25R', '—', '-1.00R', '—', '0.00R']
     assert styled.data.loc[0, ['模擬進場', '模擬出場', '點數差距']].tolist() == ['38,000', '38,050', '+50']
     assert styled.data.loc[1, ['模擬進場', '模擬出場', '點數差距']].tolist() == ['38,000', '37,940', '+60']
     assert styled.data.loc[2, ['模擬進場', '模擬出場', '點數差距']].tolist() == ['38,000', '37,950', '-50']
@@ -347,11 +372,11 @@ def test_style_index_recent_trades_colors():
     def cell_css(r, col_name):
         return '; '.join(f'{k}: {v}' for k, v in styled.ctx[(r, cols.index(col_name))])
     # Red for long/profit, green for short/loss, cyan for open holding, amber for gap.
-    assert '#ff7373' in cell_css(0, '方向') and '#ff7373' in cell_css(0, '模擬出場') and '#ff7373' in cell_css(0, '點數差距') and '#ff7373' in cell_css(0, '狀態')
+    assert '#ff7373' in cell_css(0, '方向') and '#ff7373' in cell_css(0, '模擬出場') and '#ff7373' in cell_css(0, '點數差距') and '#ff7373' in cell_css(0, '實際R倍數') and '#ff7373' in cell_css(0, '狀態')
     assert '#55d6a8' in cell_css(1, '方向') and '#ff7373' in cell_css(1, '模擬出場') and '#ff7373' in cell_css(1, '點數差距') and '#ff7373' in cell_css(1, '狀態')
-    assert '#ff7373' in cell_css(2, '方向') and '#55d6a8' in cell_css(2, '模擬出場') and '#55d6a8' in cell_css(2, '點數差距') and '#55d6a8' in cell_css(2, '狀態')
+    assert '#ff7373' in cell_css(2, '方向') and '#55d6a8' in cell_css(2, '模擬出場') and '#55d6a8' in cell_css(2, '點數差距') and '#55d6a8' in cell_css(2, '實際R倍數') and '#55d6a8' in cell_css(2, '狀態')
     assert '#55d6a8' in cell_css(3, '方向') and '#dbeafe' in cell_css(3, '點數差距') and '#67e8f9' in cell_css(3, '狀態') and '#fbbf24' in cell_css(3, '缺口')
-    assert '#dbeafe' in cell_css(4, '點數差距')
+    assert '#dbeafe' in cell_css(4, '點數差距') and '#dbeafe' in cell_css(4, '實際R倍數')
     assert '#fbbf24' not in cell_css(0, '缺口')
 
 

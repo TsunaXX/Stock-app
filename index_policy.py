@@ -65,6 +65,40 @@ def _read(path, window):
             and type(settings['short_weak_ema_seconds']) is int
             and 30 <= settings['short_weak_ema_seconds'] <= 600):
         raise ValueError('invalid IG7 policy')
+    if settings['revision'] >= 8:
+        def _valid_hhmm(value):
+            if not isinstance(value, str) or len(value) != 5 or value[2] != ':':
+                return False
+            hh, mm = value[:2], value[3:]
+            return hh.isdigit() and mm.isdigit() and 0 <= int(hh) <= 23 and 0 <= int(mm) <= 59
+
+        if not (
+                type(settings['rt_15m_buffer_points']) is int and 0 <= settings['rt_15m_buffer_points'] <= 20
+                and type(settings['rt_15m_confirm_updates']) is int and 1 <= settings['rt_15m_confirm_updates'] <= 10
+                and type(settings['rt_60m_confirm_updates']) is int and 1 <= settings['rt_60m_confirm_updates'] <= 10
+                and type(settings['rt_entry_slippage_ticks']) is int and 0 <= settings['rt_entry_slippage_ticks'] <= 10
+                and .05 <= settings['rt_max_chase_r'] <= 1.0
+                and 5 <= settings['rt_15m_max_chase_points'] <= 200
+                and 5 <= settings['rt_60m_max_chase_points'] <= 300
+                and 0 <= settings['rt_15m_min_atr'] <= 200
+                and 0 <= settings['rt_15m_min_ema_slope'] <= 100
+                and type(settings['rt_15m_max_vwap_crosses']) is int and 1 <= settings['rt_15m_max_vwap_crosses'] <= 20
+                and .5 <= settings['rt_60m_wide_bar_atr'] <= 5.0
+                and type(settings['rt_15m_cooldown_bars']) is int and 0 <= settings['rt_15m_cooldown_bars'] <= 10
+                and type(settings['rt_60m_cooldown_bars']) is int and 0 <= settings['rt_60m_cooldown_bars'] <= 10
+                and all(_valid_hhmm(settings[k]) for k in (
+                    'rt_15m_day_no_new_hhmm', 'rt_15m_night_no_new_hhmm',
+                    'rt_15m_day_close_hhmm', 'rt_15m_night_close_hhmm',
+                    'rt_settlement_no_new_hhmm',
+                ))
+                and type(settings['rt_macro_blackout_minutes']) is int and 5 <= settings['rt_macro_blackout_minutes'] <= 240
+                and .5 <= settings['rt_15m_breakeven_r'] <= 3.0
+                and .2 <= settings['rt_15m_trail_r'] <= 2.0
+                and .5 <= settings['rt_60m_breakeven_r'] <= 3.0
+                and settings['rt_60m_breakeven_r'] < settings['rt_60m_step1_r'] < settings['rt_60m_step2_r'] <= 5.0
+                and 0 < settings['rt_60m_step1_lock_r'] < settings['rt_60m_step2_lock_r'] < settings['rt_60m_step2_r']
+                and .2 <= settings['rt_60m_trail_r'] <= 2.0):
+            raise ValueError('invalid IG8 policy')
     digest = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:8]
     return dict(settings, tag=f"IG{settings['revision']}-{digest}")
 
@@ -131,7 +165,7 @@ def attach(specs, snapshot, settings):
 def confirm(row, quote, ts, delta, tick):
     """Require ordered evidence only for guarded plans."""
     cfg = policy(row)
-    if not cfg:
+    if not cfg or rt_rules(row):
         return ''
     ctx = row['條件快照']
     live = quote.get('條件快照') or {}
@@ -215,7 +249,7 @@ def confirm(row, quote, ts, delta, tick):
 
 def weakness(row, ts, entered, price, sign):
     cfg = policy(row)
-    if not cfg or row.get('資料缺口') or entered is None:
+    if not cfg or rt_rules(row) or row.get('資料缺口') or entered is None:
         return ''
     age = (ts-entered).total_seconds()
     delay = cfg['failure_seconds'][KINDS.index(row['計畫類型'])]
@@ -352,3 +386,72 @@ def cover_ready(row, sign, price, text):
     return bool(prev and prev[:2] == [stream, seq - 1] and
                 0 < (datetime.fromisoformat(text) - datetime.fromisoformat(prev[2])).total_seconds()
                 <= cfg['hold_seconds'])
+
+
+def rt_rules(row):
+    """Return IG8 policy dict iff row is an IG8 real-time locked 15M or 60M plan."""
+    if not isinstance(row, dict):
+        return None
+    cfg = policy(row)
+    if (cfg and cfg.get('revision', 0) >= 8 and row.get('計畫類型') in (KINDS[1], KINDS[2])
+            and (row.get('即時鎖定') or (row.get('條件快照') or {}).get('即時鎖定'))):
+        return cfg
+    return None
+
+
+def rt_15m(row):
+    cfg = rt_rules(row)
+    return cfg if cfg and row.get('計畫類型') == KINDS[1] else None
+
+
+def rt_60m(row):
+    cfg = rt_rules(row)
+    return cfg if cfg and row.get('計畫類型') == KINDS[2] else None
+
+
+def rt_chase_limit_points(row):
+    """Max allowed adverse slippage past the integer trigger price for IG8 15M/60M."""
+    cfg = rt_rules(row)
+    if not cfg:
+        return None
+    risk = abs(float(row['進場價']) - float(row['停損價']))
+    cap = float(cfg['rt_15m_max_chase_points'] if row.get('計畫類型') == KINDS[1] else cfg['rt_60m_max_chase_points'])
+    return max(3.0, min(risk * float(cfg['rt_max_chase_r']), cap))
+
+
+def rt_floor(row, peak, risk, cost, tick):
+    """Compute IG8 profit-protection distance for 15M (swing) and 60M (stepped)."""
+    cfg = rt_rules(row)
+    if not cfg or risk <= 0:
+        return None
+    base = float(cost) + float(tick)
+    is_15m = row.get('計畫類型') == KINDS[1]
+    be_r = float(cfg['rt_15m_breakeven_r'] if is_15m else cfg['rt_60m_breakeven_r'])
+    be_thresh = be_r * risk
+    raw_fib = (row.get('條件快照') or {}).get('第一費波目標距離')
+    try:
+        fib_dist = float(raw_fib) if raw_fib is not None else None
+    except (TypeError, ValueError):
+        fib_dist = None
+    if fib_dist is not None and fib_dist > base:
+        be_thresh = min(be_thresh, fib_dist)
+    if peak < be_thresh:
+        return None
+    if is_15m:
+        trail = float(cfg['rt_15m_trail_r'])
+        if peak < 1.5 * risk:
+            return base
+        if peak < 2.0 * risk:
+            return max(base, 0.5 * risk, peak - trail * risk)
+        return max(base, 1.0 * risk, peak - trail * risk)
+    step1_r = float(cfg['rt_60m_step1_r'])
+    step1_lock = float(cfg['rt_60m_step1_lock_r'])
+    step2_r = float(cfg['rt_60m_step2_r'])
+    step2_lock = float(cfg['rt_60m_step2_lock_r'])
+    trail = float(cfg['rt_60m_trail_r'])
+    if peak < step1_r * risk:
+        return base
+    if peak < step2_r * risk:
+        return max(base, step1_lock * risk)
+    return max(base, step2_lock * risk, peak - trail * risk)
+
