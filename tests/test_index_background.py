@@ -400,3 +400,46 @@ def test_daily_refresh_only_downloads_recent_days_and_preserves_bounded_complete
     assert calls == [7] and len(result) == 180 and not result.index.has_duplicates
     assert result['Close'].iloc[0] == 100. and result['Close'].iloc[-1] == 200.
     assert result.attrs['market_temperature_reference_close'] == 190.
+
+
+@pytest.mark.parametrize('offset_seconds,expected_fresh', [
+    (1.5, True),
+    (-1.5, True),
+    (-3.0, False),
+    (31.0, False),
+])
+def test_index_operation_snapshot_allows_two_second_clock_skew(offset_seconds, expected_fresh):
+    ns, worker, session, state, seed, price, connected, market, builds, records, subscriptions = harness()
+    from datetime import datetime
+    base_now = pd.Timestamp('2027-01-01T01:03:28+08:00')
+    quote_ts = base_now - pd.Timedelta(seconds=offset_seconds)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            value = base_now.to_pydatetime()
+            return value.astimezone(tz) if tz else value.replace(tzinfo=None)
+
+    ns['datetime'] = Clock
+    ns['get_live_futures_snapshot'] = lambda api, product='TMF', stream_only=False: {
+        'price': price[0], 'change': 100., 'contract_code': 'TMFA7', 'updated': quote_ts,
+    }
+    ns['get_cached_short_wave_plan'] = lambda *a, **kw: {
+        'entry': 20000., 'stop': 19950., 'target': 20100., 'risk': 50., 'reward': 100.,
+        'rr': 2.0, 'ema_fast': 20010., 'ema_slow': 20020., 'volume_ratio': 1.0,
+        'trigger': '5分K突破', 'tracking_ready': True, 'momentum_ready': True,
+    }
+    try:
+        ns['index_operation_snapshot'](seed, .02)
+        wait_result(worker, 'index_plan', lambda r: r['rows'].get('plan'))
+        snap = ns['index_operation_snapshot']([], .02)
+        assert snap['fresh'] is expected_fresh
+        assert snap['trade_state']['can_enter'] is expected_fresh
+        if expected_fresh:
+            assert snap['trade_state'].get('permission') != '等待最新串流'
+            assert snap.get('short_wave_permission') != '等待最新串流'
+        else:
+            assert snap['trade_state'].get('permission') == '等待最新串流'
+            assert snap.get('short_wave_permission') == '等待最新串流'
+    finally:
+        worker.close()

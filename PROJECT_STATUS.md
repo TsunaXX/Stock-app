@@ -1,5 +1,17 @@
 # Stock-app 專案狀態
 
+## 2027-01-01 修復指數操作計畫時鐘偏移誤判「等待最新串流」
+
+- 基準 `main` `50af706`（PR #222 合併後）；功能分支 `fix/index-snapshot-clock-skew`。未更動任何 `inspect.getsource` 策略指紋函式、`short_wave_v4.py`、`stock_day.py`、`futures_day.py`、`model_tracking.py`、`index_policy.json` 或歷史交易資料。
+- **根因**：`monitoring.snapshot`、`fresh_strategy_stream_quote`、`operation_model_samples` 等全站串流新鮮度檢查皆統一允許 `-2 <= age <= 30` 秒（容許交易所／券商串流與雲端主機間最多 2 秒時鐘偏移），唯獨 `app.py:index_operation_snapshot` 遺漏對齊仍寫死 `0 <= age <= 30`。當 Shioaji 報價時間略快於 Streamlit Cloud 容器時鐘（`-2 <= age < 0`）時，側邊欄顯示 `🟢 行情正常` 且模型收單正常，但指數操作計畫 UI 會被翻成 `fresh=False` 並鎖在「等待最新串流」。
+- **變更內容**：
+  - `app.py`（`index_operation_snapshot`）：將 `not 0 <= age <= 30` 對齊為 `not -2 <= age <= 30`。
+  - `tests/test_index_background.py`：新增參數化回歸測試 `test_index_operation_snapshot_allows_two_second_clock_skew`（驗證 `+1.5s`、`-1.5s` 維持 `fresh=True`，`-3.0s` 與 `+31.0s` 仍轉為 `等待最新串流`）。
+- **驗證紀錄**：
+  - `python -m py_compile app.py tests/test_index_background.py` 與 `ruff check app.py tests/test_index_background.py --select=E9,F63,F7,F82`（`All checks passed!`）。
+  - `python -m pytest -q --basetemp ... tests/test_index_background.py`：**20 passed**（另 `test_index_card_refresh.py`、`test_index_ig7.py`、`test_index_ig8_rt.py` 33 項全數通過）。
+- **狀態**：待 PR CI 通過後合併至 `main` 並於線上畫面實機驗收。
+
 ## 2026-12-31 指數操作計畫介面統一、移除多週期風控卡控與週期文字配色
 
 - 基準 `main` `fd9f518`（PR #221 合併後狀態提交）。本機修改尚未提交／推送。未更動 `short_wave_v4.py`、`stock_day.py`、`futures_day.py`、`model_tracking.py`、`index_policy.json` 或歷史交易資料。

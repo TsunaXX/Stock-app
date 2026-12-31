@@ -9702,7 +9702,7 @@ def index_operation_snapshot(seed_data, seconds, *, is_visible=True):
     source = parse_strategy_data_time(live.get('updated')) if live else None
     age = (datetime.now(pytz.timezone('Asia/Taipei')).replace(tzinfo=None) - source.to_pydatetime()).total_seconds() if source is not None else None
     if snapshot.get('plan') and (pending or not model_market_open({'市場': '期貨', '交易時段': '日盤+夜盤'})
-            or not ready() or result['outside'] or result['error'] or age is None or not 0 <= age <= 30):
+            or not ready() or result['outside'] or result['error'] or age is None or not -2 <= age <= 30):
         snapshot['fresh'] = False
         snapshot['trade_state'].update(can_enter=False, permission='等待最新串流', color='#ffc107',
                                       reason='行情尚未更新；保留原點位，等待最新串流後再判斷進場。')
