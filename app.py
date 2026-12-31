@@ -5581,7 +5581,11 @@ def calculate_hourly_index_plan(data, daily_plan, *, forming=False, forming_minu
     direction = '偏多' if close.iloc[-1] >= fast > slow else '偏空' if close.iloc[-1] <= fast < slow else '盤整'
     support, resistance = daily_plan.get('support'), daily_plan.get('resistance')
     result = {'direction': direction, 'source_time': source_time if (forming and source_time is not None) else data.index[-1],
-              'ema': fast, 'support': support, 'resistance': resistance}
+              'ema': fast, 'support': support, 'resistance': resistance,
+              'atr': float(atr) if np.isfinite(atr) else None,
+              'bar_high': float(data['High'].iloc[-1]),
+              'bar_low': float(data['Low'].iloc[-1]),
+              'bar_close': float(data['Close'].iloc[-1])}
     if forming:
         result.update(forming=True, forming_minutes=int(forming_minutes or 0),
                       bar_end=bar_end if bar_end is not None else data.index[-1])
@@ -5637,28 +5641,78 @@ def calculate_forming_hourly_index_plan(api, daily_plan, *, live_price=None, liv
     return {'completed_plan': completed_plan, 'forming_plan': forming_plan}
 
 
-def render_hourly_index_plan(hourly, live_price, fresh, daily_atr, quantity, model=None):
+def render_hourly_index_plan(hourly, live_price, fresh, daily_atr, quantity, model=None, *, rt_info=None, now_tw=None):
     st.divider()
     st.markdown('#### 🕐 日線費波撐壓 × 60 分 K 趨勢')
+    _prot = globals().get('index_plan_protection_card')
+    _hdr = globals().get('render_index_rt_card_header')
+    _strip = globals().get('render_index_rt_decision_strip')
+    if rt_info and callable(_hdr):
+        _hdr(rt_info)
     if model and model.get('狀態') in ('等待進場', '模擬持倉', '監控中斷', '資料不足'):
-        st.caption(f"60 分 K 模型｜{model['方向']}｜{model['狀態']}｜進 {model['進場價']:,.0f}"
+        st.caption(f"60 分 K 模型｜{model['方向']}｜{model.get('執行階段') or model['狀態']}｜進 {model.get('預期整數觸發價', model['進場價']):,.0f}"
                    f"｜目 {model['目標價']:,.0f}｜停 {model['停損價']:,.0f}｜{model_protection_text(model)}")
-    if not hourly:
-        st.info('等待 60 分 K（含進行中 K 棒）資料就緒後顯示點位。')
-        return
 
-    def _render_cards(plan_data, caption_text):
+    locked_model_plan = None
+    if (isinstance(model, dict) and model.get('方向') in ('偏多', '偏空')
+            and all(model.get(k) is not None for k in ('進場價', '停損價', '目標價'))
+            and (model.get('狀態') in ('等待進場', '模擬持倉', '監控中斷', '資料不足') or model.get('即時鎖定'))):
+        locked_model_plan = {
+            'direction': model['方向'],
+            'entry': model.get('預期整數觸發價', model['進場價']),
+            'stop': model['停損價'],
+            'target': model['目標價'],
+            'trigger_mode': model.get('觸發方式', '即時突破'),
+            'forming': False,
+        }
+
+    def _render_cards(plan_data, caption_text, *, card_model=None, show_rt_strip=False):
         p_dir = plan_data['direction']
         p_color = {'偏多': '#ff4b4b', '偏空': '#00c853'}.get(p_dir, '#ffc107')
-        risk, reward = abs(plan_data['entry'] - plan_data['stop']), abs(plan_data['target'] - plan_data['entry'])
+        entry_v = float(plan_data['entry'])
+        stop_v = float(plan_data['stop'])
+        target_v = float(plan_data['target'])
+        risk, reward = abs(entry_v - stop_v), abs(target_v - entry_v)
+        if plan_data.get('trigger_mode') == '回測限價':
+            entry_label = '回測限價（MIT）'
+        elif (rt_info or (card_model and card_model.get('即時鎖定'))) and not plan_data.get('forming'):
+            entry_label = '確切觸發價（MIT）'
+        else:
+            entry_label = '觀察進場'
         render_index_plan_metric_cards([
-            {'label': label, 'label_color': p_color, 'value': f"{plan_data[key]:,.0f}", 'color': p_color}
-            for key, label in (('entry', '觀察進場'), ('stop', '失效／停損'), ('target', '第一目標'))
+            {'label': label, 'label_color': p_color, 'value': f"{val:,.0f}", 'color': p_color}
+            for val, label in ((entry_v, entry_label), (stop_v, '失效／停損'), (target_v, '第一目標'))
         ] + [{'label': '預估風報比', 'label_color': '#40c4ff',
-              'value': f"1 : {_format_compact_number(reward / risk, 2)}", 'color': '#40c4ff'}])
-        render_index_plan_risk_cards(risk, reward, daily_atr, quantity, '60 分 K 風險點數', '60 分 K 盈利點數')
-        hit = fresh and (live_price >= plan_data['entry'] if p_dir == '偏多' else live_price <= plan_data['entry'])
-        st.caption(('已觸及觀察價' if hit else '等待觸及觀察價' if fresh else '等待最新串流') + caption_text)
+              'value': f"1 : {_format_compact_number(reward / risk, 2)}" if risk > 0 else '—', 'color': '#40c4ff'}])
+        prot_card = _prot(card_model) if callable(_prot) else None
+        if prot_card is not None:
+            render_index_plan_risk_cards(risk, reward, daily_atr, quantity, '60 分 K 風險點數', '60 分 K 盈利點數', prot_card)
+        else:
+            render_index_plan_risk_cards(risk, reward, daily_atr, quantity, '60 分 K 風險點數', '60 分 K 盈利點數')
+        if show_rt_strip and rt_info and callable(_strip):
+            _strip(rt_info)
+        if card_model and card_model.get('狀態') == '已平倉':
+            status_prefix = f"已平倉（{card_model.get('出場原因', '已結案')}）"
+        elif card_model and card_model.get('狀態') == '訊號失效':
+            status_prefix = f"訊號失效（{card_model.get('失效原因') or card_model.get('訊號失效原因') or '訊號失效'}）"
+        elif card_model and card_model.get('模擬進場價') is not None:
+            status_prefix = f"已鎖定進場（模擬進場 {card_model['模擬進場價']:,.0f}）"
+        else:
+            hit = fresh and live_price is not None and (live_price >= entry_v if p_dir == '偏多' else live_price <= entry_v)
+            status_prefix = '已觸及確切觸發價' if hit else ('等待觸價' if fresh else '等待最新串流')
+        st.caption(status_prefix + caption_text)
+
+    if not hourly:
+        if locked_model_plan is not None:
+            _render_cards(
+                locked_model_plan,
+                '｜沿用已鎖定 60 分 K 追蹤計畫（與最近五筆模型交易同步）。',
+                card_model=model,
+                show_rt_strip=True,
+            )
+            return
+        st.info('等待 60 分 K（含進行中 K 棒）資料就緒後顯示點位。')
+        return
 
     direction = hourly['direction']
     color = {'偏多': '#ff4b4b', '偏空': '#00c853'}.get(direction, '#ffc107')
@@ -5680,6 +5734,20 @@ def render_hourly_index_plan(hourly, live_price, fresh, daily_atr, quantity, mod
     st.caption(f"日線費波支撐 {_format_compact_number(hourly.get('support'), 0)}"
                f"｜壓力 {_format_compact_number(hourly.get('resistance'), 0)}")
     preview = None if is_forming else hourly.get('forming_preview')
+    if locked_model_plan is not None:
+        _render_cards(
+            locked_model_plan,
+            '｜沿用已鎖定 60 分 K 基準（盤中不重算，與最近五筆模型交易同步）。',
+            card_model=model,
+            show_rt_strip=True,
+        )
+        if preview:
+            p_mins = int(preview.get('forming_minutes') or 0)
+            line = f"進行中 60 分 K（已形成 {p_mins} 分）：{preview['direction']}｜EMA5 {preview['ema']:,.0f}"
+            if 'entry' in preview:
+                line += f"｜先行觀察 進 {preview['entry']:,.0f}／停 {preview['stop']:,.0f}／目 {preview['target']:,.0f}"
+            st.caption(line)
+        return
     if 'entry' not in hourly:
         st.info(hourly.get('wait_reason', '均線方向未一致，先觀察。'))
         if preview and 'entry' in preview:
@@ -5697,12 +5765,14 @@ def render_hourly_index_plan(hourly, live_price, fresh, daily_atr, quantity, mod
                 preview,
                 '｜盤中先行判讀（尚未收滿 60 分 K，依目前已形成高低點與完成 60 分 ATR 試算；60 分 K 模型待完整收 K 後追蹤）。',
             )
+        elif rt_info and callable(_strip):
+            _strip(rt_info)
         return
     caption_suffix = (
         '｜盤中先行判讀（尚未收滿 60 分 K，依目前已形成高低點與完成 60 分 ATR 試算；60 分 K 模型待完整收 K 後追蹤）。'
-        if is_forming else '｜綜合日線費波撐壓、最近完成 60 分 K 高低點及 ATR。'
+        if is_forming else '｜綜合日線費波撐壓、最近完成 60 分 K 高低點及 ATR（1 小時窗口）。'
     )
-    _render_cards(hourly, caption_suffix)
+    _render_cards(hourly, caption_suffix, card_model=model, show_rt_strip=not is_forming)
     if preview:
         p_mins = int(preview.get('forming_minutes') or 0)
         line = f"進行中 60 分 K（已形成 {p_mins} 分）：{preview['direction']}｜EMA5 {preview['ema']:,.0f}"
@@ -5720,6 +5790,10 @@ def get_futures_intraday_state(api, direction, logged_in=None, product='TXF'):
         'vwap': None, 'opening_high': None, 'opening_low': None, 'latest': None,
         'ema_fast': None, 'ema_slow': None, 'trend_direction': None,
         'last_high': None, 'last_low': None,
+        'prev_completed_15m_end': None, 'prev_completed_15m_open': None,
+        'prev_completed_15m_high': None, 'prev_completed_15m_low': None,
+        'prev_completed_15m_close': None, 'atr15': None, 'ema15_slope': None,
+        'vwap_crosses': 0, 'current_15m_end': None,
     }
     if api is None or not (st.session_state.get('sj_logged_in', False) if logged_in is None else logged_in):
         return empty_state
@@ -5770,8 +5844,26 @@ def get_futures_intraday_state(api, direction, logged_in=None, product='TXF'):
         bullish_break = latest > vwap and latest > opening_high and is_up_bar
         bearish_break = latest < vwap and latest < opening_low and is_down_bar
         close15 = session['Close'].astype(float)
-        ema15_fast = float(close15.ewm(span=5, adjust=False).mean().iloc[-1])
+        ema_series = close15.ewm(span=5, adjust=False).mean()
+        ema15_fast = float(ema_series.iloc[-1])
+        ema15_slope = float(ema_series.iloc[-1] - ema_series.iloc[-2]) if len(ema_series) >= 2 else 0.0
         ema15_slow = float(close15.ewm(span=10, adjust=False).mean().iloc[-1])
+        atr_src = intraday.tail(20)
+        prev_close_atr = atr_src['Close'].shift(1)
+        tr = pd.concat([
+            atr_src['High'] - atr_src['Low'],
+            (atr_src['High'] - prev_close_atr).abs(),
+            (atr_src['Low'] - prev_close_atr).abs(),
+        ], axis=1).max(axis=1)
+        atr15_val = tr.tail(14).mean()
+        atr15 = float(atr15_val) if pd.notna(atr15_val) and np.isfinite(atr15_val) else None
+        cum_vol = volume.cumsum()
+        running_vwap = np.where(cum_vol > 0, (typical_price * volume).cumsum() / cum_vol, close15.expanding().mean())
+        signs = np.sign((close15 - running_vwap).tail(6))
+        nonzero = [int(s) for s in signs if pd.notna(s) and s != 0]
+        vwap_crosses = sum(1 for a, b in zip(nonzero, nonzero[1:]) if a != b)
+        import index_rt
+        _, b15_end = index_rt.current_bar_bounds(now_tw, '15M')
         if ema15_fast > ema15_slow and (latest >= ema15_fast or latest > vwap):
             trend_direction = '偏多'
         elif ema15_fast < ema15_slow and (latest <= ema15_fast or latest < vwap):
@@ -5795,6 +5887,15 @@ def get_futures_intraday_state(api, direction, logged_in=None, product='TXF'):
             'vwap': vwap, 'opening_high': opening_high, 'opening_low': opening_low, 'latest': latest,
             'ema_fast': ema15_fast, 'ema_slow': ema15_slow, 'trend_direction': trend_direction,
             'last_high': float(last['High']), 'last_low': float(last['Low']),
+            'prev_completed_15m_end': session.index[-1].isoformat(),
+            'prev_completed_15m_open': float(last['Open']),
+            'prev_completed_15m_high': float(last['High']),
+            'prev_completed_15m_low': float(last['Low']),
+            'prev_completed_15m_close': float(last['Close']),
+            'atr15': atr15,
+            'ema15_slope': ema15_slope,
+            'vwap_crosses': vwap_crosses,
+            'current_15m_end': b15_end.isoformat() if b15_end is not None else None,
         }
     except Exception:
         return empty_state
@@ -6087,7 +6188,7 @@ def index_plan_protection_card(row):
     if row:
         state = row.get('狀態')
         if state == '已平倉':
-            status = '保利出場' if row.get('出場原因') == '保利' else '已平倉'
+            status = '保利出場' if row.get('出場原因') in ('保利', '移動保利') else '已平倉'
         elif state == '訊號失效':
             status = '計畫失效'
         elif row.get('等待微台成交') and state == '模擬持倉':
@@ -9096,6 +9197,107 @@ def index_timeframe_specs(snapshot, quantity, profile, costs, version):
     specs = index_operation_model_specs(snapshot, quantity, profile, costs, version)
     hour = snapshot.get('hourly') or {}
     live = snapshot.get('live_snapshot') or {}
+    cfg = snapshot.get('index_policy') or {}
+    if cfg.get('revision', 0) >= 8:
+        import index_rt
+        now_tw = index_rt.parse_tw_time(live.get('updated')) or datetime.now(pytz.timezone('Asia/Taipei'))
+        baselines = snapshot.get('_rt_baselines')
+        if not isinstance(baselines, dict):
+            baselines = {}
+        existing_15m = next((s for s in specs if s.get('計畫類型') == '日線／15分K'), None)
+        b15_start, _b15_end = index_rt.current_bar_bounds(now_tw, '15M')
+        if b15_start is not None and snapshot.get('plan') and live:
+            bkey = f"15M|{live.get('contract_code', '')}|{b15_start.isoformat()}"
+            locked = baselines.get(bkey)
+            if locked is None:
+                locked = index_rt.build_15m_locked_baseline(
+                    snapshot.get('plan'), snapshot.get('trade_state'), snapshot.get('intraday_state'), now_tw, cfg,
+                )
+                if locked is not None:
+                    baselines[bkey] = locked
+                    while len(baselines) > 16:
+                        baselines.pop(next(iter(baselines)), None)
+            if existing_15m is not None:
+                specs = [s for s in specs if s.get('計畫類型') != '日線／15分K']
+            if locked is not None:
+                spec15 = operation_model_spec(
+                    '指數操作計畫', '日線／15分K', live, locked['direction'],
+                    float(locked['expected_trigger']), float(locked['stop']), float(locked['target']),
+                    True, quantity, profile,
+                    {'VWAP': (snapshot.get('intraday_state') or {}).get('vwap'),
+                     'ATR': (snapshot.get('plan') or {}).get('atr'),
+                     '觸發方式': locked['trigger_mode']},
+                    (snapshot.get('plan') or {}).get('trigger') or '15分K開K整數基準鎖定',
+                    cost_settings=costs, version=version + '-M15',
+                )
+                if spec15 and not entry_economics(spec15, spec15['進場價'])['未建立原因']:
+                    spec15['條件快照'] = {
+                        **dict(spec15.get('條件快照') or {}),
+                        '即時鎖定': True,
+                        '費波價位清單': locked['fib_levels'],
+                        '第一費波目標距離': locked['first_fib_distance'],
+                    }
+                    spec15.update({
+                        '即時鎖定': True,
+                        '週期': '15M',
+                        '觸發方式': locked['trigger_mode'],
+                        '預期整數觸發價': int(locked['expected_trigger']),
+                        '原始停損點數': int(locked['risk_points']),
+                        '基準K棒時間': locked['bar_start'],
+                        '窗口到期時間': locked['bar_end'],
+                        '到期時間': locked['bar_end'],
+                        '重擬有效期': True,
+                        '盤別': index_rt.session_label(now_tw),
+                        '執行階段': '等待觸價',
+                        '費波價位清單': locked['fib_levels'],
+                        '第一費波目標距離': locked['first_fib_distance'],
+                    })
+                    specs.append(spec15)
+        if (snapshot.get('fresh') and snapshot.get('plan') and hour.get('entry')
+                and not hour.get('forming')
+                and str(live.get('contract_code', '')).startswith('TMF')):
+            baseline60 = index_rt.build_60m_locked_baseline(hour, snapshot['plan'], now_tw, cfg)
+            if baseline60 is not None:
+                bkey60 = f"60M|{live.get('contract_code', '')}|{baseline60['bar_start']}"
+                locked60 = baselines.get(bkey60)
+                if locked60 is None:
+                    locked60 = baseline60
+                    baselines[bkey60] = locked60
+                    while len(baselines) > 16:
+                        baselines.pop(next(iter(baselines)), None)
+                spec60 = operation_model_spec(
+                    '指數操作計畫', '日線／60分K', live, locked60['direction'],
+                    float(locked60['expected_trigger']), float(locked60['stop']), float(locked60['target']),
+                    True, quantity, profile,
+                    {'EMA5': float(hour['ema']), '完成K': locked60['bar_start'],
+                     '觸發方式': locked60['trigger_mode']},
+                    '日線費波撐壓與完成 60 分 K 即時鎖定（1 小時窗口）',
+                    cost_settings=costs, version=version + '-H1',
+                )
+                if spec60 and not entry_economics(spec60, spec60['進場價'])['未建立原因']:
+                    spec60['條件快照'] = {
+                        **dict(spec60.get('條件快照') or {}),
+                        '即時鎖定': True,
+                        '費波價位清單': locked60['fib_levels'],
+                        '第一費波目標距離': locked60['first_fib_distance'],
+                    }
+                    spec60.update({
+                        '即時鎖定': True,
+                        '週期': '60M',
+                        '觸發方式': locked60['trigger_mode'],
+                        '預期整數觸發價': int(locked60['expected_trigger']),
+                        '原始停損點數': int(locked60['risk_points']),
+                        '基準K棒時間': locked60['bar_start'],
+                        '窗口到期時間': locked60['bar_end'],
+                        '到期時間': locked60['bar_end'],
+                        '重擬有效期': True,
+                        '盤別': index_rt.session_label(now_tw),
+                        '執行階段': '等待觸價',
+                        '費波價位清單': locked60['fib_levels'],
+                        '第一費波目標距離': locked60['first_fib_distance'],
+                    })
+                    specs.append(spec60)
+        return specs
     if (not snapshot.get('fresh') or not snapshot.get('plan') or not hour.get('entry')
             or hour.get('forming')
             or not str(live.get('contract_code', '')).startswith('TMF')):
@@ -9326,9 +9528,22 @@ def index_operation_snapshot(seed_data, seconds, *, is_visible=True):
     costs, version = load_model_tracking_costs(), get_operation_model_version('指數操作計畫')
     tracker = get_model_tracker(get_app_secret('gsheet_api_url') or '')
     st.session_state['_monitor_tracker'] = tracker
+    rt_prefs_getter = globals().get('get_index_rt_settings')
+    rt_prefs = rt_prefs_getter() if callable(rt_prefs_getter) else {}
+    settlement_date = None
+    settle_fn = globals().get('get_near_month_futures_settlement')
+    if callable(settle_fn):
+        try:
+            raw_settle = settle_fn()
+            settlement_date = raw_settle.isoformat() if hasattr(raw_settle, 'isoformat') else raw_settle
+        except Exception:
+            settlement_date = None
+    macro_fn = globals().get('_collect_cached_macro_events')
+    macro_events = macro_fn() if callable(macro_fn) else []
+    rt_baselines = st.session_state.setdefault('_index_rt_baselines', {})
     worker = get_intraday_background()
     signature = data_version([id(api), seconds, profile, quantity, costs, version, tracker is not None,
-                              st.session_state.get('_index_refresh_generation', 0), recording.is_set()])
+                              st.session_state.get('_index_refresh_generation', 0), recording.is_set(), rt_prefs])
     scope = f'index_{id(worker)}_{id(api)}'
     visible = st.session_state.setdefault('_index_plan_visible', threading.Event())
     if is_visible:
@@ -9388,6 +9603,10 @@ def index_operation_snapshot(seed_data, seconds, *, is_visible=True):
                                         short_context={**previous, 'fresh': False})
             raise RuntimeError('index history refresh failed')
         snapshot = calculate_operation_snapshot(seed_data, api, profile, state, background=True)
+        snapshot['rt_prefs'] = dict(rt_prefs)
+        snapshot['settlement_date'] = settlement_date
+        snapshot['macro_events'] = list(macro_events)
+        snapshot['_rt_baselines'] = rt_baselines
         state['initialized'] = bool(snapshot.get('plan'))
         if not snapshot.get('plan'):
             if tracker is not None and recording.is_set():
@@ -9540,6 +9759,192 @@ def persist_alert_sound_enabled(enabled):
         logger.warning('提醒音效設定寫入本機設定檔失敗：%s', type(exc).__name__)
     return persist_shared_display_setting(
         'alert_settings', {'sound_enabled': enabled}, updated_keys=['sound_enabled'],
+    )
+
+
+def get_index_rt_settings():
+    """Return persisted IG8 multi-timeframe risk and overnight preferences."""
+    import index_rt
+    state = getattr(st, 'session_state', None)
+    if state is not None and '_index_rt_settings' in state:
+        return index_rt.normalize_rt_prefs(state['_index_rt_settings'])
+    getter = globals().get('get_stock_display_settings')
+    if callable(getter):
+        saved = (getter() or {}).get('index_rt_settings', {}).get('values')
+        if isinstance(saved, dict) and saved:
+            return index_rt.normalize_rt_prefs(saved)
+    cfg_loader = globals().get('load_config')
+    if callable(cfg_loader):
+        config = cfg_loader()
+        if isinstance(config, dict) and isinstance(config.get('index_rt_settings'), dict):
+            return index_rt.normalize_rt_prefs(config['index_rt_settings'])
+    return index_rt.normalize_rt_prefs({})
+
+
+def persist_index_rt_settings(values):
+    """Persist IG8 multi-timeframe risk and overnight settings locally and queue cloud sync."""
+    import index_rt
+    normalized = index_rt.normalize_rt_prefs(values)
+    state = getattr(st, 'session_state', None)
+    if state is not None:
+        state['_index_rt_settings'] = normalized
+    try:
+        with _RUNTIME_FILE_LOCK:
+            saved = load_config()
+            saved['index_rt_settings'] = normalized
+            _write_json_atomic(CONFIG_FILE, saved)
+    except (OSError, TypeError, ValueError) as exc:
+        logger.warning('多週期風控設定寫入本機設定檔失敗：%s', type(exc).__name__)
+    return persist_shared_display_setting(
+        'index_rt_settings', normalized, updated_keys=list(normalized.keys()),
+    )
+
+
+def _collect_cached_macro_events(now_tw=None):
+    """Non-blocking read of CPI/非農/FOMC events from completed calendar preload tasks only."""
+    import index_rt
+    reg_getter = globals().get('get_calendar_preload_registry')
+    if not callable(reg_getter):
+        return []
+    try:
+        registry = reg_getter()
+    except Exception:
+        return []
+    if not isinstance(registry, dict):
+        return []
+    events = []
+    seen = set()
+    lock = registry.get('lock')
+    tasks = registry.get('tasks') or {}
+    if lock is not None:
+        with lock:
+            completed = [t.get('result') for t in tasks.values() if t.get('event') and t['event'].is_set() and isinstance(t.get('result'), dict)]
+    else:
+        completed = [t.get('result') for t in tasks.values() if t.get('event') and t['event'].is_set() and isinstance(t.get('result'), dict)]
+    for bundle in completed:
+        for bucket in ('base', 'selected'):
+            source_map = bundle.get(bucket) or {}
+            if not isinstance(source_map, dict):
+                continue
+            for items in source_map.values():
+                for ev in (items or ()):
+                    if not isinstance(ev, dict):
+                        continue
+                    title = str(ev.get('title') or '').strip()
+                    if not title:
+                        continue
+                    if not any(kw in title.upper() if kw.isascii() else kw in title for kw in index_rt.MACRO_EVENT_KEYWORDS):
+                        continue
+                    ev_key = (str(ev.get('date') or ''), str(ev.get('time') or ''), title)
+                    if ev_key in seen:
+                        continue
+                    seen.add(ev_key)
+                    events.append({'date': ev.get('date'), 'time': ev.get('time'), 'title': title})
+    return events
+
+
+def render_index_rt_card_header(rt_info):
+    """Render monotonic stage pill, trigger mode badge, session/event corner tags, and explicit reason banner."""
+    if not isinstance(rt_info, dict):
+        return
+    stage_info = rt_info.get('stage') or {}
+    stage_text = str(stage_info.get('stage') or '等待觸價')
+    stage_color = str(stage_info.get('color') or '#67e8f9')
+    stage_reason = str(stage_info.get('reason') or rt_info.get('filter_reason') or '').strip()
+    if stage_reason == '尚未確認成交':
+        stage_reason = ''
+    trigger_mode = str(rt_info.get('trigger_mode') or '即時突破')
+    session_risk = rt_info.get('session_risk') or {}
+    risk_tags = list(session_risk.get('risk_tags') or ())
+    conflict = rt_info.get('conflict') or {}
+    retention_note = str(session_risk.get('retention_note') or '').strip()
+
+    tags_html = ''.join(
+        f"<span class='index-rt-tag' style='color:{'#fbbf24' if t in ('結算日','重大數據禁開','建議減碼','留倉風險') else '#cbd5e1'};"
+        f"border-color:{'#fbbf24' if t in ('結算日','重大數據禁開','建議減碼','留倉風險') else '#334155'}'>{html.escape(str(t))}</span>"
+        for t in risk_tags
+    )
+    conflict_html = (
+        f"<span class='index-rt-tag' style='color:#fbbf24;border-color:#fbbf24;background:rgba(251,191,36,.12)'>"
+        f"⚠️ {html.escape(str(conflict.get('warning') or '逆大週期警示'))}</span>"
+        if conflict.get('conflict') else ''
+    )
+    reason_html = (
+        f"<div class='index-rt-reason'>原因：{html.escape(stage_reason)}</div>"
+        if stage_reason else ''
+    )
+    retention_html = (
+        f"<div class='index-rt-retention'>⚠️ {html.escape(retention_note)}</div>"
+        if retention_note else ''
+    )
+    st.markdown(
+        "<style>"
+        ".index-rt-header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.4rem;margin:.25rem 0 .35rem}"
+        ".index-rt-left,.index-rt-tags{display:flex;flex-wrap:wrap;align-items:center;gap:.35rem}"
+        ".index-rt-pill{font-size:.8rem;font-weight:700;padding:2px 9px;border-radius:999px;border:1px solid currentColor;background:rgba(15,23,42,.75)}"
+        ".index-rt-mode{font-size:.76rem;color:#93c5fd;border:1px solid #1d4ed8;padding:1px 7px;border-radius:4px;background:rgba(30,58,138,.25)}"
+        ".index-rt-tag{font-size:.74rem;padding:1px 6px;border-radius:4px;border:1px solid #334155;background:#0f172a}"
+        ".index-rt-reason{font-size:.8rem;color:#fde68a;margin:.15rem 0 .3rem;padding:4px 9px;border-left:3px solid #fbbf24;background:rgba(251,191,36,.08);border-radius:0 4px 4px 0}"
+        ".index-rt-retention{font-size:.78rem;color:#fcd34d;margin:.1rem 0 .3rem}"
+        "</style>"
+        f"<div class='index-rt-header'>"
+        f"<div class='index-rt-left'>"
+        f"<span class='index-rt-pill' style='color:{stage_color}'>{html.escape(stage_text)}</span>"
+        f"<span class='index-rt-mode'>{html.escape(trigger_mode)}</span>"
+        f"{conflict_html}"
+        f"</div>"
+        f"<div class='index-rt-tags'>{tags_html}</div>"
+        f"</div>"
+        f"{reason_html}{retention_html}",
+        unsafe_allow_html=True,
+    )
+
+
+def render_index_rt_decision_strip(rt_info):
+    """Render shared 5-metric decision strip for 15M/60M IG8 cards with mobile 2-col layout."""
+    if not isinstance(rt_info, dict):
+        return
+    import index_rt
+    tf = str(rt_info.get('timeframe') or '15M')
+    stop_pts = _safe_number(rt_info.get('stop_points'))
+    rr_ratio = _safe_number(rt_info.get('rr_ratio'))
+    lots = rt_info.get('lots') or {}
+    now_tw = rt_info.get('now_tw')
+    bar_cd = index_rt.format_countdown(index_rt.bar_countdown_seconds(now_tw, rt_info.get('bar_end')))
+    win_cd = index_rt.format_countdown(index_rt.bar_countdown_seconds(now_tw, rt_info.get('window_end')))
+    win_detail = '60M 1小時窗口' if tf == '60M' else '當根 15M 有效'
+    suggested = lots.get('suggested_lots')
+    remaining = lots.get('remaining_cap')
+    cap = lots.get('total_max_lots')
+    lot_val = f"{int(suggested)} 口" if suggested is not None else '—'
+    lot_detail = f"剩餘 {int(remaining)}/{int(cap)} 口" if (remaining is not None and cap is not None) else ''
+    items = [
+        ('預估停損點數', f"{stop_pts:,.0f} 點" if stop_pts is not None else '—', '#ffc107', ''),
+        ('預估盈虧比', f"1 : {rr_ratio:.2f}" if rr_ratio is not None else '—', '#40c4ff', ''),
+        ('動態建議口數', lot_val, '#67e8f9' if (suggested or 0) > 0 else '#fbbf24', lot_detail),
+        ('K棒收盤倒數', bar_cd, '#e2e8f0', f'{tf} 當前K棒'),
+        ('訊號有效剩餘時間', win_cd, '#fbbf24' if tf == '60M' else '#93c5fd', win_detail),
+    ]
+    cards_html = ''.join(
+        "<div class='index-rt-cell'>"
+        f"<div class='index-rt-cell-label'>{html.escape(label)}</div>"
+        f"<div class='index-rt-cell-value' style='color:{color}'>{html.escape(val)}</div>"
+        + (f"<div class='index-rt-cell-detail'>{html.escape(detail)}</div>" if detail else '')
+        + "</div>"
+        for label, val, color, detail in items
+    )
+    st.markdown(
+        "<style>"
+        ".index-rt-decision-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:.55rem;margin:.3rem 0 .6rem}"
+        ".index-rt-cell{background:#121821;border:1px solid #263140;border-radius:7px;padding:.48rem .6rem;min-width:0}"
+        ".index-rt-cell-label{font-size:.73rem;color:#94a3b8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"
+        ".index-rt-cell-value{font-size:1.05rem;font-weight:700;margin-top:2px}"
+        ".index-rt-cell-detail{font-size:.71rem;color:#cbd5e1;margin-top:1px}"
+        "@media(max-width:700px){.index-rt-decision-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:.42rem}.index-rt-cell{padding:.42rem .5rem}.index-rt-cell-value{font-size:.96rem}}"
+        "@media(max-width:340px){.index-rt-decision-grid{grid-template-columns:1fr}}"
+        "</style>"
+        f"<div class='index-rt-decision-grid'>{cards_html}</div>",
+        unsafe_allow_html=True,
     )
 
 
@@ -9704,7 +10109,7 @@ def render_short_wave_status(summary, snapshot, current):
 
 
 def resolve_main_index_plan_display(plan, trade_state, main_model, position_recommendation, position_color, confirmation_text):
-    """Keep the 15m section header, trigger text, cards, and status note aligned when a held model exists."""
+    """Keep the 15m section header, trigger text, cards, and status note aligned when a held or RT-locked model exists."""
     live_direction = trade_state.get('execution_direction') or plan.get('direction')
     live_entry, live_stop, live_target = (
         _safe_number(trade_state.get('entry_level')),
@@ -9712,16 +10117,27 @@ def resolve_main_index_plan_display(plan, trade_state, main_model, position_reco
         _safe_number(trade_state.get('target')),
     )
     execution_direction = live_direction
-    if main_model and main_model.get('狀態') in ('等待進場', '模擬持倉', '監控中斷', '資料不足'):
+    is_rt_locked = bool(main_model and main_model.get('即時鎖定'))
+    if is_rt_locked and main_model.get('狀態') in ('等待進場', '模擬持倉', '監控中斷', '資料不足', '已平倉', '訊號失效'):
+        recorded_direction = main_model.get('方向')
+        entry = _safe_number(main_model.get('預期整數觸發價', main_model.get('進場價')))
+        stop = _safe_number(main_model.get('停損價'))
+        target = _safe_number(main_model.get('目標價'))
+    elif main_model and main_model.get('狀態') in ('等待進場', '模擬持倉', '監控中斷', '資料不足'):
         recorded_direction = main_model.get('方向')
         entry, stop, target = (_safe_number(main_model.get(key)) for key in ('進場價', '停損價', '目標價'))
     else:
         recorded_direction = entry = stop = target = None
-    using_recorded = (
-        None not in (entry, stop, target) and recorded_direction in ('偏多', '偏空')
-        and (main_model.get('模擬進場價') is not None or recorded_direction == execution_direction)
-    )
-    held_main = bool(using_recorded and main_model.get('模擬進場價') is not None)
+    if is_rt_locked:
+        using_recorded = None not in (entry, stop, target) and recorded_direction in ('偏多', '偏空')
+        held_main = bool(using_recorded and main_model.get('模擬進場價') is not None
+                         and main_model.get('狀態') not in ('已平倉', '訊號失效'))
+    else:
+        using_recorded = (
+            None not in (entry, stop, target) and recorded_direction in ('偏多', '偏空')
+            and (main_model.get('模擬進場價') is not None or recorded_direction == execution_direction)
+        )
+        held_main = bool(using_recorded and main_model.get('模擬進場價') is not None)
     display_state = dict(trade_state)
     header_text, header_color = position_recommendation, position_color
     trigger_text = plan['trigger']
@@ -9757,6 +10173,34 @@ def resolve_main_index_plan_display(plan, trade_state, main_model, position_reco
         else:
             status_kind = 'info'
             status_text = f'15 分 K：{confirmation_text} 原{execution_direction}部位模擬持倉中，依原停損與移動保利規則追蹤。'
+    elif is_rt_locked and using_recorded:
+        rt_state_name = main_model.get('狀態')
+        if rt_state_name == '已平倉':
+            fill_px = _safe_number(main_model.get('模擬進場價'))
+            exit_px = _safe_number(main_model.get('模擬出場價'))
+            exit_reason = main_model.get('出場原因', '已結案')
+            fill_txt = f'{int(round(fill_px)):,d}' if fill_px is not None else '—'
+            exit_txt = f'{int(round(exit_px)):,d}' if exit_px is not None else '—'
+            header_text = '同 K 棒已平倉｜冷卻鎖定中'
+            header_color = '#fbbf24'
+            trigger_text = f'本根 15 分 K 已進場 {fill_txt} 並以 {exit_txt} 平倉（{exit_reason}）；當根 K 棒結束前鎖定，禁止翻單或二次進場。'
+            status_kind = 'info'
+            status_text = f'本根 15 分 K 已平倉（{exit_reason}），當根 K 棒結束前鎖定，禁止翻單或二次進場。'
+        elif rt_state_name == '訊號失效':
+            fail_r = main_model.get('失效原因') or main_model.get('訊號失效原因') or '訊號失效'
+            header_text = '訊號失效｜同 K 棒鎖定'
+            header_color = '#fbbf24'
+            trigger_text = f'本根 15 分 K 訊號已失效（{fail_r}），等待冷卻或下根 K 棒重新評估。'
+            status_kind = 'warning'
+            status_text = trigger_text
+        elif rt_state_name in ('等待進場', '監控中斷', '資料不足'):
+            action_txt = '做多' if execution_direction == '偏多' else '做空'
+            header_text = f'鎖定{action_txt}基準｜等待觸價'
+            header_color = '#ff4b4b' if execution_direction == '偏多' else '#00c853'
+            trigger_text = (
+                f'本根 15 分 K 已鎖定{execution_direction}整數基準：確切觸發價（MIT）'
+                f'{int(round(entry)):,d}、停損 {int(round(stop)):,d}、目標 {int(round(target)):,d}，盤中不重算基準。'
+            )
     return {
         'execution_direction': execution_direction,
         'trade_state': display_state,
@@ -9790,6 +10234,8 @@ def render_index_entry_alert(snapshot, protection):
         levels = row if row.get('狀態') == '等待進場' and row.get('方向') == direction else spec
         sign = 1 if direction == '偏多' else -1
         if row.get('狀態') == '訊號失效' and (spec.get('條件快照') or {}).get('指數規則'):
+            continue
+        if row.get('即時鎖定') and row.get('狀態') == '等待進場' and row.get('最後進場等待原因'):
             continue
         ctx = spec.get('條件快照') or {}
         guarded = ctx.get('逆勢') or row.get('逆勢確認')
@@ -9847,7 +10293,7 @@ def render_index_entry_alert(snapshot, protection):
 
 def style_index_recent_trades(rows):
     """Build and color-code the 最近五筆模型交易 table (red up/profit, green down/loss)."""
-    type_names = {'短波5分K': '5分K', '日線／15分K': '15分K', '日線／60分K': '60分K'}
+    type_names = {'短波5分K': '5M', '日線／15分K': '15M', '日線／60分K': '60M'}
     up_red = 'color: #ff7373; font-weight: 600'
     down_green = 'color: #55d6a8; font-weight: 600'
     warn_amber = 'color: #fbbf24; font-weight: 600'
@@ -9868,6 +10314,7 @@ def style_index_recent_trades(rows):
             pnl_sign = 1 if diff > 0 else (-1 if diff < 0 else 0)
         else:
             pnl_sign = None
+        exit_reason = str(row.get('出場原因') or '—')
         status_text = str(row.get('出場原因') or row.get('狀態') or '')
         has_gap = bool(row.get('資料缺口'))
         entry_text = _format_compact_number(entry_p, 2) if entry_p is not None else '—'
@@ -9884,13 +10331,24 @@ def style_index_recent_trades(rows):
         else:
             points_diff_text = '—'
             diff_style = neutral
+        r_val = _safe_number(row.get('實際R倍數') if row.get('實際R倍數') is not None else row.get('結果(R)'))
+        if r_val is not None:
+            r_text = f'{r_val:+.2f}R' if abs(r_val) >= 1e-9 else '0.00R'
+            r_style = up_red if r_val > 1e-9 else (down_green if r_val < -1e-9 else neutral)
+        else:
+            r_text = '—'
+            r_style = neutral
+        tf_val = str(row.get('週期') or '').strip().upper()
+        if tf_val not in ('5M', '15M', '60M'):
+            tf_val = type_names.get(row.get('計畫類型'), str(row.get('計畫類型') or ''))
         records.append({
-            '類型': type_names.get(row.get('計畫類型'), row.get('計畫類型')),
+            '週期': tf_val,
             '計畫': (row.get('原始計畫ID') or '')[:10], '方向': row['方向'],
             '進場時間': _model_time_text(row.get('進場時間')),
             '出場時間': (_model_time_text(row.get('結案時間')) or '—') if row.get('模擬出場價') is not None else '—',
             '模擬進場': entry_text,
-            '模擬出場': exit_text, '點數差距': points_diff_text, '狀態': status_text,
+            '模擬出場': exit_text, '點數差距': points_diff_text, '實際R倍數': r_text,
+            '出場原因': exit_reason, '狀態': status_text,
             '缺口': has_gap,
         })
         dir_style = up_red if dir_sign > 0 else (down_green if dir_sign < 0 else neutral)
@@ -9911,9 +10369,10 @@ def style_index_recent_trades(rows):
         else:
             status_style = neutral
         style_rows.append({
-            '類型': neutral, '計畫': neutral, '方向': dir_style,
+            '週期': neutral, '計畫': neutral, '方向': dir_style,
             '進場時間': neutral, '出場時間': neutral, '模擬進場': neutral,
-            '模擬出場': exit_style, '點數差距': diff_style, '狀態': status_style,
+            '模擬出場': exit_style, '點數差距': diff_style, '實際R倍數': r_style,
+            '出場原因': status_style if exit_reason != '—' else neutral, '狀態': status_style,
             '缺口': warn_amber if has_gap else neutral,
         })
     frame = pd.DataFrame(records)
@@ -9978,6 +10437,45 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
                 if recent_cached['rows']:
                     with st.expander('最近五筆模型交易'):
                         st.dataframe(style_index_recent_trades(recent_cached['rows']), hide_index=True, width='stretch')
+        import index_rt
+        now_tw_plan = datetime.now(pytz.timezone('Asia/Taipei'))
+        rt_prefs_getter = globals().get('get_index_rt_settings')
+        rt_prefs_saver = globals().get('persist_index_rt_settings')
+        rt_prefs = index_rt.normalize_rt_prefs(rt_prefs_getter() if callable(rt_prefs_getter) else snapshot.get('rt_prefs'))
+        with st.expander('⚙️ 多週期風控與留倉設定', expanded=False):
+            def _save_rt_prefs():
+                updated = index_rt.normalize_rt_prefs({
+                    'max_loss_ntd': st.session_state.get('index_rt_max_loss_ntd', rt_prefs['max_loss_ntd']),
+                    'total_max_lots': st.session_state.get('index_rt_total_max_lots', rt_prefs['total_max_lots']),
+                    'counter_trend_mode': st.session_state.get('index_rt_counter_trend_mode', rt_prefs['counter_trend_mode']),
+                    'allow_60m_overnight': st.session_state.get('index_rt_allow_60m_overnight', rt_prefs['allow_60m_overnight']),
+                })
+                if callable(rt_prefs_saver):
+                    rt_prefs_saver(updated)
+
+            st.session_state.setdefault('index_rt_max_loss_ntd', int(rt_prefs['max_loss_ntd']))
+            st.session_state.setdefault('index_rt_total_max_lots', int(rt_prefs['total_max_lots']))
+            st.session_state.setdefault('index_rt_counter_trend_mode', str(rt_prefs['counter_trend_mode']))
+            st.session_state.setdefault('index_rt_allow_60m_overnight', bool(rt_prefs['allow_60m_overnight']))
+            rc1, rc2, rc3, rc4 = st.columns([1.2, 1.0, 1.3, 1.2])
+            with rc1:
+                st.number_input('單筆最大虧損（元）', min_value=500, max_value=1000000, step=500,
+                                key='index_rt_max_loss_ntd', on_change=_save_rt_prefs)
+            with rc2:
+                st.number_input('總口數上限', min_value=1, max_value=50, step=1,
+                                key='index_rt_total_max_lots', on_change=_save_rt_prefs,
+                                help='5M＋15M＋60M 合計總口數上限')
+            with rc3:
+                st.selectbox('逆大週期處理', list(index_rt.COUNTER_TREND_MODES),
+                             key='index_rt_counter_trend_mode', on_change=_save_rt_prefs)
+            with rc4:
+                st.checkbox('60分K允許跨盤留倉', key='index_rt_allow_60m_overnight', on_change=_save_rt_prefs)
+            rt_prefs = index_rt.normalize_rt_prefs({
+                'max_loss_ntd': st.session_state.get('index_rt_max_loss_ntd', rt_prefs['max_loss_ntd']),
+                'total_max_lots': st.session_state.get('index_rt_total_max_lots', rt_prefs['total_max_lots']),
+                'counter_trend_mode': st.session_state.get('index_rt_counter_trend_mode', rt_prefs['counter_trend_mode']),
+                'allow_60m_overnight': st.session_state.get('index_rt_allow_60m_overnight', rt_prefs['allow_60m_overnight']),
+            })
         if snapshot.get('policy_error'):
             st.warning(snapshot['policy_error'])
         lifecycle = snapshot.get('short_wave_lifecycle')
@@ -9997,6 +10495,37 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
             render_index_entry_alert(snapshot, protection)
         short_model = short_summary.get('current') if lifecycle else protection.get(model_keys[0]) if model_keys else None
         main_model = protection.get(model_keys[1]) if model_keys else None
+        hourly_model = protection.get(model_keys[2]) if model_keys else None
+        policy_cfg = snapshot.get('index_policy') or {}
+        rt_state = snapshot.get('rt_state') or {}
+        hourly_raw = snapshot.get('hourly') or {}
+        hourly_confirmed_dir = None if hourly_raw.get('forming') else hourly_raw.get('direction')
+        rt_session = rt_state.get('session_risk') or index_rt.evaluate_session_and_event_risk(
+            now_tw_plan,
+            settlement_date=snapshot.get('settlement_date'),
+            macro_events=snapshot.get('macro_events'),
+            allow_60m_overnight=rt_prefs['allow_60m_overnight'],
+            cfg=policy_cfg,
+        )
+        rt_conflict_5m = rt_state.get('conflict_5m') or index_rt.check_direction_conflict(
+            short_wave_direction, hourly_confirmed_dir
+        )
+        rt_conflict_15m = rt_state.get('conflict_15m') or index_rt.check_direction_conflict(
+            trade_state.get('execution_direction') or plan.get('direction'), hourly_confirmed_dir
+        )
+        rt_chop_15m = rt_state.get('consolidation_15m')
+        if rt_chop_15m is None:
+            chop_ok, chop_reason = index_rt.evaluate_15m_consolidation_filter(
+                intraday_state, trade_state.get('execution_direction') or plan.get('direction'), policy_cfg
+            )
+            rt_chop_15m = {'ok': chop_ok, 'reason': chop_reason}
+        rt_used_lots = rt_state.get('used_lots')
+        if rt_used_lots is None:
+            rt_used_lots = sum(
+                int((item.get('成本設定') or {}).get('futures_contracts') or 0)
+                for item in ([short_model, main_model, hourly_model])
+                if item and item.get('狀態') in ('模擬持倉', '監控中斷', '資料不足') and item.get('模擬進場價') is not None
+            )
         from add_simulation import show as show_add
         for item in ([short_model] if lifecycle and short_model else []) + list(protection.values()):
             if item and (item.get('獨立加碼') or item.get('加碼候選')):
@@ -10027,8 +10556,13 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
             short_recommendation, short_color = '短空觀察', '#00c853'
         else:
             short_recommendation, short_color = '等待盤中動能', '#ffc107'
+        conflict_5m_html = (
+            f" <span style='font-size:12px;color:#fbbf24;border:1px solid #fbbf24;border-radius:4px;padding:1px 6px'>"
+            f"⚠️ {html.escape(rt_conflict_5m['warning'])}</span>"
+            if rt_conflict_5m.get('conflict') else ''
+        )
         st.markdown(
-            f"#### ⚡ 短波當沖（5 分 K） <span style='font-size:15px;color:{short_color};font-weight:700'>　{short_recommendation}</span>",
+            f"#### ⚡ 短波當沖（5 分 K） <span style='font-size:15px;color:{short_color};font-weight:700'>　{short_recommendation}</span>{conflict_5m_html}",
             unsafe_allow_html=True,
         )
         with st.container(key='index-wave-status'):
@@ -10094,7 +10628,15 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
                     '短波風險點數', '短波盈利點數', short_protection,
                 )
                 policy_cfg = snapshot.get('index_policy') or {}
-                if policy_cfg.get('revision', 0) >= 7:
+                if policy_cfg.get('revision', 0) >= 8:
+                    policy_note = (
+                        f"5分K短波沿用 IG7 標準（停損上限 {policy_cfg.get('max_short_risk_points', 45):g}～{policy_cfg.get('max_short_risk_cap_points', 90):g} 點、"
+                        f"動能通道 {policy_cfg.get('breakout_extension_atr', 1.6):g} ATR／追價 {policy_cfg.get('breakout_chase_r', .25):g}R、"
+                        f"共振目標 {policy_cfg.get('short_trend_max_target_r', 2.4):g}R）。"
+                        f"15分K／60分K 啟用 IG8 即時可交易化（開K整數基準鎖定、連續更新確認、即時硬停損、同K禁翻單與冷卻）。"
+                        f"新計畫 {policy_cfg.get('tag', '—')}。"
+                    )
+                elif policy_cfg.get('revision', 0) >= 7:
                     policy_note = (
                         f"日夜盤同標準（IG7）：停損上限依日 ATR×{policy_cfg.get('max_short_risk_daily_atr', .12):g} 動態放寬"
                         f"（{policy_cfg.get('max_short_risk_points', 45):g}～{policy_cfg.get('max_short_risk_cap_points', 90):g} 點）。"
@@ -10260,8 +10802,16 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
                 st.info(f"**操作建議：** {basis_advice}")
 
         st.divider()
+        rt_cooldowns = rt_state.get('cooldown_info') or {}
+        rt_latest = rt_state.get('latest_records') or {}
+        rt_dyn_lots = rt_state.get('dynamic_lots') or {}
+        rt_filter_reasons = rt_state.get('filter_reasons') or {}
+        cd_15m = rt_cooldowns.get('15M') or {}
+        cd_60m = rt_cooldowns.get('60M') or {}
+        display_main_model = main_model or (cd_15m.get('lock_record') if cd_15m.get('same_bar_locked') else None)
+        display_hourly_model = hourly_model or (cd_60m.get('lock_record') if cd_60m.get('same_bar_locked') else None)
         main_display = resolve_main_index_plan_display(
-            plan, trade_state, main_model, position_recommendation, position_color, confirmation_text,
+            plan, trade_state, display_main_model, position_recommendation, position_color, confirmation_text,
         )
         execution_direction = main_display['execution_direction']
         display_trade_state = main_display['trade_state']
@@ -10269,7 +10819,55 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
             f"#### 🎯 日線費波撐壓 × 15 分 K 確認 <span style='font-size:15px;color:{main_display['header_color']};font-weight:700'>　{main_display['header_text']}</span>",
             unsafe_allow_html=True,
         )
-        st.caption("以微台日線費波（60 日極值突破時由 20 日／盤中結構接手）與微台 15 分 K 確認；達 1R 後移動保護（保留 1R 回撤，共振留 1.2R），持倉遇盤中反向突破會主動收緊保護。防＝減損、本＝預估保本、保＝保護獲利。")
+        is_rt_15m = bool(display_main_model and display_main_model.get('即時鎖定')) or policy_cfg.get('revision', 0) >= 8
+        b15_start, b15_end = index_rt.current_bar_bounds(now_tw_plan, '15M')
+        stop_pts_15m = (
+            display_main_model.get('原始停損點數')
+            if display_main_model and display_main_model.get('原始停損點數') is not None
+            else display_trade_state.get('risk_points')
+        )
+        lots_15m = rt_dyn_lots.get('15M') or index_rt.calculate_dynamic_lots(
+            rt_prefs['max_loss_ntd'], stop_pts_15m or 0, point_value=10,
+            used_lots=rt_used_lots, total_max_lots=rt_prefs['total_max_lots'],
+        )
+        filter_15m_parts = []
+        if rt_filter_reasons.get('15M'):
+            filter_15m_parts.append(rt_filter_reasons['15M'])
+        else:
+            if cd_15m.get('blocked'):
+                filter_15m_parts.append(cd_15m['reason'])
+            if rt_session.get('block_15m_new') and rt_session.get('block_15m_reason'):
+                filter_15m_parts.append(rt_session['block_15m_reason'])
+            if not rt_chop_15m.get('ok', True) and rt_chop_15m.get('reason'):
+                filter_15m_parts.append(rt_chop_15m['reason'])
+            if rt_conflict_15m.get('conflict') and rt_prefs['counter_trend_mode'] == '濾除逆勢單':
+                filter_15m_parts.append('與大週期逆向')
+            if not (display_main_model and display_main_model.get('模擬進場價') is not None) and lots_15m.get('blocked_reason'):
+                filter_15m_parts.append(lots_15m['blocked_reason'])
+        filter_15m_text = '；'.join(dict.fromkeys(filter_15m_parts))
+        stage_15m = index_rt.stage_badge(
+            display_main_model if (display_main_model and (display_main_model.get('即時鎖定') or display_main_model.get('模擬進場價') is not None)) else None,
+            cooldown_info=cd_15m,
+            filter_reason=filter_15m_text,
+        )
+        window_15m_end = (display_main_model or {}).get('窗口到期時間') or (display_main_model or {}).get('到期時間') or (b15_end.isoformat() if b15_end else None)
+        rt_info_15m = {
+            'timeframe': '15M',
+            'stage': stage_15m,
+            'session_risk': rt_session,
+            'conflict': rt_conflict_15m,
+            'stop_points': stop_pts_15m,
+            'rr_ratio': display_trade_state.get('rr_ratio'),
+            'lots': lots_15m,
+            'bar_end': b15_end.isoformat() if b15_end else None,
+            'window_end': window_15m_end,
+            'trigger_mode': (display_main_model or {}).get('觸發方式') or '即時突破',
+            'filter_reason': filter_15m_text,
+            'now_tw': now_tw_plan,
+        }
+        if is_rt_15m and callable(_hdr := globals().get('render_index_rt_card_header')):
+            _hdr(rt_info_15m)
+        st.caption("以微台日線費波（60 日極值突破時由 20 日／盤中結構接手）與微台 15 分 K 確認；IG8 啟用開 K 整數基準鎖定、連續更新確認、即時硬停損與同 K 禁翻單；持倉遇盤中反向突破／5 分結構跌破會主動收緊保護。防＝減損、本＝預估保本、保＝保護獲利。")
         st.info(f"**進場確認：** {main_display['trigger_text']}")
         entry_round, stop_round = ((math.floor, math.ceil) if execution_direction == '偏空'
                                   else (math.ceil, math.floor))
@@ -10280,9 +10878,10 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
         entry_rr_color = (
             '#40c4ff' if (display_trade_state['rr_ratio'] or 0) >= 1.25 else '#ffc107'
         )
+        entry_label_15m = '確切觸發價（MIT）' if is_rt_15m else '觀察進場區'
         render_index_plan_metric_cards([
             {
-                'label': '觀察進場區', 'label_color': '#40c4ff',
+                'label': entry_label_15m, 'label_color': '#40c4ff',
                 'value': _format_compact_number(entry_round(display_trade_state['entry_level']), 0),
                 'color': execution_color,
             },
@@ -10307,8 +10906,10 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
         ])
         entry_risk_ratio = render_index_plan_risk_cards(
             display_trade_state['risk_points'], display_trade_state['reward_points'], plan['atr'], position_count,
-            '計畫風險點數', '預估盈利點數', index_plan_protection_card(main_model),
+            '計畫風險點數', '預估盈利點數', index_plan_protection_card(display_main_model),
         )
+        if is_rt_15m and callable(_strip := globals().get('render_index_rt_decision_strip')):
+            _strip(rt_info_15m)
         st.caption(
             f"風險等級以停損距離相對日 ATR 判定：{_format_compact_number(entry_risk_ratio, 2)} ATR；"
             "微台每點 10 元。"
@@ -10339,8 +10940,63 @@ def render_operation_plan(seed_data, option_page=False, seconds=5, snapshot=None
         )
         st.caption("｜".join(signal_details))
 
+        b60_start, b60_end = index_rt.current_bar_bounds(now_tw_plan, '60M')
+        hourly_src = snapshot.get('hourly') or {}
+        if display_hourly_model and display_hourly_model.get('進場價') is not None and display_hourly_model.get('停損價') is not None:
+            stop_pts_60m = display_hourly_model.get('原始停損點數') or abs(float(display_hourly_model['進場價']) - float(display_hourly_model['停損價']))
+            target_pts_60m = abs(float(display_hourly_model['目標價']) - float(display_hourly_model['進場價'])) if display_hourly_model.get('目標價') is not None else None
+            rr_60m = (target_pts_60m / stop_pts_60m) if (stop_pts_60m and target_pts_60m is not None) else None
+        elif hourly_src.get('entry') is not None and hourly_src.get('stop') is not None:
+            stop_pts_60m = abs(float(hourly_src['entry']) - float(hourly_src['stop']))
+            target_pts_60m = abs(float(hourly_src['target']) - float(hourly_src['entry'])) if hourly_src.get('target') is not None else None
+            rr_60m = (target_pts_60m / stop_pts_60m) if (stop_pts_60m and target_pts_60m is not None) else None
+        else:
+            stop_pts_60m = rr_60m = None
+        lots_60m = rt_dyn_lots.get('60M') or index_rt.calculate_dynamic_lots(
+            rt_prefs['max_loss_ntd'], stop_pts_60m or 0, point_value=10,
+            used_lots=rt_used_lots, total_max_lots=rt_prefs['total_max_lots'],
+        )
+        filter_60m_parts = []
+        if rt_filter_reasons.get('60M'):
+            filter_60m_parts.append(rt_filter_reasons['60M'])
+        else:
+            if cd_60m.get('blocked'):
+                filter_60m_parts.append(cd_60m['reason'])
+            if rt_session.get('block_60m_new') and rt_session.get('block_60m_reason'):
+                filter_60m_parts.append(rt_session['block_60m_reason'])
+            if not (display_hourly_model and display_hourly_model.get('模擬進場價') is not None) and lots_60m.get('blocked_reason') and (stop_pts_60m or 0) > 0:
+                filter_60m_parts.append(lots_60m['blocked_reason'])
+        filter_60m_text = '；'.join(dict.fromkeys(filter_60m_parts))
+        h_win_end = (display_hourly_model or {}).get('窗口到期時間') or (display_hourly_model or {}).get('到期時間')
+        if not h_win_end and hourly_src.get('source_time') and not hourly_src.get('forming'):
+            src_dt = index_rt.parse_tw_time(hourly_src['source_time'])
+            if src_dt is not None:
+                h_win_end = (src_dt + timedelta(hours=1)).isoformat()
+        h_expired = bool(h_win_end and (index_rt.bar_countdown_seconds(now_tw_plan, h_win_end) == 0))
+        stage_60m = index_rt.stage_badge(
+            display_hourly_model if (display_hourly_model and (display_hourly_model.get('即時鎖定') or display_hourly_model.get('模擬進場價') is not None)) else None,
+            cooldown_info=cd_60m,
+            filter_reason=filter_60m_text,
+            window_expired=h_expired and not hourly_src.get('forming'),
+        )
+        rt_info_60m = {
+            'timeframe': '60M',
+            'stage': stage_60m,
+            'session_risk': rt_session,
+            'conflict': {'conflict': False, 'warning': ''},
+            'stop_points': stop_pts_60m,
+            'rr_ratio': rr_60m,
+            'lots': lots_60m,
+            'bar_end': b60_end.isoformat() if b60_end else None,
+            'window_end': h_win_end,
+            'trigger_mode': (display_hourly_model or {}).get('觸發方式') or '即時突破',
+            'filter_reason': filter_60m_text,
+            'now_tw': now_tw_plan,
+            'latest_record': rt_latest.get('60M'),
+        }
         render_hourly_index_plan(snapshot.get('hourly'), live_price, snapshot.get('fresh', False),
-                                 plan['atr'], position_count, protection.get(model_keys[2]) if model_keys else None)
+                                 plan['atr'], position_count, display_hourly_model,
+                                 rt_info=rt_info_60m, now_tw=now_tw_plan)
         if callable(_flush_sound := globals().get('flush_alert_sound')):
             _flush_sound()
 
@@ -15776,7 +16432,7 @@ def normalize_stock_display_settings(value):
         'allow_warrant_search': bool(source.get('allow_warrant_search', False)),
         'show_3d_hilo': bool(source.get('show_3d_hilo', False)),
     }
-    for key in ('auto_update_settings', 'model_tracking_costs', 'independent_analysis', 'stock_closing_quotes', 'alert_settings'):
+    for key in ('auto_update_settings', 'model_tracking_costs', 'independent_analysis', 'stock_closing_quotes', 'alert_settings', 'index_rt_settings'):
         if key not in source:
             continue
         saved_group = source.get(key)
@@ -15787,6 +16443,9 @@ def normalize_stock_display_settings(value):
             normalized = {}
             if 'sound_enabled' in values:
                 normalized['sound_enabled'] = bool(values.get('sound_enabled', True))
+        elif key == 'index_rt_settings':
+            import index_rt
+            normalized = index_rt.normalize_rt_prefs(values)
         elif key == 'auto_update_settings':
             normalized = {}
             for room, setting in values.items():
@@ -15877,7 +16536,7 @@ def merge_stock_preferences(remote, local):
     remote_settings = remote.get('display_settings') if isinstance(remote.get('display_settings'), dict) else {}
     local_settings = local.get('display_settings') if isinstance(local.get('display_settings'), dict) else {}
     settings = _newer_timestamped_state(remote_settings, local_settings)
-    for key in ('auto_update_settings', 'model_tracking_costs', 'independent_analysis', 'stock_closing_quotes', 'alert_settings'):
+    for key in ('auto_update_settings', 'model_tracking_costs', 'independent_analysis', 'stock_closing_quotes', 'alert_settings', 'index_rt_settings'):
         remote_group = remote_settings.get(key) if isinstance(remote_settings.get(key), dict) else {}
         local_group = local_settings.get(key) if isinstance(local_settings.get(key), dict) else {}
         remote_values = remote_group.get('values', {}) if isinstance(remote_group.get('values'), dict) else {}
@@ -26627,6 +27286,114 @@ def record_operation_models(source, specs, api, seconds, tracker=None, cursors=N
         active = [{**row, '短波管理': True, '短波撤銷原因': '行情失效或微台契約已切換'}
                   if row.get('計畫類型') == '短波5分K' else row for row in active
                   if record_enabled or row.get('計畫類型') == '短波5分K']
+        policy_cfg = short_context.get('index_policy') or {}
+        if policy_cfg.get('revision', 0) >= 8:
+            import index_rt
+            now_tw = datetime.now(pytz.timezone('Asia/Taipei'))
+            rt_prefs = index_rt.normalize_rt_prefs(short_context.get('rt_prefs'))
+            session_risk = index_rt.evaluate_session_and_event_risk(
+                now_tw,
+                settlement_date=short_context.get('settlement_date'),
+                macro_events=short_context.get('macro_events'),
+                allow_60m_overnight=rt_prefs['allow_60m_overnight'],
+                cfg=policy_cfg,
+            )
+            hourly_ctx = short_context.get('hourly') or {}
+            hourly_dir = None if hourly_ctx.get('forming') else hourly_ctx.get('direction')
+            intraday_ctx = short_context.get('intraday_state') or {}
+            dir_15m = ((short_context.get('trade_state') or {}).get('execution_direction')
+                       or (short_context.get('plan') or {}).get('direction'))
+            conflict_15m = index_rt.check_direction_conflict(dir_15m, hourly_dir)
+            conflict_5m = index_rt.check_direction_conflict(short_context.get('short_wave_direction'), hourly_dir)
+            chop_ok, chop_reason = index_rt.evaluate_15m_consolidation_filter(intraday_ctx, dir_15m, policy_cfg)
+            used_lots = sum(
+                int((r.get('成本設定') or {}).get('futures_contracts') or 0)
+                for r in active
+                if r.get('計畫來源') == '指數操作計畫' and r.get('模擬進場價') is not None
+            )
+            cooldown_info = {}
+            dynamic_lots = {}
+            filter_reasons = {}
+            latest_records = {}
+            active_by_kind = {r.get('計畫類型'): r for r in active if r.get('代碼') == contract}
+            for tf, kind, cd_key, block_key, block_reason_key in (
+                ('15M', '日線／15分K', 'rt_15m_cooldown_bars', 'block_15m_new', 'block_15m_reason'),
+                ('60M', '日線／60分K', 'rt_60m_cooldown_bars', 'block_60m_new', 'block_60m_reason'),
+            ):
+                b_start, b_end = index_rt.current_bar_bounds(now_tw, tf)
+                hist = (tracker.index_timeframe_history(f"{contract}|{kind}", day)
+                        if contract and hasattr(tracker, 'index_timeframe_history') else [])
+                if hist:
+                    latest_records[tf] = hist[0]
+                draft = next((s for s in specs if s.get('計畫類型') == kind), None)
+                active_row = active_by_kind.get(kind)
+                if active_row:
+                    b_start_ref = active_row.get('基準K棒時間') or b_start
+                    b_end_ref = active_row.get('窗口到期時間') or active_row.get('到期時間') or b_end
+                elif draft:
+                    b_start_ref = draft.get('基準K棒時間') or b_start
+                    b_end_ref = draft.get('窗口到期時間') or draft.get('到期時間') or b_end
+                else:
+                    b_start_ref, b_end_ref = b_start, b_end
+                cd = index_rt.cooldown_and_same_bar_block(
+                    hist, b_start_ref, b_end_ref, tf, int(policy_cfg.get(cd_key, 1))
+                )
+                cooldown_info[tf] = cd
+                stop_pts = None
+                ref = active_row or draft
+                if ref is not None:
+                    stop_pts = ref.get('原始停損點數')
+                    if stop_pts is None and ref.get('進場價') is not None and ref.get('停損價') is not None:
+                        stop_pts = abs(float(ref['進場價']) - float(ref['停損價']))
+                elif tf == '15M':
+                    ts_st = short_context.get('trade_state') or {}
+                    if ts_st.get('risk_points'):
+                        stop_pts = ts_st['risk_points']
+                elif tf == '60M' and hourly_ctx.get('entry') is not None and hourly_ctx.get('stop') is not None:
+                    stop_pts = abs(float(hourly_ctx['entry']) - float(hourly_ctx['stop']))
+                lot_info = index_rt.calculate_dynamic_lots(
+                    rt_prefs['max_loss_ntd'], stop_pts or 0, point_value=10,
+                    used_lots=used_lots, total_max_lots=rt_prefs['total_max_lots'],
+                )
+                dynamic_lots[tf] = lot_info
+                reasons = []
+                if cd.get('blocked'):
+                    reasons.append(cd['reason'])
+                if session_risk.get(block_key) and session_risk.get(block_reason_key):
+                    reasons.append(session_risk[block_reason_key])
+                if tf == '15M':
+                    if not chop_ok and chop_reason:
+                        reasons.append(chop_reason)
+                    if conflict_15m['conflict'] and rt_prefs['counter_trend_mode'] == '濾除逆勢單':
+                        reasons.append('與大週期逆向')
+                if not active_row and lot_info.get('blocked_reason') and (stop_pts or 0) > 0:
+                    reasons.append(lot_info['blocked_reason'])
+                filter_reasons[tf] = '；'.join(reasons)
+                if draft is not None and not active_row:
+                    blocked_new = (
+                        cd.get('blocked')
+                        or session_risk.get(block_key)
+                        or (tf == '15M' and conflict_15m['conflict'] and rt_prefs['counter_trend_mode'] == '濾除逆勢單')
+                        or lot_info['suggested_lots'] < 1
+                    )
+                    if blocked_new:
+                        specs = [s for s in specs if s is not draft]
+                    elif lot_info['suggested_lots'] >= 1:
+                        draft_costs = dict(draft.get('成本設定') or {})
+                        draft_costs['futures_contracts'] = int(lot_info['suggested_lots'])
+                        draft['成本設定'] = draft_costs
+            short_context['rt_state'] = {
+                'prefs': rt_prefs,
+                'session_risk': session_risk,
+                'conflict_15m': conflict_15m,
+                'conflict_5m': conflict_5m,
+                'consolidation_15m': {'ok': chop_ok, 'reason': chop_reason},
+                'used_lots': used_lots,
+                'dynamic_lots': dynamic_lots,
+                'cooldown_info': cooldown_info,
+                'filter_reasons': filter_reasons,
+                'latest_records': latest_records,
+            }
     for index, spec in enumerate(specs):
         previous = next((row for row in active if row.get('商品鍵') == spec.get('商品鍵')
                          and row.get('計畫類型') == spec.get('計畫類型')
@@ -26662,22 +27429,58 @@ def record_operation_models(source, specs, api, seconds, tracker=None, cursors=N
             quote['加碼暫停'] = True
     if short_context is not None and 'index_policy' in short_context:
         settings = short_context['index_policy']
+        rt_state = short_context.get('rt_state') or {}
+        rt_session = rt_state.get('session_risk') or {}
+        rt_prefs = rt_state.get('prefs') or {}
+        rt_conflict_15m = (rt_state.get('conflict_15m') or {}).get('conflict', False)
+        rt_chop = rt_state.get('consolidation_15m') or {'ok': True, 'reason': ''}
+        wave_ctx = short_context.get('short_wave') or {}
+        intraday = short_context.get('intraday_state') or {}
         for key, quote in quotes.items():
             quote['指數版本'] = settings['tag'] if settings else ''
             old = cursors.get(key.split('|', 1)[1], {})
             for tick in quote['成交證據']:
                 if tick.get('來源時間') < quote['來源時間'] and old.get('條件快照'):
                     tick['條件快照'] = old['條件快照']
-        intraday = short_context.get('intraday_state') or {}
         for key, quote in quotes.items():
             if quote.get('計畫類型') == '日線／15分K' or key.endswith('|日線／15分K'):
-                # IG7: background reversal evidence for held 15-minute plans.
+                # IG7/IG8: background reversal & RT execution evidence for 15M plans.
                 background = {'15分多頭突破': bool(intraday.get('bullish_break')),
                               '15分空頭突破': bool(intraday.get('bearish_break')),
-                              '前15分高': intraday.get('last_high'), '前15分低': intraday.get('last_low')}
+                              '前15分高': intraday.get('prev_completed_15m_high') or intraday.get('last_high'),
+                              '前15分低': intraday.get('prev_completed_15m_low') or intraday.get('last_low')}
+                if settings and settings.get('revision', 0) >= 8:
+                    background.update({
+                        '更新批號': short_context.get('decision_time'),
+                        '盤別': rt_session.get('session', ''),
+                        '盤整濾網阻擋': '' if rt_chop.get('ok', True) else rt_chop.get('reason', ''),
+                        '禁開新倉原因': rt_session.get('block_15m_reason', ''),
+                        '強制跨盤平倉': bool(rt_session.get('force_close_15m')),
+                        '逆大週期濾除': bool(rt_prefs.get('counter_trend_mode') == '濾除逆勢單' and rt_conflict_15m),
+                        '次級收K時間': wave_ctx.get('completed_bar_end'),
+                        '次級收K價': wave_ctx.get('previous_close'),
+                        '5分結構高': wave_ctx.get('previous_high'),
+                        '5分結構低': wave_ctx.get('previous_low'),
+                    })
                 quote.update(background)
-                if quote.get('成交證據'):
-                    quote['成交證據'][-1].update(background)
+                for _tick in quote.get('成交證據') or ():
+                    _tick.update(background)
+            elif settings and settings.get('revision', 0) >= 8 and (quote.get('計畫類型') == '日線／60分K' or key.endswith('|日線／60分K')):
+                import index_rt
+                background60 = {
+                    '更新批號': short_context.get('decision_time'),
+                    '盤別': rt_session.get('session', ''),
+                    '禁開新倉原因': rt_session.get('block_60m_reason', ''),
+                    '強制跨盤平倉': bool(rt_session.get('force_close_60m')),
+                    '次級收K時間': intraday.get('prev_completed_15m_end') or intraday.get('completed_bar_end'),
+                    '次級收K價': intraday.get('prev_completed_15m_close') or intraday.get('latest'),
+                    '前15分高': intraday.get('prev_completed_15m_high') or intraday.get('last_high'),
+                    '前15分低': intraday.get('prev_completed_15m_low') or intraday.get('last_low'),
+                    '費波價位清單': index_rt.daily_fib_levels(short_context.get('plan')),
+                }
+                quote.update(background60)
+                for _tick in quote.get('成交證據') or ():
+                    _tick.update(background60)
     if (since := cursors.get('_record_from')):
         # Keep buffered ticks for continuity without admitting entries during the pause.
         resumed_at = datetime.fromisoformat(since)
@@ -27164,6 +27967,17 @@ def model_version_display_labels(records):
                     base += '-SD5'
                 elif market == 'futures' and '-fd2' in raw:
                     base += '-FD2'
+                elif market == 'index':
+                    for tag in ('IG8', 'IG7', 'IG6', 'IG5', 'IG4'):
+                        if f'-{tag}-' in raw:
+                            base += f'-{tag}'
+                            break
+                    if '-M15-' in raw or raw.endswith('-M15'):
+                        base += '-15M'
+                    elif '-H1-' in raw or raw.endswith('-H1'):
+                        base += '-60M'
+                    elif '-短波鎖定' in raw:
+                        base += '-5M'
                 used = set(labels.values())
                 label, suffix = base, 1
                 while label in used:
@@ -27262,7 +28076,7 @@ def _model_history_overview(frame):
             str(code or '') + ((' ' + str(name)) if name else '')
             for code, name in zip(codes.fillna(''), names.fillna(''))
         ]
-    first = ['交易日', '商品', '計畫來源', '計畫類型', '策略類型', '策略情境', '方向', '交易狀態', '狀態說明', '績效分類', '狀態', '進場次數', '原始RR', '淨RR', '計畫可執行性', '新訊號觸發狀態', '模擬進場價', '模擬出場價', '保利價', '保利淨額', '保利狀態', '出場原因', '停損價', '停損淨損益', '交易成本', '模擬損益', '停損淨額差異', '資料缺口', '策略版本', '最後進場等待原因', '訊號失效原因', '未進場分類', '事件數']
+    first = ['交易日', '商品', '計畫來源', '計畫類型', '週期', '盤別', '策略類型', '策略情境', '方向', '執行階段', '交易狀態', '狀態說明', '績效分類', '狀態', '進場次數', '觸發方式', '原始RR', '淨RR', '計畫可執行性', '新訊號觸發狀態', '預期整數觸發價', '模擬進場價', '紀錄成交價', '原始停損點數', '模擬出場價', '出場價', '實際R倍數', '保利價', '保利淨額', '保利狀態', '出場原因', '失效原因', '停損價', '停損淨損益', '交易成本', '模擬損益', '停損淨額差異', '資料缺口', '策略版本', '最後進場等待原因', '訊號失效原因', '未進場分類', '事件數']
     columns = [column for column in first if column in result.columns and (column != '狀態' or '交易狀態' not in result.columns)]
     return result[columns], result[columns + [column for column in result.columns if column not in columns]]
 
@@ -27270,9 +28084,19 @@ def _model_history_overview(frame):
 def _model_column_config(frame):
     descriptions = {
         '停損淨額差異': '實際模擬淨損益減原訂停損淨損益；負數代表比計畫多虧，兩者均含成本。',
-        '保利價': '微台 IG7 短波共振 0.5R 縮減風險、0.7R 起保本、1R→0.4R、1.4R→0.8R、1.75R+ 留 0.6R 回撤，非共振沿用 IG6（0.45R 起護本、0.7R→0.25R、0.95R→0.55R、1.25R+ 留 0.45R 回撤）；IG7 15 分 K 持倉遇盤中反向突破會收緊保利或縮減風險；IG6～IG4 與舊倉沿用發布版本。股票當沖 SD3～SD5 在 0.5R 縮減風險，於 0.5～0.65R 嘗試保本；SD6 與期貨 FD2 在 0.45R 縮減風險、達門檻保本、0.85R 鎖 +0.40R、1.15R 鎖 +0.70R、1.45R 起留 0.45R 回撤；SD7／SD8／SD9 新增 0.70R 鎖 +0.20R（SD9 另含回測 2 跳或 0.20% 緩衝與 0.65R 硬風險上限）。其餘達 1R 後移動保護。',
+        '保利價': '微台 IG7 短波共振 0.5R 縮減風險、0.7R 起保本、1R→0.4R、1.4R→0.8R、1.75R+ 留 0.6R 回撤，非共振沿用 IG6（0.45R 起護本、0.7R→0.25R、0.95R→0.55R、1.25R+ 留 0.45R 回撤）；IG7 15 分 K 持倉遇盤中反向突破會收緊保利或縮減風險；IG8 15 分 K／60 分 K 採 1R／費波位保本並搭配 5 分結構／15 分結構／階梯移動保利；IG6～IG4 與舊倉沿用發布版本。股票當沖 SD3～SD5 在 0.5R 縮減風險，於 0.5～0.65R 嘗試保本；SD6 與期貨 FD2 在 0.45R 縮減風險、達門檻保本、0.85R 鎖 +0.40R、1.15R 鎖 +0.70R、1.45R 起留 0.45R 回撤；SD7／SD8／SD9 新增 0.70R 鎖 +0.20R（SD9 另含回測 2 跳或 0.20% 緩衝與 0.65R 硬風險上限）。其餘達 1R 後移動保護。',
         '保利淨額': '選擇權以實際各腿權利金計算的淨損益保護下限（元），不是指數點位。',
-        '保利狀態': '未啟動、縮減風險、保利中、反向收緊保利、保利出場、恢復保利出場或資料待確認。',
+        '保利狀態': '未啟動、縮減風險、保利中、反向收緊保利、階梯移動保利、保利出場、恢復保利出場或資料待確認。',
+        '週期': '指數操作計畫交易週期：5M／15M／60M。',
+        '盤別': '該筆計畫建立時的盤別：日盤／夜盤。',
+        '執行階段': '單向狀態機階段：等待觸價 → 已鎖定進場 → 啟動保利 → 已平倉／訊號失效。',
+        '觸發方式': 'IG8 進場觸發方式：即時突破、次級確認、回測限價或收K確認。',
+        '預期整數觸發價': '開 K 時鎖定之確切整數觸發價（便於對齊券商 MIT 智慧觸價單）。',
+        '紀錄成交價': '模擬手速延遲與滑價後寫入追蹤表之成交價，供量化滑價誤差。',
+        '原始停損點數': '鎖定進場價至原始停損價之整數點距，用於動態口數與 R 倍數換算。',
+        '實際R倍數': '依實際模擬出場價與進場價計算之賺賠比（R 倍數）。',
+        '出場價': '模型平倉成交價（含滑價）。',
+        '失效原因': '滑價過大、逾時取消、收盤禁開、事件禁開等失效分類，不計入勝率分母。',
         '初始風險': '進場時固定的 1R；股期／指數為點位距離，選擇權為實際建倉最大風險金額。',
         '初始風險單位': '股期／指數使用點位；選擇權使用實際建倉最大風險金額（元）。',
         '保利最大浮盈(R)': '保利規則使用的最大浮盈倍數；選擇權以各腿扣除費用後的淨浮盈計算。',
@@ -27502,9 +28326,10 @@ def render_model_tracking_room():
 - **看績效**　完整驗證只計入證據齊全、已確認的平倉交易。缺口參考另列有進出場與損益的缺口交易，合併參考包含兩組。
 - **股票當沖 SD9（承接 SD6／SD7／SD8）／期貨 FD2**　支援 VWAP 回測轉折／承接、開盤假突破反轉與期貨 12 分鐘壓縮突破。SD9 於 09:05–09:09 啟用開盤強勢預篩（量比 ≥ 0.85／近 5 分 ≥ 1.20／延伸 ≥ 0.20 ATR），09:10 後啟用標準 VWAP 回測轉折並嚴格要求轉折方向、進場價距 VWAP ≤ 1.5%；全當沖策略避開逆日 5 日線逾 5% 延伸、設累積量底線 0.45 倍（預先接近進場需近 5 分量比 ≥ 0.90），並新增漲跌停防追（剩餘空間 ≥ 1.5%／3 跳／1.25R）。進場後 120 秒內浮盈不足 0.15R 且連續兩筆逆走達 0.55R 觸發假突破快砍；SD9 回測抗洗盤緩衝為 2 跳或 0.20%（連兩筆確認、軟門檻 0.40R）並設 0.65R 硬風險上限；0.45R 減風險、達門檻保本、0.70R 鎖 +0.20R（SD7／SD8／SD9）、0.85R 鎖 +0.40R、1.15R 鎖 +0.70R、1.45R 起留 0.45R 回撤。SD9 首次洗盤出場（突破未守穩／假突破快砍）於近 5 分量比 ≥ 1.15 並收復前價／結構時可 90 秒冷卻重入，停損／動能反轉冷卻 180 秒（連敗 300 秒），單檔當日最多重入 2 次。舊版 SD2～SD8 與舊期貨交易沿用原規則。
 - **獨立模擬 A2**　可加碼／可攤平為候選，5 秒內下一筆連續成交再確認。已加碼／已攤平顯示同量一次後的均價。微台 IG6／IG7 短波停用攤平並須 ≥1R 才可順勢加碼。選擇權以淨權利金計，負值代表收取。原交易及正式勝率不變。
-- **看保價**　1R 是進場時的風險。微台 IG7 短波共振 0.5R 縮減風險、0.7R 起保本、1R→0.4R、1.4R→0.8R、1.75R+ 留 0.6R 回撤，非共振沿用 IG6（0.45R 起護本、0.7R→0.25R、0.95R→0.55R、1.25R+ 留 0.45R 回撤）；IG7 15 分 K 持倉遇盤中反向突破會主動收緊保利或縮減風險；IG6～IG4 與舊倉沿用發布版本。股票當沖 SD3～SD5 達 0.5R 減風險，逆勢或 12:30 後 0.5R、一般 0.55R、順勢放量 0.65R 嘗試保本、1R 保護至少 0.3R、1.3R 起跟隨高點保留 0.7R 回撤。SD9／SD8／SD7／SD6 與期貨 FD2 見上方說明。其他策略沿用均衡保利。SD7／SD8／SD9 與 IG6／IG7 短波缺口恢復後仍執行保護（維持缺口標記），其餘舊版恢復參考保價只供查看。
+- **看保價**　1R 是進場時的風險。微台 IG7 短波共振 0.5R 縮減風險、0.7R 起保本、1R→0.4R、1.4R→0.8R、1.75R+ 留 0.6R 回撤，非共振沿用 IG6（0.45R 起護本、0.7R→0.25R、0.95R→0.55R、1.25R+ 留 0.45R 回撤）；IG7 15 分 K 持倉遇盤中反向突破會主動收緊保利或縮減風險；IG8 15 分 K／60 分 K 改採開 K 整數基準鎖定、連續更新確認、即時硬停損、同 K 禁翻單與冷卻機制（15 分 K 1R／費波位保本並隨 5 分結構收緊；60 分 K 1R 保本並採階梯／15 分結構／費波位推進，5 分 K 短波維持不變）；IG6～IG4 與舊倉沿用發布版本。股票當沖 SD3～SD5 達 0.5R 減風險，逆勢或 12:30 後 0.5R、一般 0.55R、順勢放量 0.65R 嘗試保本、1R 保護至少 0.3R、1.3R 起跟隨高點保留 0.7R 回撤。SD9／SD8／SD7／SD6 與期貨 FD2 見上方說明。其他策略沿用均衡保利。SD7／SD8／SD9 與 IG6／IG7 短波缺口恢復後仍執行保護（維持缺口標記），其餘舊版恢復參考保價只供查看。
 - **調成本**　「費用設定」套用於新訊號。模型依成交證據估算滑價、手續費與稅費，不會送出券商委託。
         """)
+    import index_rt
     tracker = get_model_tracker(get_app_secret('gsheet_api_url') or '')
     st.session_state['_monitor_tracker'] = tracker
     tracker.last_activity = time.monotonic()
@@ -27557,7 +28382,7 @@ def render_model_tracking_room():
             result.append(displayed)
         return result
 
-    scope_records = [row for row in option_records if plan_source == '全部' or row.get('計畫來源') == plan_source]
+    scope_records = [row for row in option_records if index_rt.record_matches_plan_source(row, plan_source)]
     version_tokens = {_model_market_version_key(row) + '|' + str(row.get('策略版本', MODEL_VERSION)) for row in scope_records}
     versions = ['全部'] + sorted(version_tokens)
     if st.session_state.get('model_version', '全部') not in versions:
@@ -27578,8 +28403,17 @@ def render_model_tracking_room():
                             format_func=lambda value: value or '全部商品',
                             placeholder='輸入代碼或名稱搜尋') or ''
     scope_records = [row for row in scope_records if not code or code == f"{str(row.get('代碼') or row.get('商品鍵') or '').strip()}｜{str(row.get('名稱') or '').strip()}"]
-    lower = st.columns(3)
-    for column, label, key, field in zip(lower, ('市場', '策略', '多空方向'), ('model_market', 'model_mode', 'model_direction'), ('市場', '策略', '方向')):
+    index_timeframe = '全部'
+    if plan_source == '指數操作計畫':
+        lower = st.columns(4)
+        tf_options = ['全部', '5M', '15M', '60M']
+        if st.session_state.get('model_index_timeframe', '全部') not in tf_options:
+            st.session_state['model_index_timeframe'] = '全部'
+        with lower[3]:
+            index_timeframe = st.selectbox('週期', tf_options, key='model_index_timeframe')
+    else:
+        lower = st.columns(3)
+    for column, label, key, field in zip(lower[:3], ('市場', '策略', '多空方向'), ('model_market', 'model_mode', 'model_direction'), ('市場', '策略', '方向')):
         options = sorted({('多' if row[field] in ('多頭', '偏多') else '空') if field == '方向' else row[field] for row in scope_records})
         if st.session_state.get(key, '全部') not in ['全部'] + options:
             st.session_state[key] = '全部'
@@ -27587,7 +28421,7 @@ def render_model_tracking_room():
             chosen = st.selectbox(label, ['全部'] + options, key=key)
         scope_records = [row for row in scope_records if chosen == '全部' or (chosen in row[field] if field == '方向' else row[field] == chosen)]
     market, mode, direction = (st.session_state[key] for key in ('model_market', 'model_mode', 'model_direction'))
-    filter_scope = (period, plan_source, version, code, market, mode, direction)
+    filter_scope = (period, plan_source, version, code, market, mode, direction, index_timeframe)
     if st.session_state.get('_model_filter_scope') != filter_scope:
         st.session_state['model_page'] = 1
         st.session_state['model_gap_page'] = 1
@@ -27610,11 +28444,12 @@ def render_model_tracking_room():
         scoped_records = [row for row in current_records if period[0].isoformat() <= row['交易日'] <= period[1].isoformat()
                    and (market == '全部' or row['市場'] == market) and (mode == '全部' or row['策略'] == mode)
                    and (direction == '全部' or direction in row['方向'])
-                   and (plan_source == '全部' or row.get('計畫來源', '股期戰略室') == plan_source)
+                   and index_rt.record_matches_plan_source(row, plan_source)
+                   and (index_timeframe == '全部' or index_rt.display_timeframe(row) == index_timeframe)
                    and (not query or query in ''.join(str(row.get(key, '') or '') for key in ('代碼', '名稱', '商品鍵')).replace(' ', '').casefold())]
         records = [row for row in scoped_records if version == '全部'
                    or _model_market_version_key(row) + '|' + str(row['策略版本']) == version]
-        metrics, groups, frame = cached_model_performance(json.dumps(records, ensure_ascii=False), str((period, market, mode, direction, version, code, plan_source)))
+        metrics, groups, frame = cached_model_performance(json.dumps(records, ensure_ascii=False), str((period, market, mode, direction, version, code, plan_source, index_timeframe)))
         short_metrics, short_reasons = short_wave_operability(records)
         if short_metrics:
             with st.expander('微台短波手動可操作性'):
@@ -27624,6 +28459,44 @@ def render_model_tracking_room():
                              column_config=_model_column_config(table))
                 if short_reasons:
                     st.dataframe(pd.DataFrame(short_reasons), hide_index=True, width='stretch')
+        index_rows = [row for row in records if index_rt.record_matches_plan_source(row, '指數操作計畫')]
+        if index_rows and (plan_source == '指數操作計畫' or any(row.get('即時鎖定') for row in index_rows)):
+            tf_groups = []
+            for r in index_rows:
+                if r.get('狀態') == '已平倉' and not r.get('資料缺口') and (r.get('識別版本') != 2 or r.get('同步確認')) and r.get('模擬損益') is not None:
+                    tf_groups.append({
+                        '週期': index_rt.display_timeframe(r) or '未分類',
+                        '策略版本': current_labels.get((_model_market_version_key(r), str(r.get('策略版本') or MODEL_VERSION)), str(r.get('策略版本') or '')),
+                        '損益': float(r['模擬損益']),
+                        'R': float(r['結果(R)']) if r.get('結果(R)') is not None else None,
+                    })
+            if tf_groups:
+                summary_rows = []
+                by_key = {}
+                for item in tf_groups:
+                    by_key.setdefault((item['週期'], item['策略版本']), []).append(item)
+                for (tf_label, ver_label), items in sorted(by_key.items()):
+                    pnls = [x['損益'] for x in items]
+                    rs = [x['R'] for x in items if x['R'] is not None]
+                    wins = sum(p > 0 for p in pnls)
+                    summary_rows.append({
+                        '週期': tf_label,
+                        '策略版本': ver_label,
+                        '有效交易數': len(pnls),
+                        '勝率(%)': wins / len(pnls) * 100,
+                        '平均R值': (sum(rs) / len(rs)) if rs else None,
+                        '每筆期望值': sum(pnls) / len(pnls),
+                        '累積模擬損益': sum(pnls),
+                    })
+                with st.expander('指數分週期 × 版本績效對照'):
+                    st.dataframe(_model_display_frame(pd.DataFrame(summary_rows)), hide_index=True, width='stretch')
+            inv_rows = index_rt.invalidation_archive_rows(index_rows)
+            if inv_rows:
+                for item in inv_rows:
+                    item['策略版本'] = current_labels.get(('index', item['策略版本']), item['策略版本'])
+                with st.expander('訊號失效歸檔（不計入勝率分母）'):
+                    st.caption('滑價過大、逾時取消、禁開新倉等失效紀錄獨立歸檔檢討，不計入勝率分母。')
+                    st.dataframe(_model_display_frame(pd.DataFrame(inv_rows)), hide_index=True, width='stretch')
         with st.container(border=True):
             st.markdown("<div style='color:#67e8f9;font-size:1rem;font-weight:750'>📊 完整驗證績效（每次進場獨立計算）</div>", unsafe_allow_html=True)
             st.caption('追蹤執行紀錄包含尚未成交與二次以上執行；原始計畫數另列。只有證據完整且已同步確認的結案交易納入正式績效。')
@@ -27667,7 +28540,7 @@ def render_model_tracking_room():
                 st.dataframe(_model_display_frame(pd.DataFrame(display_records(reference_view.to_dict('records'), current_labels))),
                              hide_index=True, width='stretch', column_config=_model_column_config(reference_view))
         diagnostics = tracker.diagnostics(period[0].isoformat(), period[1].isoformat())
-        scoped_diagnostics = [r for r in diagnostics if (plan_source == '全部' or r.get('計畫來源') == plan_source)
+        scoped_diagnostics = [r for r in diagnostics if index_rt.record_matches_plan_source(r, plan_source)
                        and (market == '全部' or r.get('計畫類型','').startswith(market))
                        and (mode == '全部' or r.get('計畫類型','').endswith(mode))
                        and (direction == '全部' or direction in r.get('方向',''))

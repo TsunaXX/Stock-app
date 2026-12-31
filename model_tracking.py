@@ -22,6 +22,7 @@ import short_wave_v4 as wave4
 import stock_day
 import futures_day
 import index_policy
+import index_rt
 
 logger = logging.getLogger(__name__)
 
@@ -277,16 +278,21 @@ def merge_trades(remote, local):
                 row['資料缺口'] = True
                 row['異常原因'] = '跨裝置成本設定不一致，排除有效績效'
             first = min((old, incoming), key=lambda r: str(r.get('建立時間', '')))
-            for key in ('建立時間', '指標快照', '成本設定', '訊號價', '市場環境', '觸發條件', '條件快照'):
+            for key in ('建立時間', '指標快照', '成本設定', '訊號價', '市場環境', '觸發條件', '條件快照',
+                        '預期整數觸發價', '觸發方式', '原始停損點數', '基準K棒時間', '窗口到期時間', '週期', '盤別', '即時鎖定'):
                 if key in first:
                     row[key] = first[key]
             if row.get('識別版本') == 2:
                 for key in ('進場價', '停損價', '目標價'):
                     row[key] = first[key]
-            for key in ('最後進場等待原因', '最後進場等待時間', '訊號失效原因', '訊號失效時間', '未進場分類'):
+            for key in ('最後進場等待原因', '最後進場等待時間', '訊號失效原因', '訊號失效時間', '未進場分類',
+                        '失效原因', '紀錄成交價', '出場價', '實際R倍數'):
                 value = incoming.get(key) or old.get(key)
                 if not row.get(key) and value is not None:
                     row[key] = value
+            stage_candidates = [str(item.get('執行階段') or '') for item in (old, incoming) if item.get('執行階段')]
+            if stage_candidates:
+                row['執行階段'] = max(stage_candidates, key=lambda s: index_rt.STAGE_ORDER.get(s, -1))
             causes = list(dict.fromkeys([value for item in (old, incoming) for value in item.get('資料缺口原因', [])]))
             if causes:
                 row['資料缺口原因'] = causes
@@ -381,14 +387,21 @@ def trade_display(record):
         row.update({key: preview[key] for key in ('模擬出場價', '模擬損益', '結案時間') if key in preview})
     elif entered:
         status = '已進場' + ('⚠' if gap or state == '訊號失效' else '')
-        detail = '已確認模擬進場，尚未確認出場' if not gap and state != '訊號失效' else '已確認模擬進場；行情證據有缺口，持倉／出場待確認'
+        if index_policy.rt_rules(row):
+            detail = '已鎖定進場' if not gap and state != '訊號失效' else '已鎖定進場；行情證據有缺口，持倉／出場待確認'
+        else:
+            detail = '已確認模擬進場，尚未確認出場' if not gap and state != '訊號失效' else '已確認模擬進場；行情證據有缺口，持倉／出場待確認'
     elif state == '訊號失效':
         status = '取消進場'
-        detail = row.get('訊號失效原因') or reason or '原計畫失效，尚未模擬成交'
+        detail = row.get('訊號失效原因') or reason or ('訊號失效' if index_policy.rt_rules(row) else '原計畫失效，尚未模擬成交')
     else:
         status = '待進場' + ('⚠' if gap else '')
-        detail = ('進場判定未確認｜成交證據不足' if gap else
-                  row.get('最後進場等待原因') or row.get('進場等待原因') or '等待有效進場條件及成交證據')
+        if index_policy.rt_rules(row):
+            detail = ('進場判定未確認｜成交證據不足' if gap else
+                      row.get('最後進場等待原因') or row.get('進場等待原因') or '等待觸價')
+        else:
+            detail = ('進場判定未確認｜成交證據不足' if gap else
+                      row.get('最後進場等待原因') or row.get('進場等待原因') or '等待有效進場條件及成交證據')
     if state != '已平倉' and row.get('計畫來源') == '股期戰略室' and row.get('策略') == '當沖':
         loss = number(row.get('成交停損淨損益', row.get('停損淨損益')))
         if loss is not None and loss < 0 and state != '訊號失效':
@@ -404,6 +417,21 @@ def trade_display(record):
         detail = detail.replace('績效未確認，不納入勝率與累積損益', '行情有缺口，已列入缺口參考績效')
     if entered:
         row['未進場分類'] = ''
+    if row.get('計畫來源') == '指數操作計畫':
+        if not row.get('週期'):
+            row['週期'] = index_rt.display_timeframe(row)
+        if row.get('預期整數觸發價') is None and number(row.get('進場價')) is not None:
+            row['預期整數觸發價'] = int(round(number(row['進場價'])))
+        if row.get('紀錄成交價') is None and number(row.get('模擬進場價')) is not None:
+            row['紀錄成交價'] = row['模擬進場價']
+        if row.get('原始停損點數') is None and number(row.get('進場價')) is not None and number(row.get('停損價')) is not None:
+            row['原始停損點數'] = round(abs(number(row['進場價']) - number(row['停損價'])), 2)
+        if row.get('實際R倍數') is None and number(row.get('結果(R)')) is not None:
+            row['實際R倍數'] = row['結果(R)']
+        if row.get('出場價') is None and number(row.get('模擬出場價')) is not None:
+            row['出場價'] = row['模擬出場價']
+        if state == '訊號失效' and not row.get('失效原因'):
+            row['失效原因'] = row.get('訊號失效原因') or reason or '訊號失效'
     row.update({'交易狀態': status, '狀態說明': detail, '績效分類': category})
     return row
 
@@ -470,7 +498,8 @@ def event(record, state, ts, reason='', evidence=None, *, quote_context=None):
     if state in ('監控中斷', '資料不足') and record.get('模擬進場價') is None:
         record['未進場分類'] = '成交證據不足' if record.get('資料缺口') else '暖機等待'
     is_ig7_15m = record.get('計畫類型') == '日線／15分K' and (index_policy.policy(record) or {}).get('revision', 0) >= 7
-    protection = {key: record[key] for key in ('保利價', '保利淨額', '保利最大浮盈', '初始風險') if key in record} if reason.startswith('保利') or (reason == '縮減風險' and (stock_day.enabled(record) or futures_day.enabled(record) or index_policy.short_v6(record) or is_ig7_15m)) else {}
+    is_ig8_rt = bool(index_policy.rt_rules(record))
+    protection = {key: record[key] for key in ('保利價', '保利淨額', '保利最大浮盈', '初始風險') if key in record} if reason.startswith('保利') or (reason == '縮減風險' and (stock_day.enabled(record) or futures_day.enabled(record) or index_policy.short_v6(record) or is_ig7_15m or is_ig8_rt)) else {}
     identity = '|'.join([record['交易ID'], state, ts, reason]) + (json.dumps(protection, sort_keys=True) if protection else '')
     if evidence:
         identity += json.dumps(evidence, ensure_ascii=False, sort_keys=True)
@@ -670,10 +699,14 @@ def restore_profit_protection(row):
         row['保利狀態'] = ('縮減風險' if wave4.enabled(row) and not wave4.night(row) and
                          row.get('保利最大浮盈', 0) < row.get('初始風險', 0) else '保利中')
     is_ig7_15m = row.get('計畫類型') == '日線／15分K' and (index_policy.policy(row) or {}).get('revision', 0) >= 7
-    if ((stock_day.enabled(row) or futures_day.enabled(row) or index_policy.short_v6(row) or is_ig7_15m) and row.get('保利價') is not None
-            and row.get('模擬進場價') is not None
-            and (row['保利價'] - row['模擬進場價']) * (1 if row['方向'] in ('多頭','偏多') else -1) < 0):
-        row['保利狀態'] = '縮減風險'
+    is_ig8_rt = bool(index_policy.rt_rules(row))
+    if ((stock_day.enabled(row) or futures_day.enabled(row) or index_policy.short_v6(row) or is_ig7_15m or is_ig8_rt) and row.get('保利價') is not None
+            and row.get('模擬進場價') is not None):
+        signed_edge = (row['保利價'] - row['模擬進場價']) * (1 if row['方向'] in ('多頭', '偏多') else -1)
+        if signed_edge < 0:
+            row['保利狀態'] = '縮減風險'
+        elif is_ig8_rt and index_rt.STAGE_ORDER.get(str(row.get('執行階段') or ''), -1) < index_rt.STAGE_ORDER['啟動保利']:
+            row['執行階段'] = '啟動保利'
     if row.get('初始風險', 0) > 0:
         row['保利最大浮盈(R)'] = round(row.get('保利最大浮盈', 0) / row['初始風險'], 4)
 
@@ -714,6 +747,7 @@ def update_profit_protection(row, price, text, pnl=None):
             return
         row['保利最大浮盈'] = peak
         row['保利最大浮盈(R)'] = round(peak / risk, 4)
+        is_rt = bool(index_policy.rt_rules(row))
         staged = wave4.enabled(row)
         trend = index_policy.trend(row)
         v6 = index_policy.short_v6(row)
@@ -724,7 +758,7 @@ def update_profit_protection(row, price, text, pnl=None):
         weak_index = index_policy.adaptive(row) and not trend
         if weak_index:
             start = min(start, index_policy.policy(row)['weak_floor_r'])
-        early_cover = peak < start * risk
+        early_cover = (not is_rt) and (peak < start * risk)
         if early_cover and not index_policy.cover_ready(row, sign, price, text):
             return
         slip = row['跳動點'] * row['成本設定']['slippage_ticks']
@@ -746,23 +780,26 @@ def update_profit_protection(row, price, text, pnl=None):
                 hi = distance
             else:
                 lo = distance
-        distance = wave4.floor_distance(peak, risk, hi) if staged else max(hi, peak - risk)
-        if wave4.night(row):
-            distance = wave4.night_floor(peak, risk, hi, row['跳動點'])
-        if trend and wave4.night(row):
-            distance = max(hi + row['跳動點'], peak - trend['night_trail_r'] * risk)
-        elif trend and peak >= risk:
-            distance = max(hi, peak - trend['trend_trail_r'] * risk)
-        if weak_index:
-            distance = max(distance, hi + row['跳動點'])
-        if early_cover:
-            distance = hi + row['跳動點']
-        if index_policy.short_v5(row):
-            distance = index_policy.short_floor(row, peak, risk, hi, row['跳動點'])
-        if stock_day.enabled(row):
-            distance = stock_day.floor_distance(peak, risk, hi, threshold, staged_v6=stock_day.sd6(row), staged_v7=stock_day.sd7(row))
-        elif futures_day.enabled(row):
-            distance = futures_day.floor_distance(peak, risk, hi, threshold)
+        if is_rt:
+            distance = index_policy.rt_floor(row, peak, risk, hi, row['跳動點'])
+        else:
+            distance = wave4.floor_distance(peak, risk, hi) if staged else max(hi, peak - risk)
+            if wave4.night(row):
+                distance = wave4.night_floor(peak, risk, hi, row['跳動點'])
+            if trend and wave4.night(row):
+                distance = max(hi + row['跳動點'], peak - trend['night_trail_r'] * risk)
+            elif trend and peak >= risk:
+                distance = max(hi, peak - trend['trend_trail_r'] * risk)
+            if weak_index:
+                distance = max(distance, hi + row['跳動點'])
+            if early_cover:
+                distance = hi + row['跳動點']
+            if index_policy.short_v5(row):
+                distance = index_policy.short_floor(row, peak, risk, hi, row['跳動點'])
+            if stock_day.enabled(row):
+                distance = stock_day.floor_distance(peak, risk, hi, threshold, staged_v6=stock_day.sd6(row), staged_v7=stock_day.sd7(row))
+            elif futures_day.enabled(row):
+                distance = futures_day.floor_distance(peak, risk, hi, threshold)
         if distance is None:
             return
         candidate = entry + sign * distance
@@ -778,6 +815,10 @@ def update_profit_protection(row, price, text, pnl=None):
     row['保利狀態'] = '縮減風險' if wave4.enabled(row) and not wave4.night(row) and peak < risk and not index_policy.adaptive(row) else '保利中'
     if not legs and (((stock_day.enabled(row) or futures_day.enabled(row)) and peak < threshold * risk) or (index_policy.adaptive(row) and sign*(row['保利價']-entry) < 0)):
         row['保利狀態'] = '縮減風險'
+    if not legs and is_rt and row.get('保利價') is not None and sign * (row['保利價'] - entry) >= 0:
+        row['執行階段'] = '啟動保利'
+        if index_policy.rt_60m(row):
+            row['保利狀態'] = '階梯移動保利'
     if changed:
         row.setdefault('保利啟動時間', text)
         row['保利更新時間'] = text
@@ -786,10 +827,118 @@ def update_profit_protection(row, price, text, pnl=None):
 
 
 def tighten_index_protection(row, quote, price, text, sign, slip):
-    """IG7: tighten a held 15-minute plan when the intraday background reverses against it."""
+    """IG7/IG8: tighten held 15M plans on background/5M reversal, and ratchet held 60M plans on 15M/Fib levels."""
     cfg = index_policy.policy(row) or {}
-    if (row.get('計畫類型') != '日線／15分K' or cfg.get('revision', 0) < 7 or row.get('狀態') != '模擬持倉'
-            or row.get('資料缺口') or row.get('保利規則') != PROTECTION_POLICY or row.get('選擇權腿')):
+    if (row.get('狀態') != '模擬持倉' or row.get('資料缺口')
+            or row.get('保利規則') != PROTECTION_POLICY or row.get('選擇權腿')):
+        return
+    rt_cfg = index_policy.rt_rules(row)
+    if rt_cfg:
+        entry, stop, tick = row['模擬進場價'], row['停損價'], row['跳動點']
+        old = row.get('保利價')
+        if row.get('計畫類型') == '日線／60分K':
+            active_prot = (old is not None and sign * (old - entry) >= 0) or (
+                (number(row.get('保利最大浮盈(R)')) or 0) >= float(rt_cfg['rt_60m_breakeven_r'])
+            )
+            if not active_prot:
+                return
+            candidates = []
+            pivot = number(quote.get('前15分低') if sign > 0 else quote.get('前15分高'))
+            if pivot is not None and sign * (price - pivot) > 0 and sign * (pivot - entry) > 0:
+                candidates.append(pivot)
+            fibs = quote.get('費波價位清單') or (row.get('條件快照') or {}).get('費波價位清單') or ()
+            for raw_lvl in fibs:
+                lvl = number(raw_lvl)
+                if lvl is not None and sign * (price - lvl) > 0 and sign * (lvl - entry) > 0:
+                    candidates.append(lvl)
+            if not candidates:
+                return
+            new = max(candidates) if sign > 0 else min(candidates)
+            step = Decimal(str(protection_tick(row, new)))
+            new = float((Decimal(str(new)) / step).to_integral_value(rounding=ROUND_CEILING if sign > 0 else ROUND_FLOOR) * step)
+            if sign * (price - new) <= 0:
+                return
+            new = new if old is None else (max(old, new) if sign > 0 else min(old, new))
+            if new != old:
+                row['保利價'] = new
+                row['保利狀態'] = '階梯移動保利'
+                row['執行階段'] = '啟動保利'
+                row.setdefault('保利啟動時間', text)
+                row['保利更新時間'] = text
+                event(row, '模擬持倉', text, '保利移動')
+            return
+
+        # IG8 15M: tighten on 15m background reversal OR 5m structural pivot once protection is active.
+        reversed_15m = bool(quote.get('15分空頭突破') if sign > 0 else quote.get('15分多頭突破'))
+        struct5 = number(quote.get('5分結構低') if sign > 0 else quote.get('5分結構高'))
+        if struct5 is not None and sign * (price - struct5) <= 0:
+            struct5 = None
+        if not reversed_15m:
+            if (struct5 is None or old is None or sign * (old - entry) < 0
+                    or sign * (struct5 - old) <= 0):
+                return
+            step = Decimal(str(protection_tick(row, struct5)))
+            new = float((Decimal(str(struct5)) / step).to_integral_value(rounding=ROUND_CEILING if sign > 0 else ROUND_FLOOR) * step)
+            if sign * (price - new) <= 0 or sign * (new - old) <= 0:
+                return
+            row['保利價'] = new
+            row['保利狀態'] = '反向收緊保利'
+            row['執行階段'] = '啟動保利'
+            row.setdefault('保利啟動時間', text)
+            row['保利更新時間'] = text
+            event(row, '模擬持倉', text, '保利移動')
+            return
+        pivot = number(quote.get('前15分低') if sign > 0 else quote.get('前15分高'))
+        if pivot is not None and sign * (price - pivot) <= 0:
+            pivot = None
+        new = status = None
+        if sign * (price - entry) > 0:
+            at_price = trade_pnl(row, price - sign * slip)
+            if at_price is None:
+                return
+            if at_price['模擬損益'] >= 0:
+                lo, hi = 0., sign * (price - entry)
+                for _ in range(40):
+                    distance = (lo + hi) / 2
+                    result = trade_pnl(row, entry + sign * (distance - slip))
+                    if result is None:
+                        return
+                    if result['模擬損益'] >= 0:
+                        hi = distance
+                    else:
+                        lo = distance
+                breakeven = entry + sign * hi
+                if sign * (price - breakeven) > 0:
+                    candidates = [breakeven + sign * tick]
+                    if pivot is not None:
+                        candidates.append(pivot)
+                    if struct5 is not None:
+                        candidates.append(struct5)
+                    new = max(candidates) if sign > 0 else min(candidates)
+                    status = '反向收緊保利'
+        if new is None:
+            tight_candidates = [c for c in (pivot, struct5) if c is not None and sign * (c - stop) > 0]
+            if not tight_candidates:
+                return
+            new = max(tight_candidates) if sign > 0 else min(tight_candidates)
+            status = '縮減風險'
+        step = Decimal(str(protection_tick(row, new)))
+        new = float((Decimal(str(new)) / step).to_integral_value(rounding=ROUND_CEILING if sign > 0 else ROUND_FLOOR) * step)
+        if sign * (price - new) <= 0:
+            return
+        new = new if old is None else (max(old, new) if sign > 0 else min(old, new))
+        if new != old or status == '反向收緊保利':
+            row['保利狀態'] = status
+        if status == '反向收緊保利' and sign * (new - entry) >= 0:
+            row['執行階段'] = '啟動保利'
+        if new != old:
+            row['保利價'] = new
+            row.setdefault('保利啟動時間', text)
+            row['保利更新時間'] = text
+            event(row, '模擬持倉', text, '縮減風險' if status == '縮減風險' else '保利移動')
+        return
+
+    if row.get('計畫類型') != '日線／15分K' or cfg.get('revision', 0) < 7:
         return
     if not (quote.get('15分空頭突破') if sign > 0 else quote.get('15分多頭突破')):
         return
@@ -1039,7 +1188,14 @@ def advance(record, quote):
     restore_profit_protection(row)
     if row.get('重擬有效期') and index_policy.adaptive(row):
         if row.get('模擬進場價') is None and ts >= stamp(row['到期時間']):
-            event(row, '訊號失效', ts.isoformat(), '重擬計畫到期，等待新完成棒')
+            if index_policy.rt_rules(row):
+                row['失效原因'] = '逾時取消'
+                row['執行階段'] = '訊號失效'
+                window_note = '60分K 1小時窗口結束' if row['計畫類型'] == '日線／60分K' else '15分K 結束'
+                event(row, '訊號失效', ts.isoformat(), f'訊號失效（逾時取消：{window_note}）')
+                row['未進場分類'] = '逾時取消'
+            else:
+                event(row, '訊號失效', ts.isoformat(), '重擬計畫到期，等待新完成棒')
             return row
     elif row.get('到期時間') and ts >= stamp(row['到期時間']):
         row['到期未確認'] = row.get('模擬進場價') is not None
@@ -1165,7 +1321,64 @@ def advance(record, quote):
             row.pop('逆勢確認', None)
             row.pop('突破前距離', None)
             row.pop('夜盤突破證據', None)
+            row.pop('確認進度', None)
             row['來源時間'] = text
+            return row
+        rt_cfg = index_policy.rt_rules(row)
+        if rt_cfg:
+            if row.get('資料缺口'):
+                row['失效原因'] = '行情不連續'
+                row['執行階段'] = '訊號失效'
+                event(row, '訊號失效', text, '訊號失效（進場前行情不連續）')
+                row['未進場分類'] = '行情不連續'
+                return row
+            if str(row.get('交易日')) != str(quote.get('交易日')):
+                row['失效原因'] = '逾時取消'
+                row['執行階段'] = '訊號失效'
+                event(row, '訊號失效', text, '訊號失效（逾時取消：當沖交易日已結束）')
+                row['未進場分類'] = '逾時取消'
+                return row
+            action, val1, val2 = index_rt.check_rt_entry_step(row, quote, ts, price, sign, tick, slip, rt_cfg)
+            if action == 'invalidate':
+                row['失效原因'] = val1
+                row['執行階段'] = '訊號失效'
+                event(row, '訊號失效', text, val2)
+                row['未進場分類'] = val1
+                return row
+            if action == 'wait':
+                row['執行階段'] = '等待觸價'
+                waiting(row, text, val1, val2)
+                return row
+            fill, mode = float(val1), val2
+            econ = entry_economics(row, fill - sign * slip)
+            if econ['未建立原因']:
+                row['執行階段'] = '等待觸價'
+                waiting(row, text, '品質檢查不符', econ['未建立原因'])
+                return row
+            expected_trigger = int(round(float(row.get('預期整數觸發價', entry))))
+            row.update({
+                '模擬進場價': fill,
+                '紀錄成交價': fill,
+                '進場時間': text,
+                '最新價': price,
+                '觸發方式': mode,
+                '預期整數觸發價': expected_trigger,
+                '進場滑價點數': round(sign * (fill - float(expected_trigger)), 2),
+                '原始停損點數': int(round(abs(float(expected_trigger) - stop))),
+                '執行階段': '已鎖定進場',
+                '週期': index_rt.display_timeframe(row),
+            })
+            if row.get('識別版本') == 2:
+                row['進場觸發時間'] = text
+                row['成交證據識別'] = {key: quote.get(key) for key in ('來源時間', '序號', '串流識別', '價格', '權利金證據') if key in quote}
+                if quote.get('進場許可識別'):
+                    row['進場許可識別'] = quote['進場許可識別']
+            if row.get('保利規則') == PROTECTION_POLICY:
+                row.update({'初始風險': abs(fill - stop), '初始風險單位': '點',
+                            '保利狀態': '未啟動', '保利最大浮盈': 0., '保利最大浮盈(R)': 0.})
+            ctx = quote.get('條件快照') or row.get('條件快照') or {}
+            row['進場共振'] = bool(ctx.get('趨勢共振') and not ctx.get('逆勢'))
+            event(row, '模擬持倉', text)
             return row
         invalid = price <= stop if long else price >= stop
         if invalid or (row.get('策略') == '當沖' and str(row.get('交易日')) != str(quote.get('交易日'))):
@@ -1333,10 +1546,12 @@ def advance(record, quote):
     cutoff = ts.time()
     reached_close = (cutoff.hour == 13 and cutoff.minute >= (30 if row['市場'] == '股票' else 45)) or (row['市場'] == '期貨' and cutoff.hour == 5)
     close_session = quote.get('收盤確認', False) and reached_close and row['策略'] == '當沖'
+    rt_active = bool(index_policy.rt_rules(row))
+    force_close = rt_active and bool(quote.get('強制跨盤平倉'))
     early = ''
     if (stock_day.enabled(row) or futures_day.enabled(row)) and protected and (stopped or sign * (active_floor - fill) < 0):
         stopped, protected = True, False
-    if (protected and not option_legs and row.get('計畫類型') == '日線／15分K'
+    if (protected and not option_legs and (row.get('計畫類型') == '日線／15分K' or rt_active)
             and (index_policy.policy(row) or {}).get('revision', 0) >= 7
             and active_floor is not None and sign * (active_floor - fill) < 0):
         stopped, protected = True, False  # A loss-side floor is still the original stop, never a profit lock.
@@ -1352,9 +1567,9 @@ def advance(record, quote):
     elif futures_day.enabled(row) and not (stopped or targeted or protected or close_session):
         early = futures_day.weakness(row, quote, ts, stamp(row.get('進場時間')), sign, price,
                                      stamp(quote.get('進場品質時間')))
-    if index_policy.policy(row) and not (stopped or targeted or protected or close_session or early):
+    if index_policy.policy(row) and not (stopped or targeted or protected or close_session or force_close or early):
         early = index_policy.weakness(row, ts, stamp(row['進場時間']), price, sign)
-    closing_now = bool(stopped or targeted or protected or close_session or early)
+    closing_now = bool(stopped or targeted or protected or close_session or force_close or early)
     if row.get('短波鎖定'):
         short_wave_observe(row, quote, ts, price, closed=closing_now)
     if not closing_now and '損失界線' in (row.get('獨立加碼') or {}):
@@ -1362,7 +1577,7 @@ def advance(record, quote):
         guard_pair(row, price, exit_price, exit_fills, ts, sign)
     if closing_now:
         row.pop('加碼候選', None)
-        if close_session and not option_legs and not (stopped or targeted or protected):
+        if (close_session or force_close) and not option_legs and not (stopped or targeted or protected):
             exit_price = price
             pnl = trade_pnl(row, exit_price)
         if option_legs:
@@ -1380,9 +1595,21 @@ def advance(record, quote):
             row['保利狀態'] = '恢復保利出場' if recovered_exit else '保利出場'
             if recovered_exit:
                 row['恢復保利出場'] = True
-        row.update({**pnl, '模擬出場價': exit_price, '結案時間': text,
-                    '結果(R)': round(sign * (price - trigger_fill) / risk, 4) if option_legs else round(sign * (exit_price - fill) / risk, 4),
-                    '出場原因': early or ('保利' if protected else ('停損' if stopped else ('停利' if targeted else '收盤')))})
+        if rt_active:
+            exit_reason = (
+                '即時硬停損' if stopped
+                else '移動保利' if protected
+                else '達標停利' if targeted
+                else '跨盤平倉'
+            )
+            r_mult = round(sign * (exit_price - fill) / risk, 4) if risk else 0.0
+            row.update({**pnl, '模擬出場價': exit_price, '出場價': exit_price, '結案時間': text,
+                        '結果(R)': r_mult, '實際R倍數': r_mult, '出場原因': exit_reason,
+                        '執行階段': '已平倉'})
+        else:
+            row.update({**pnl, '模擬出場價': exit_price, '結案時間': text,
+                        '結果(R)': round(sign * (price - trigger_fill) / risk, 4) if option_legs else round(sign * (exit_price - fill) / risk, 4),
+                        '出場原因': early or ('保利' if protected else ('停損' if stopped else ('停利' if targeted else '收盤')))})
         row.pop('暫定收盤', None)
         event(row, '已平倉', text, '恢復追蹤後觸及參考保利出場' if recovered_exit else '')
     elif row.get('保利規則') == PROTECTION_POLICY:
@@ -1478,7 +1705,7 @@ def performance(records, state=None):
     data = pd.DataFrame([trade_display(row) for row in records])
     if {'停損淨損益', '模擬損益', '出場原因'}.issubset(data.columns):
         difference = pd.to_numeric(data['模擬損益'], errors='coerce') - pd.to_numeric(data['停損淨損益'], errors='coerce')
-        data['停損淨額差異'] = difference.where(data['出場原因'].eq('停損'))
+        data['停損淨額差異'] = difference.where(data['出場原因'].isin(['停損', '即時硬停損']))
     closed = [r for r in records if verified_close(r)]
     closed.sort(key=lambda r: (r.get('結案時間', ''), r.get('交易ID', '')))
     # Only newly completed trades are folded. Cloud corrections/removals rebuild this filtered view.
@@ -1504,9 +1731,11 @@ def performance(records, state=None):
         if number(r.get('結果(R)')) is not None:
             state['r_total'] += float(r['結果(R)'])
             state['r_count'] += 1
-        state['protected'] += r.get('出場原因') == '保利'
+        state['protected'] += r.get('出場原因') in ('保利', '移動保利')
         labels = [{k:r.get(k, '未取得') for k in keys} for keys in (('市場','策略','策略版本'), ('方向','市場環境'))]
         labels.append({'計畫來源': r.get('計畫來源', '股期戰略室'), '計畫類型': r.get('計畫類型', r.get('策略'))})
+        if r.get('計畫來源') == '指數操作計畫':
+            labels.append({'計畫來源': '指數操作計畫', '週期': index_rt.display_timeframe(r), '策略版本': r.get('策略版本', '未取得')})
         labels += [{'指標':k} for k,v in r.get('指標快照', {}).items() if v is not None]
         labels += [{'進場條件':k,'判定':'符合' if v else '未符合'} for k,v in r.get('條件快照', {}).items() if isinstance(v,bool)]
         for label in labels:
@@ -2189,6 +2418,20 @@ class ModelTracker:
                                       or row.get('進場時間') or row.get('建立時間') or ''), reverse=True)
         return rows[:limit]
 
+    def index_timeframe_history(self, key, day):
+        """Newest-first trades for one index timeframe lane (all directions) on one trading day."""
+        if not key or not day:
+            return []
+        prefix = key + '|期貨|當沖|'
+        with closing(self.db()) as db:
+            rows = [json.loads(body) for body, in db.execute(
+                """SELECT json_remove(body,'$.事件') FROM trades WHERE slot>=? AND slot<?
+                AND json_extract(body,'$.交易日')=? AND json_extract(body,'$.計畫來源')='指數操作計畫'""",
+                (prefix, prefix + '\uffff', day))]
+        rows.sort(key=lambda row: str(row.get('結案時間') or row.get('訊號失效時間')
+                                      or row.get('進場時間') or row.get('建立時間') or ''), reverse=True)
+        return rows
+
     def protection_plans(self, market, keys, mode, day, source=None, display_day=None):
         """Bounded current-plan reads by indexed instrument, without loading performance history."""
         result = {}
@@ -2264,13 +2507,13 @@ class ModelTracker:
             ts, reason, level, gap = recent[0]
             closed, planned = stamp(ts), stamp(row['來源時間'])
             radius = cfg['retry_radius_r'] * abs(row['進場價'] - row['停損價'])
-            if (not gap and reason in ('停損', '突破失敗') and closed and planned
+            if (not gap and reason in ('停損', '即時硬停損', '突破失敗') and closed and planned
                     and 0 < (planned - closed).total_seconds() <= cfg['retry_seconds']
                     and number(level) is not None and abs(level - row['進場價']) <= radius):
                 # Reuse the normal breakout/retest guard; do not extend the two-loss window.
                 row['連敗截止'] = (closed + pd.Timedelta(seconds=cfg['retry_seconds'])).isoformat()
                 row['連敗重驗'] = (1 if row['方向'] == '偏多' else -1) * (level - row['進場價'])
-        if len(recent) != 2 or any(gap or reason not in ('停損','突破失敗') or stamp(ts) is None
+        if len(recent) != 2 or any(gap or reason not in ('停損', '即時硬停損', '突破失敗') or stamp(ts) is None
                                    for ts, reason, _, gap in recent):
             return
         sign = 1 if row['方向'] == '偏多' else -1
@@ -2401,6 +2644,23 @@ class ModelTracker:
                             or wave4.cooldown(wave4.streak(latest), published, row)):
                         continue
                 if not existing and not same_open:
+                    rt_cfg = index_policy.rt_rules(row)
+                    if rt_cfg:
+                        prefix_rt = row['商品鍵'] + '|期貨|當沖|'
+                        hist_rows = [json.loads(body) for body, in db.execute(
+                            """SELECT json_remove(body,'$.事件') FROM trades WHERE slot>=? AND slot<?
+                            AND json_extract(body,'$.交易日')=? AND json_extract(body,'$.計畫來源')='指數操作計畫'""",
+                            (prefix_rt, prefix_rt + '\uffff', row['交易日']))]
+                        hist_rows.sort(key=lambda r: str(r.get('結案時間') or r.get('訊號失效時間')
+                                                         or r.get('進場時間') or r.get('建立時間') or ''), reverse=True)
+                        b_start = row.get('基準K棒時間') or row.get('來源時間')
+                        b_end = row.get('窗口到期時間') or row.get('到期時間')
+                        if not b_end:
+                            _, b_end = index_rt.current_bar_bounds(b_start, row.get('計畫類型'))
+                        cd_bars = int(rt_cfg['rt_15m_cooldown_bars'] if row['計畫類型'] == '日線／15分K' else rt_cfg['rt_60m_cooldown_bars'])
+                        if b_start and b_end and index_rt.cooldown_and_same_bar_block(
+                                hist_rows, b_start, b_end, row['計畫類型'], cd_bars)['blocked']:
+                            continue
                     if index_policy.adaptive(row) and row.get('短波鎖定'):
                         sign = 1 if row['方向'] == '偏多' else -1
                         lo, hi = 0, int(index_policy.short_chase_distance(row) / row['跳動點'])
@@ -2411,7 +2671,7 @@ class ModelTracker:
                             else:
                                 lo = mid
                         row['追價界線'] = row['進場價'] + sign*lo*row['跳動點']
-                    if index_policy.adaptive(row):
+                    if index_policy.adaptive(row) and not rt_cfg:
                         self._failure_guard(db, row)
                     self.store(db, row)
                     self.revision += 1
@@ -2610,6 +2870,8 @@ class ModelTracker:
                              and 0 <= (current-before).total_seconds() <= max(30, float(quote.get('更新秒數', 5)) * 3))
             for raw, in plans:
                 row = json.loads(raw)
+                if index_policy.rt_rules(row):
+                    continue
                 # Historical repair changes evidence classification, not live re-entry eligibility.
                 interrupted = bool(row.get('資料缺口') or row.get('成交缺口回補'))
                 stop_with_gap = (interrupted and fresh and row['策略'] == '當沖'
