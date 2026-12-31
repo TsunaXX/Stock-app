@@ -22,3 +22,4 @@ cal_override.json
 model_tracking.sqlite3*
 
 dividend_calendar_cache.json
+stock_names_live_cache.json
