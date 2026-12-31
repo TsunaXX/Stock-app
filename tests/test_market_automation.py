@@ -594,7 +594,7 @@ def record_operation_models(source, specs, api, seconds, **kw):
         assert '移動保利' in sections[main] and '保 19876' in sections[main] and '保利中' in sections[main]
         assert any('日線費波撐壓 × 15 分 K 確認' in value for value in sections)
         assert any('日線費波撐壓 × 60 分 K 趨勢' in value for value in sections)
-        assert any('觀察進場區' in value and all(point in value for point in ('19,995', '20,036', '19,875'))
+        assert any('確切觸發價（MIT）' in value and all(point in value for point in ('19,995', '20,036', '19,875'))
                    for value in sections)
         assert any('短波進場點' in value and '19,985' in value and '±' not in value for value in sections)
         assert any(all(text in value for text in ('今日模型', 'TMF 微台', '待進場 19,985', 'white-space:nowrap'))
