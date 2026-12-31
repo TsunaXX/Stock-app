@@ -83,3 +83,25 @@ def test_ppi_release_result_attaches_to_official_date():
     assert len(merged["PPI"][0]["release_results"]) == 2
     assert "PPI MoM：已公布" in merged["PPI"][0]["detail"]
     assert "PPI YoY：已公布" in merged["PPI"][0]["detail"]
+
+
+def test_cpi_2027_fallback_requests_cpi_not_ism():
+    symbols = load_app_symbols(
+        "_taiwan_time_from_eastern", "_verified_bls_2026_events",
+        "_merge_macro_events", "BLS_RELEASE_ICS_URL", "BLS_YEAR_SCHEDULE_URL",
+        "BLS_CPI_URL", "fetch_bls_cpi_events",
+    )
+    requested = []
+    symbols["_calendar_get"] = lambda _: None
+    symbols["_parse_bls_release_ics"] = lambda *a, **kw: []
+    symbols["_parse_bls_year_schedule"] = lambda *a, **kw: []
+    symbols["_parse_official_release_schedule"] = lambda *a, **kw: []
+    symbols["_tradingview_macro_events"] = lambda year, event_type: (
+        requested.append((year, event_type))
+        or [{"date": "2027-01-13", "title": "美國 CPI 公布（21:30）", "source": "TradingView"}]
+    )
+    events = symbols["fetch_bls_cpi_events"](2027)
+    assert requested == [(2027, "cpi")]
+    assert len(events) == 1
+    assert "CPI" in events[0]["title"]
+    assert "ISM" not in events[0]["title"]
