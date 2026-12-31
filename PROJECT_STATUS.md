@@ -12,8 +12,10 @@
 - **本機驗證**：
   - `python3 -m py_compile app.py index_policy.py index_rt.py model_tracking.py tests/test_index_ig7.py tests/test_index_ig8_rt.py` 通過；`ruff check *.py tests --select=E9,F63,F7,F82` 顯示 `All checks passed!`；`node tests/model_daily.cjs` 通過（`202612 完成 1`）。
   - 純標準庫 `pytest`（`test_index_ig8_rt.py`、`test_alert_sound_and_recent_format.py`、`test_stock_signal_help.py`、`test_stock_sd8_review.py`、`test_stock_futures_ui_sync.py`）：`23 passed, 6 skipped`。
-  - 暫存 venv（`/tmp/test_venv_stock`，未安裝 `yfinance`）：既有指數與追蹤相關套件 **357 passed**，修正 `test_index_ig8_rt.py` 夾具鍵名後 `tests/test_index_ig8_rt.py` **10/10 passed**（另有 3 項需 `yfinance` 之 AppTest 測試與 2 項已知本機磁碟時序測試 `test_slow_cloud_does_not_block_ordered_local_evidence_or_retry` 交由 GitHub Actions CI 完整驗證）。
-- **狀態**：待建立 PR 與等待 GitHub Actions CI；正式發布、執行／安裝版本：未知／未核對；正式環境部署與盤中實機驗收（防重整覆寫、防同 K 翻單、滑價過濾、60M 卡片同步、版本隔離、`<700px` 手機版）：待部署／待驗收。
+  - 暫存 venv（`/tmp/test_venv_stock`，未安裝 `yfinance`）：既有指數與追蹤相關套件 **357 passed**，修正 `test_index_ig8_rt.py` 夾具鍵名後 `tests/test_index_ig8_rt.py` **10/10 passed**。
+  - 首輪 CI（[run 52954483517](https://github.com/TsunaXX/Stock-app/actions/runs/52954483517)）Python 3.12 通過 `1297` 項，僅 2 項舊測試斷言預期改版前標籤 `'觀察進場區'`；於 `8d8c117` 同步更新 `tests/test_core_calculations.py` 與 `tests/test_market_automation.py` 為 `'確切觸發價（MIT）'`。
+  - [PR #221](https://github.com/TsunaXX/Stock-app/pull/221) 已以 merge commit 合併至 `main` `18e9e0c`；[CI](https://github.com/TsunaXX/Stock-app/actions/runs/52956040011) Python 3.12（`1299 passed in 643.57s`，job `11m21s`）、Python 3.14（`1299 passed in 469.02s`，job `8m25s`）與 [mirror](https://github.com/TsunaXX/Stock-app/actions/runs/52956033616/job/163957131616)（`7s`）全數通過。
+- **狀態**：已合併至 `main`（`18e9e0c`）；正式發布、執行／安裝版本：未知／未核對；正式環境部署與盤中實機驗收（防重整覆寫、防同 K 翻單、滑價過濾、60M 卡片同步、版本隔離、`<700px` 手機版）：待部署／待驗收。
 
 ## 2026-12-31 股票名單自動更新（補齊 6907 雅特力-KY）與期貨名單快取連動刷新
 
