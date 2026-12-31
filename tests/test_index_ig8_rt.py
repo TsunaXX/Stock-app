@@ -553,3 +553,75 @@ def test_timeframe_colors_and_uncapped_ui_contract():
     assert cards[1]['label_color'] == '#ffc107' and cards[1]['color'] == '#ffc107'
     assert cards[2]['label_color'] == '#40c4ff' and cards[2]['color'] == '#00c853'
     assert cards[3]['label_color'] == '#40c4ff'
+
+
+def test_ig8_expiry_is_naive_tw_and_compatible_with_operation_model_samples():
+    """Verify index_timeframe_specs emits naive Asia/Taipei ISO strings for 到期時間 so
+    operation_model_samples does not raise TypeError comparing tz-naive source against tz-aware 到期時間."""
+    import collections
+    import threading
+    import pandas as pd
+    import pytz
+    import index_policy
+
+    now_dt = datetime(2027, 1, 1, 2, 17, 0)
+    now_tw = pytz.timezone('Asia/Taipei').localize(now_dt)
+    tick_iso = now_tw.isoformat()
+    state = {
+        'lock': threading.RLock(),
+        'aliases': {},
+        'strategy_stream_scopes': {'index': {'TMFA7'}},
+        'subscriptions': {'TMFA7': {}},
+        'model_tick_buffers': {
+            'TMFA7': collections.deque([{
+                '價格': 22000.0, '來源時間': tick_iso, '序號': 1, '串流識別': 's:1:1', '有效': True,
+            }])
+        },
+        'connection_down': False,
+        'auth_error': None,
+    }
+    from datetime import time as dt_time
+    ns = _load_app_defs(
+        'index_timeframe_specs',
+        'operation_model_samples',
+        'parse_strategy_data_time',
+        extra_globals={
+            'pd': pd,
+            'pytz': pytz,
+            'datetime': datetime,
+            'dt_time': dt_time,
+            'deque': collections.deque,
+            'index_operation_model_specs': lambda *a, **kw: [],
+            'operation_model_spec': lambda source, kind, live, direction, entry, stop, target, allowed, qty, profile, indicators, rule, **kw: {
+                '市場': '期貨', '商品鍵': f"{live['contract_code']}|{kind}", '代碼': live['contract_code'],
+                '觸發商品': live['contract_code'], '名稱': '微台', '策略': '測試', '策略版本': kw.get('version', 'IG8'),
+                '方向': direction, '進場價': entry, '停損價': stop, '目標價': target,
+                '進場許可': allowed, '新訊號': allowed, '計畫來源': source, '計畫類型': kind,
+                '成本設定': kw.get('cost_settings') or {}, '指標快照': indicators, '條件快照': {},
+            },
+            'entry_economics': lambda spec, price: {'未建立原因': ''},
+            '_stream_state': lambda api: state,
+            'get_futures_trading_date': lambda dt: pd.Timestamp('2027-01-04'),
+            'model_market_open': lambda spec, now: True,
+        },
+    )
+    snapshot = {
+        'fresh': True,
+        'index_policy': index_policy.current(),
+        'live_snapshot': {'contract_code': 'TMFA7', 'price': 22000.0, 'updated': tick_iso},
+        'plan': {'direction': '偏多', 'atr': 200.0, 'swing_low': 21600.0, 'swing_high': 22400.0, 'trigger': '突破'},
+        'trade_state': {'can_enter': True, 'execution_direction': '偏多', 'entry_level': 22000.0,
+                        'invalidation': 21950.0, 'target': 22150.0},
+        'intraday_state': {'vwap': 21980.0, 'atr15': 30.0},
+        'hourly': {'direction': '偏多', 'entry': 22000.0, 'stop': 21920.0, 'target': 22200.0,
+                   'ema': 21990.0, 'high': 22020.0, 'low': 21920.0,
+                   'source_time': '2027-01-01T02:00:00+08:00', 'forming': False},
+        '_rt_baselines': {},
+    }
+    specs = ns['index_timeframe_specs'](snapshot, 1, '積極（提早確認）', {}, 'V1.2')
+    assert {s['計畫類型'] for s in specs} == {'日線／15分K', '日線／60分K'}
+    for spec in specs:
+        assert pd.Timestamp(spec['到期時間']).tzinfo is None
+        assert spec['窗口到期時間']  # original bar_end preserved
+    signals, quotes = ns['operation_model_samples'](specs, object(), 5, now_value=now_tw)
+    assert len(signals) == 2 and len(quotes) == 2

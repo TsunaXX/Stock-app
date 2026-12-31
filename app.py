@@ -2009,9 +2009,7 @@ def fetch_bls_cpi_events(year):
         official_events = _parse_official_release_schedule(
             _calendar_get(BLS_CPI_URL), year, "美國 CPI 公布", "U.S. Bureau of Labor Statistics"
         )
-    if official_events:
-        return sorted(official_events, key=lambda event: str(event.get('date', '')))
-    return _tradingview_macro_events(year, "ism_manufacturing")
+    return _merge_macro_events(fallback_events, official_events)
 
 
 @st.cache_data(ttl=60 * 60 * 12, max_entries=12, show_spinner=False)
@@ -9276,6 +9274,7 @@ def index_timeframe_specs(snapshot, quantity, profile, costs, version):
                         '費波價位清單': locked['fib_levels'],
                         '第一費波目標距離': locked['first_fib_distance'],
                     }
+                    _exp15 = index_rt.parse_tw_time(locked['bar_end'])
                     spec15.update({
                         '即時鎖定': True,
                         '週期': '15M',
@@ -9284,7 +9283,7 @@ def index_timeframe_specs(snapshot, quantity, profile, costs, version):
                         '原始停損點數': int(locked['risk_points']),
                         '基準K棒時間': locked['bar_start'],
                         '窗口到期時間': locked['bar_end'],
-                        '到期時間': locked['bar_end'],
+                        '到期時間': _exp15.replace(tzinfo=None).isoformat() if _exp15 is not None else locked['bar_end'],
                         '重擬有效期': True,
                         '盤別': index_rt.session_label(now_tw),
                         '執行階段': '等待觸價',
@@ -9320,6 +9319,7 @@ def index_timeframe_specs(snapshot, quantity, profile, costs, version):
                         '費波價位清單': locked60['fib_levels'],
                         '第一費波目標距離': locked60['first_fib_distance'],
                     }
+                    _exp60 = index_rt.parse_tw_time(locked60['bar_end'])
                     spec60.update({
                         '即時鎖定': True,
                         '週期': '60M',
@@ -9328,7 +9328,7 @@ def index_timeframe_specs(snapshot, quantity, profile, costs, version):
                         '原始停損點數': int(locked60['risk_points']),
                         '基準K棒時間': locked60['bar_start'],
                         '窗口到期時間': locked60['bar_end'],
-                        '到期時間': locked60['bar_end'],
+                        '到期時間': _exp60.replace(tzinfo=None).isoformat() if _exp60 is not None else locked60['bar_end'],
                         '重擬有效期': True,
                         '盤別': index_rt.session_label(now_tw),
                         '執行階段': '等待觸價',
@@ -36320,10 +36320,15 @@ with tab3:
         # 不再以程式內的固定日期作為主要來源；保留函數僅相容既有程式結構。
         us_events = {}
         network_event_dict = {}
+        seen_network_events = set()
         for event in network_events:
             try:
                 event_date = parse_calendar_event_date(event.get("date"))
                 if event_date and event_date.year == sel_year and event_date.month == sel_month:
+                    dedup_key = (event_date, str(event.get("title", "")).strip())
+                    if dedup_key in seen_network_events:
+                        continue
+                    seen_network_events.add(dedup_key)
                     network_event_dict.setdefault(event_date, []).append(event)
             except (KeyError, TypeError, ValueError):
                 continue
