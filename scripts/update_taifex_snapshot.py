@@ -55,6 +55,19 @@ def fetch_endpoint(endpoint: str, timeout: float = 20.0) -> list[dict]:
     raise RuntimeError(f"Failed to fetch {endpoint}: {last_error}")
 
 
+def _load_existing_endpoints(output_path: Path) -> dict | None:
+    if not output_path.exists():
+        return None
+    try:
+        with gzip.open(output_path, "rt", encoding="utf-8") as gz_file:
+            envelope = json.load(gz_file)
+        if isinstance(envelope, dict) and isinstance(envelope.get("endpoints"), dict):
+            return envelope["endpoints"]
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    return None
+
+
 def write_snapshot(output_path: Path, endpoints_data: dict[str, list[dict]]) -> None:
     fetched_at = datetime.now(ZoneInfo("Asia/Taipei")).isoformat(timespec="seconds")
     envelope = {
@@ -96,6 +109,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Exit 0 without overwriting the snapshot if TAIFEX blocks or errors.",
     )
     parser.add_argument(
+        "--skip-unchanged",
+        action="store_true",
+        help="Skip rewriting the snapshot when all endpoint payloads match the existing file.",
+    )
+    parser.add_argument(
         "--timeout",
         type=float,
         default=20.0,
@@ -116,6 +134,12 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         endpoints_data[endpoint] = rows
         print(f"[update_taifex_snapshot] fetched {endpoint}: {len(rows)} rows")
+
+    if args.skip_unchanged:
+        existing_endpoints = _load_existing_endpoints(args.output)
+        if existing_endpoints == endpoints_data:
+            print("[update_taifex_snapshot] no data changes; keeping existing snapshot")
+            return 0
 
     write_snapshot(args.output, endpoints_data)
     size_bytes = args.output.stat().st_size

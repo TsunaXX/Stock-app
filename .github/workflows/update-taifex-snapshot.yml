@@ -25,7 +25,7 @@ jobs:
           python-version: "3.12"
 
       - name: 嘗試更新期交所 OpenAPI 快照
-        run: python3 scripts/update_taifex_snapshot.py --allow-blocked
+        run: python3 scripts/update_taifex_snapshot.py --allow-blocked --skip-unchanged
 
       - name: 如有異動則推送分支並建立／更新 PR
         env:
