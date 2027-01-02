@@ -1,5 +1,20 @@
 # Stock-app 專案狀態
 
+## 2027-01-02 部署期交所 Cloudflare Worker 轉發代理、串接快取、統一抓取時間與修復 LOG 異常
+
+- 功能程式基準 `2559bf6`；基準 `main` `886b03d`（PR #227 合併後狀態提交）；功能分支 `feat/taifex-worker-proxy-and-log-fixes`（已合併刪除）。未更動任何 `inspect.getsource` 策略指紋函式（`get_model_rules_version`、`get_operation_model_version`）、`short_wave_v4.py`、`stock_day.py`、`futures_day.py`、`model_tracking.py`、`index_policy.json`、`google_apps_script.gs` 或歷史交易資料。
+- **變更內容**：
+  1. **Cloudflare Worker 轉發代理（`cloudflare-worker/taifex-proxy/`）**：新增 `wrangler.toml`、`src/index.js` 與 `.gitignore`（排除 `.wrangler/`）；僅允許 `GET`（其餘 `405 Method Not Allowed`），轉發至 `https://openapi.taifex.com.tw`，搭配 `caches.default` 與 `cf: { cacheTtl: 60, cacheEverything: true }`（僅快取 2xx 回應、附加 `X-Cache: HIT/MISS`）。已部署至 `https://taifex-proxy.w7653059.workers.dev`（Version `bde05af3-6852-4bb0-a629-14de75c132c3`）。
+     - 實測 4 個端點皆回傳 HTTP 200 有效 JSON（`DailyMarketReportFut` 2,170 筆、`SingleStockFuturesMargining` 300 筆、`SingleStockFuturesETFMargining` 27 筆、`IndexFuturesAndOptionsMargining` 31 筆），`POST` 回傳 `405`；免費 `*.workers.dev` 子網域下連續兩次請求 `X-Cache` 皆為 `MISS`（保留 `cf: { cacheTtl: 60, cacheEverything: true }`）。
+  2. **Streamlit 串接 `taifex_openapi_proxy_url` 與 60 秒快取（`app.py`）**：新增 `TAIFEX_OFFICIAL_BASE`、`get_taifex_base_url()`、`_build_taifex_endpoint_url()` 與 `@st.cache_data(ttl=60, show_spinner=False)` `_fetch_taifex_json_cached()`（`try/except` 置於快取外層，錯誤絕不快取）。`_fetch_taifex_openapi_json` 依序為：設定代理 → 直連官方（60s 快取） → `curl_cffi` 精簡標頭 → 內建官方備援快照。
+  3. **統一備援快照「抓取時間」格式（`app.py`）**：新增 `_format_taifex_snapshot_time()`，複用既有 `parse_strategy_data_time()` 轉為台灣時間 `%Y/%m/%d %H:%M:%S`（`2027-01-02T22:11:51+08:00` → `2027/01/02 22:11:51`），空值／無法解析提供安全 fallback；僅調整 `render_futures_strategy_room` 之 `抓取時間`。
+  4. **修復 Streamlit Cloud LOG 異常（`app.py`）**：`snapshot_ts` 改用 `parsed_ts.floor('us').tz_localize(None).to_pydatetime()` 消除 `UserWarning: Discarding nonzero nanoseconds in conversion`；`fetch_opening_overseas_signals` 的 `yf.download` 由 `period='5d'` 改為 `period='7d'` 修復假期／週末 `NQ=F`／`YM=F` 空資料（實測分別回傳 1,419／1,423 筆）。另 `localhost:8501/healthz connection refused` 發生於 `Uvicorn server started on :::8501` 之前，屬 Streamlit Cloud 冷啟動正常探針行為。
+- **測試與驗證**：
+  - 擴充 `tests/test_futures_table_price_stream_fixes.py`（新增 `test_taifex_proxy_url_caching_format_and_log_fixes`）。
+  - 本機：`python -m py_compile`、`ruff check --select=E9,F63,F7,F82`（`All checks passed!`）、`pytest` 相關套件 **32 passed in 66.56s**。
+  - [PR #228](https://github.com/TsunaXX/Stock-app/pull/228) 已以 merge commit 合併至 `main` `4e8e8e9`；[CI](https://github.com/TsunaXX/Stock-app/actions/runs/53315298868) Python 3.12（`10m17s`）、Python 3.14（`9m18s`）與 [mirror](https://github.com/TsunaXX/Stock-app/actions/runs/53315282251/job/165111342265)（`6s`）全數通過。
+- **狀態**：Worker 已部署且實測通過；PR #228 已合併至 `main`（`4e8e8e9`）；待人工於 Streamlit Cloud 後台 Secrets 設定 `taifex_openapi_proxy_url = "https://taifex-proxy.w7653059.workers.dev"` 並進行線上實機驗收。
+
 ## 2027-01-02 加入期交所 OpenAPI 官方備援快照與精簡 `curl_cffi` 標頭（解決雲端 HTTP 403）
 
 - 功能程式基準 `286db04`；基準 `main` `bd288a2`（PR #226 合併後狀態提交）；功能分支 `fix/taifex-openapi-snapshot-fallback`（已合併刪除）。未更動任何 `inspect.getsource` 策略指紋函式（`get_model_rules_version`、`get_operation_model_version`）、`short_wave_v4.py`、`stock_day.py`、`futures_day.py`、`model_tracking.py`、`index_policy.json`、`google_apps_script.gs` 或歷史交易資料。
