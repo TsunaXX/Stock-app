@@ -832,3 +832,45 @@ def test_taifex_proxy_url_caching_format_and_log_fixes(monkeypatch):
     overseas_src = ast.get_source_segment(source, _func_node(tree, 'fetch_opening_overseas_signals'))
     assert "period='7d'" in overseas_src
     assert "period='5d'" not in overseas_src
+
+
+def test_update_taifex_snapshot_skip_unchanged(tmp_path, monkeypatch):
+    import gzip
+    import importlib.util
+    import json
+
+    script_path = ROOT / 'scripts' / 'update_taifex_snapshot.py'
+    spec = importlib.util.spec_from_file_location('update_taifex_snapshot_mod', script_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(mod)
+
+    out_path = tmp_path / 'taifex_openapi_snapshot.json.gz'
+    payload_state = {'version': 1}
+
+    def fake_fetch(endpoint, timeout=20.0):
+        return [{'endpoint': endpoint, 'version': payload_state['version']}]
+
+    monkeypatch.setattr(mod, 'fetch_endpoint', fake_fetch)
+
+    # First run writes snapshot.
+    assert mod.main(['--output', str(out_path), '--skip-unchanged']) == 0
+    assert out_path.exists()
+    with gzip.open(out_path, 'rt', encoding='utf-8') as fh:
+        env1 = json.load(fh)
+    first_fetched_at = env1['fetched_at']
+    first_mtime_ns = out_path.stat().st_mtime_ns
+
+    # Second run with identical payload skips rewrite (keeps mtime & fetched_at).
+    assert mod.main(['--output', str(out_path), '--skip-unchanged']) == 0
+    assert out_path.stat().st_mtime_ns == first_mtime_ns
+    with gzip.open(out_path, 'rt', encoding='utf-8') as fh:
+        env2 = json.load(fh)
+    assert env2['fetched_at'] == first_fetched_at
+
+    # Third run with modified payload rewrites snapshot.
+    payload_state['version'] = 2
+    assert mod.main(['--output', str(out_path), '--skip-unchanged']) == 0
+    with gzip.open(out_path, 'rt', encoding='utf-8') as fh:
+        env3 = json.load(fh)
+    assert env3['endpoints']['DailyMarketReportFut'][0]['version'] == 2
