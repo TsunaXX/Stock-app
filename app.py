@@ -678,7 +678,7 @@ def _stream_store_snapshot(api, contract, snapshot):
             now_tw_tz = pytz.timezone('Asia/Taipei').localize(values['updated_at'])
             parsed_ts = parse_shioaji_snapshot_ts(raw_ts, now_tw=now_tw_tz, is_fop=is_fop)
             if parsed_ts is not None and parsed_ts <= now_tw_tz + pd.Timedelta(seconds=2):
-                values['snapshot_ts'] = parsed_ts.tz_localize(None).to_pydatetime()
+                values['snapshot_ts'] = parsed_ts.floor('us').tz_localize(None).to_pydatetime()
         except (TypeError, ValueError, OverflowError):
             pass
     snap_close = values.get('close')
@@ -6423,6 +6423,88 @@ def get_live_futures_snapshot(api, product='TMF', stream_only=False):
         return None
 
 
+TAIFEX_OFFICIAL_BASE = 'https://openapi.taifex.com.tw'
+
+
+def get_taifex_base_url():
+    """讀取 TAIFEX OpenAPI 轉發網址（env / Streamlit Secrets），未設定時退回官方網址。"""
+    import os as _os
+
+    official_base = globals().get('TAIFEX_OFFICIAL_BASE', 'https://openapi.taifex.com.tw')
+    try:
+        env_url = str(_os.environ.get('TAIFEX_OPENAPI_PROXY_URL') or '').strip()
+        if env_url:
+            return env_url.rstrip('/')
+    except Exception:
+        pass
+    try:
+        st_mod = globals().get('st')
+        if st_mod is not None:
+            secret_url = str(st_mod.secrets.get('taifex_openapi_proxy_url', '') or '').strip()
+            if secret_url:
+                return secret_url.rstrip('/')
+    except Exception:
+        pass
+    return official_base
+
+
+def _build_taifex_endpoint_url(base_url, endpoint):
+    """統一組合 TAIFEX OpenAPI 端點 URL，避免重複斜線或重複 /v1。"""
+    official_base = globals().get('TAIFEX_OFFICIAL_BASE', 'https://openapi.taifex.com.tw')
+    base = str(base_url or official_base).strip().rstrip('/')
+    ep = str(endpoint or '').strip().lstrip('/')
+    if base.endswith('/v1'):
+        if ep.startswith('v1/'):
+            ep = ep[3:]
+        return f'{base}/{ep}'
+    if ep.startswith('v1/'):
+        return f'{base}/{ep}'
+    return f'{base}/v1/{ep}'
+
+
+def _format_taifex_snapshot_time(value):
+    """統一將備援快照抓取時間格式化為專案標準台灣時間 YYYY/MM/DD HH:MM:SS。"""
+    if value in (None, '', '—'):
+        return '—'
+    parser = globals().get('parse_strategy_data_time')
+    parsed = parser(value) if callable(parser) else None
+    if parsed is None:
+        try:
+            pd_mod = globals().get('pd')
+            if pd_mod is not None:
+                ts = pd_mod.Timestamp(value)
+                if not pd_mod.isna(ts):
+                    if ts.tzinfo is not None:
+                        ts = ts.tz_convert('Asia/Taipei').tz_localize(None)
+                    parsed = ts
+        except (TypeError, ValueError, OverflowError):
+            parsed = None
+    if parsed is not None:
+        try:
+            return parsed.strftime('%Y/%m/%d %H:%M:%S')
+        except (TypeError, ValueError, AttributeError):
+            pass
+    return str(value).strip() or '—'
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _fetch_taifex_json_cached(url):
+    """實際發送 TAIFEX HTTP 請求並快取成功結果 60 秒；錯誤直接拋出不寫入快取。"""
+    headers = {
+        'Accept': 'application/json, text/plain, */*',
+        'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Referer': 'https://openapi.taifex.com.tw/',
+    }
+    response = requests.get(url, headers=headers, timeout=10)
+    response.raise_for_status()
+    response.encoding = 'utf-8-sig'
+    payload = response.json()
+    if not isinstance(payload, list) or not payload:
+        raise ValueError('期交所回傳空白或非預期格式')
+    return payload
+
+
 def _load_taifex_openapi_snapshot(endpoint):
     """Load one TAIFEX OpenAPI list from the bundled gzipped official snapshot."""
     import gzip as _gzip
@@ -6456,10 +6538,42 @@ def _load_taifex_openapi_snapshot(endpoint):
 
 
 def _fetch_taifex_openapi_json(endpoint, *, timeout=(5, 15), status_out=None):
-    """Fetch one TAIFEX OpenAPI JSON list with clean headers, curl_cffi, proxy, and snapshot fallbacks."""
+    """Fetch one TAIFEX OpenAPI JSON list with proxy, cached direct, curl_cffi, and snapshot fallbacks."""
     import os as _os
 
-    url = f'https://openapi.taifex.com.tw/v1/{endpoint}'
+    official_base = globals().get('TAIFEX_OFFICIAL_BASE', 'https://openapi.taifex.com.tw')
+    base_url_fn = globals().get('get_taifex_base_url')
+    if callable(base_url_fn):
+        base_url = base_url_fn()
+    else:
+        base_url = official_base
+        try:
+            env_url = str(_os.environ.get('TAIFEX_OPENAPI_PROXY_URL') or '').strip()
+            if env_url:
+                base_url = env_url.rstrip('/')
+            else:
+                st_mod = globals().get('st')
+                if st_mod is not None:
+                    secret_url = str(st_mod.secrets.get('taifex_openapi_proxy_url', '') or '').strip()
+                    if secret_url:
+                        base_url = secret_url.rstrip('/')
+        except Exception:
+            base_url = official_base
+
+    url_builder = globals().get('_build_taifex_endpoint_url')
+
+    def _endpoint_url(base):
+        if callable(url_builder):
+            return url_builder(base, endpoint)
+        b = str(base or official_base).strip().rstrip('/')
+        ep = str(endpoint or '').strip().lstrip('/')
+        if b.endswith('/v1'):
+            if ep.startswith('v1/'):
+                ep = ep[3:]
+            return f'{b}/{ep}'
+        return f'{b}/{ep}' if ep.startswith('v1/') else f'{b}/v1/{ep}'
+
+    cached_fetch = globals().get('_fetch_taifex_json_cached')
     req_headers = {
         'Accept': 'application/json, text/plain, */*',
         'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8',
@@ -6467,16 +6581,31 @@ def _fetch_taifex_openapi_json(endpoint, *, timeout=(5, 15), status_out=None):
         'Referer': 'https://openapi.taifex.com.tw/',
     }
     last_error = None
-    for attempt in range(2):
+
+    # Priority 1: Configured proxy (e.g. Cloudflare Worker via taifex_openapi_proxy_url).
+    if base_url and base_url.rstrip('/') != official_base.rstrip('/'):
+        proxy_url = _endpoint_url(base_url)
         try:
-            response = requests.get(
-                url,
-                headers=req_headers,
-                timeout=timeout,
-            )
-            response.raise_for_status()
-            response.encoding = 'utf-8-sig'
-            payload = response.json()
+            if callable(cached_fetch):
+                payload = cached_fetch(proxy_url)
+            else:
+                response = requests.get(proxy_url, headers={'Accept': 'application/json'}, timeout=timeout)
+                response.raise_for_status()
+                response.encoding = 'utf-8-sig'
+                payload = response.json()
+            if not isinstance(payload, list) or not payload:
+                raise ValueError('期交所代理回傳空白或非預期格式')
+            if isinstance(status_out, dict):
+                status_out['source'] = 'proxy'
+            return payload
+        except (requests.RequestException, ValueError, json.JSONDecodeError) as exc:
+            last_error = exc
+
+    # Priority 2: Official TAIFEX OpenAPI direct (cached 60s when @st.cache_data helper is present).
+    url = _endpoint_url(official_base)
+    if callable(cached_fetch):
+        try:
+            payload = cached_fetch(url)
             if not isinstance(payload, list) or not payload:
                 raise ValueError('期交所回傳空白或非預期格式')
             if isinstance(status_out, dict):
@@ -6484,10 +6613,28 @@ def _fetch_taifex_openapi_json(endpoint, *, timeout=(5, 15), status_out=None):
             return payload
         except (requests.RequestException, ValueError, json.JSONDecodeError) as exc:
             last_error = exc
-            if attempt < 1:
-                time.sleep(0.5 * (attempt + 1))
+    else:
+        for attempt in range(2):
+            try:
+                response = requests.get(
+                    url,
+                    headers=req_headers,
+                    timeout=timeout,
+                )
+                response.raise_for_status()
+                response.encoding = 'utf-8-sig'
+                payload = response.json()
+                if not isinstance(payload, list) or not payload:
+                    raise ValueError('期交所回傳空白或非預期格式')
+                if isinstance(status_out, dict):
+                    status_out['source'] = 'live'
+                return payload
+            except (requests.RequestException, ValueError, json.JSONDecodeError) as exc:
+                last_error = exc
+                if attempt < 1:
+                    time.sleep(0.5 * (attempt + 1))
 
-    # Keep curl_cffi headers minimal so native TLS/HTTP2/User-Agent fingerprint stays consistent.
+    # Priority 3: Keep curl_cffi headers minimal so native TLS/HTTP2/User-Agent fingerprint stays consistent.
     cffi_headers = {
         'Accept': 'application/json, text/plain, */*',
         'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8',
@@ -6515,32 +6662,7 @@ def _fetch_taifex_openapi_json(endpoint, *, timeout=(5, 15), status_out=None):
     except ImportError:
         pass
 
-    # Optional user-configured proxy endpoint (e.g. Cloud Function / worker returning TAIFEX JSON).
-    proxy_base = ''
-    try:
-        proxy_base = str(_os.environ.get('TAIFEX_OPENAPI_PROXY_URL') or '').strip()
-        if not proxy_base:
-            st_mod = globals().get('st')
-            if st_mod is not None:
-                proxy_base = str(st_mod.secrets.get('taifex_openapi_proxy_url', '') or '').strip()
-    except Exception:
-        proxy_base = ''
-    if proxy_base:
-        try:
-            proxy_url = f"{proxy_base.rstrip('/')}/{endpoint}"
-            response = requests.get(proxy_url, headers={'Accept': 'application/json'}, timeout=timeout)
-            response.raise_for_status()
-            response.encoding = 'utf-8-sig'
-            payload = response.json()
-            if not isinstance(payload, list) or not payload:
-                raise ValueError('期交所代理回傳空白或非預期格式')
-            if isinstance(status_out, dict):
-                status_out['source'] = 'proxy'
-            return payload
-        except (requests.RequestException, ValueError, json.JSONDecodeError) as exc:
-            last_error = exc
-
-    # Official bundled snapshot fallback when Cloud datacenter IPs are blocked (HTTP 403).
+    # Priority 4: Official bundled snapshot fallback when Cloud datacenter IPs are blocked (HTTP 403).
     snapshot_loader = globals().get('_load_taifex_openapi_snapshot')
     if callable(snapshot_loader):
         snap_payload, snap_fetched_at = snapshot_loader(endpoint)
@@ -21401,7 +21523,7 @@ def fetch_opening_overseas_signals(trading_date_text, cutoff_text):
     try:
         downloaded = yf.download(
             [item[1] for item in intraday_symbols.values()],
-            period='5d', interval='5m', group_by='ticker', auto_adjust=False,
+            period='7d', interval='5m', group_by='ticker', auto_adjust=False,
             prepost=True, progress=False, threads=False,
         )
         for key, (label, ticker, group, start_time) in intraday_symbols.items():
@@ -30524,7 +30646,7 @@ def render_futures_strategy_room():
     )
     if universe_meta.get('snapshot_fallback'):
         live_error_text = str(universe_meta.get('snapshot_live_error') or '連線受限')
-        fetched_at_text = str(universe_meta.get('snapshot_fetched_at') or '—')
+        fetched_at_text = _format_taifex_snapshot_time(universe_meta.get('snapshot_fetched_at'))
         st.caption(
             f"ℹ️ 期交所 OpenAPI 雲端連線暫時受限（{live_error_text}），已自動載入官方備援快照"
             f"（抓取時間：{fetched_at_text}）；盤中／夜盤即時行情仍由永豐 API 更新。"

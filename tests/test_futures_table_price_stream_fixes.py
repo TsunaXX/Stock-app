@@ -725,3 +725,110 @@ def test_taifex_openapi_helper_clean_headers_and_cffi_fallback(monkeypatch):
         'DailyMarketReportFut',
     ):
         assert isinstance(endpoints.get(ep), list) and len(endpoints[ep]) > 0
+
+
+def test_taifex_proxy_url_caching_format_and_log_fixes(monkeypatch):
+    import json
+    import time as time_mod
+    import warnings
+    import pandas as pd
+    import requests
+
+    source, tree = _load_app_tree()
+
+    # 1. URL assembly and base URL fallback/override
+    secret_store = {}
+    fake_st = SimpleNamespace(secrets=secret_store)
+    ns = {
+        'TAIFEX_OFFICIAL_BASE': 'https://openapi.taifex.com.tw',
+        'st': fake_st,
+        'pd': pd,
+        'requests': requests,
+        'time': time_mod,
+        'json': json,
+    }
+    _exec_funcs(
+        tree,
+        [
+            'get_taifex_base_url',
+            '_build_taifex_endpoint_url',
+            '_format_taifex_snapshot_time',
+            '_load_taifex_openapi_snapshot',
+            '_fetch_taifex_openapi_json',
+        ],
+        ns,
+    )
+    monkeypatch.delenv('TAIFEX_OPENAPI_PROXY_URL', raising=False)
+    assert ns['get_taifex_base_url']() == 'https://openapi.taifex.com.tw'
+    secret_store['taifex_openapi_proxy_url'] = 'https://taifex-proxy.example.workers.dev/'
+    assert ns['get_taifex_base_url']() == 'https://taifex-proxy.example.workers.dev'
+
+    assert ns['_build_taifex_endpoint_url']('https://taifex-proxy.example.workers.dev/', '/v1/DailyMarketReportFut') == (
+        'https://taifex-proxy.example.workers.dev/v1/DailyMarketReportFut'
+    )
+    assert ns['_build_taifex_endpoint_url']('https://taifex-proxy.example.workers.dev/', 'DailyMarketReportFut') == (
+        'https://taifex-proxy.example.workers.dev/v1/DailyMarketReportFut'
+    )
+    assert ns['_build_taifex_endpoint_url']('https://taifex-proxy.example.workers.dev/v1/', '/v1/DailyMarketReportFut') == (
+        'https://taifex-proxy.example.workers.dev/v1/DailyMarketReportFut'
+    )
+
+    # 2. Proxy prioritized when configured; errors never cached
+    calls = []
+    should_fail = {'proxy': False}
+
+    def fake_cached_fetch(url):
+        calls.append(url)
+        if 'example.workers.dev' in url and should_fail['proxy']:
+            raise requests.HTTPError('HTTP 502')
+        if 'example.workers.dev' in url:
+            return [{'Contract': 'TX', 'source': 'proxy'}]
+        return [{'Contract': 'TX', 'source': 'live'}]
+
+    ns['_fetch_taifex_json_cached'] = fake_cached_fetch
+    st_proxy = {}
+    res_proxy = ns['_fetch_taifex_openapi_json']('IndexFuturesAndOptionsMargining', status_out=st_proxy)
+    assert res_proxy == [{'Contract': 'TX', 'source': 'proxy'}]
+    assert st_proxy.get('source') == 'proxy'
+    assert calls == ['https://taifex-proxy.example.workers.dev/v1/IndexFuturesAndOptionsMargining']
+
+    calls.clear()
+    should_fail['proxy'] = True
+    st_fallback = {}
+    res_fallback = ns['_fetch_taifex_openapi_json']('IndexFuturesAndOptionsMargining', status_out=st_fallback)
+    assert res_fallback == [{'Contract': 'TX', 'source': 'live'}]
+    assert st_fallback.get('source') == 'live'
+    assert calls == [
+        'https://taifex-proxy.example.workers.dev/v1/IndexFuturesAndOptionsMargining',
+        'https://openapi.taifex.com.tw/v1/IndexFuturesAndOptionsMargining',
+    ]
+
+    # Verify the actual cached helper declaration uses ttl=60 and has no try/except swallowing errors.
+    cached_node = _func_node(tree, '_fetch_taifex_json_cached')
+    cached_src = ast.get_source_segment(source, cached_node)
+    assert 'raise_for_status()' in cached_src
+    assert 'try:' not in cached_src
+    assert any(
+        isinstance(dec, ast.Call) and 'ttl=60' in ast.get_source_segment(source, dec)
+        for dec in cached_node.decorator_list
+    )
+
+    # 3. Unified snapshot fetched_at format (Asia/Taipei YYYY/MM/DD HH:MM:SS)
+    assert ns['_format_taifex_snapshot_time']('2027-01-02T22:11:51+08:00') == '2027/01/02 22:11:51'
+    assert ns['_format_taifex_snapshot_time']('2027-01-02T14:11:51Z') == '2027/01/02 22:11:51'
+    assert ns['_format_taifex_snapshot_time'](None) == '—'
+    assert ns['_format_taifex_snapshot_time']('') == '—'
+    assert ns['_format_taifex_snapshot_time']('not-a-timestamp') == 'not-a-timestamp'
+
+    # 4. Log fixes: nanosecond warning floor + yfinance period='7d'
+    assert "values['snapshot_ts'] = parsed_ts.floor('us').tz_localize(None).to_pydatetime()" in source
+    ns_ts = pd.Timestamp('2027-01-02 14:51:07.123456789', tz='Asia/Taipei')
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        dt_val = ns_ts.floor('us').tz_localize(None).to_pydatetime()
+    assert dt_val.microsecond == 123456
+    assert not any('Discarding nonzero nanoseconds' in str(w.message) for w in caught)
+
+    overseas_src = ast.get_source_segment(source, _func_node(tree, 'fetch_opening_overseas_signals'))
+    assert "period='7d'" in overseas_src
+    assert "period='5d'" not in overseas_src
