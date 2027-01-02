@@ -1,8 +1,23 @@
 # Stock-app 專案狀態
 
-## 2027-01-03 新增 Google Cloud Run（`asia-east1`）期交所轉發代理（待部署／待驗收）
+## 2027-01-03 改採零費用本機台灣 IP 快照同步（`--skip-unchanged` 與 PowerShell 排程腳本）
 
-- 基準 `main` `bf3cbd2`（PR #228 合併後狀態提交）；功能分支 `feat/taifex-cloud-run-proxy`（已建立 PR，待 CI／合併）。嚴格未更動 `app.py`、任何 `inspect.getsource` 策略指紋函式、`short_wave_v4.py`、`stock_day.py`、`futures_day.py`、`model_tracking.py`、`index_policy.json`、`google_apps_script.gs` 或歷史交易資料。
+- 功能程式基準 `2e7c03c`；基準 `main` `de304ae`（PR #229 合併後）；功能分支 `feat/local-taifex-snapshot-sync`（已合併刪除）。未更動 `app.py`、任何 `inspect.getsource` 策略指紋函式、`short_wave_v4.py`、`stock_day.py`、`futures_day.py`、`model_tracking.py`、`index_policy.json`、`google_apps_script.gs` 或歷史交易資料。
+- **決策**：使用者選擇不綁卡、完全零費用方案，暫緩 Google Cloud Run 部署；已建立之空 GCP 專案 `stock-app-taifex-proxy`（`951737317798`）未連結帳單帳戶亦未啟用任何收費 API，維持閒置零費用狀態。
+- **變更內容**：
+  1. `scripts/update_taifex_snapshot.py`：新增 `--skip-unchanged` 旗標與 `_load_existing_endpoints()`，若 4 個端點資料與既有快照一致則略過重寫（保留 `fetched_at`，避免假日無意義提交）。
+  2. `scripts/sync_taifex_snapshot_local.ps1`：新增 Windows PowerShell 5.1 本機同步腳本，有異動時僅提交並推送 `data/taifex_openapi_snapshot.json.gz`（支援 `-CreatePR`；檔頭含平日 `17:30` `schtasks /Create` 排程範例）。
+  3. `.github/workflows/update-taifex-snapshot.yml`：同步加上 `--skip-unchanged`。
+  4. `tests/test_futures_table_price_stream_fixes.py`：新增 `test_update_taifex_snapshot_skip_unchanged`。
+- **驗證紀錄**：
+  - 本機：`python -m py_compile`、`ruff check --select=E9,F63,F7,F82`（`All checks passed!`）、PowerShell 語法檢查（`PS1 SYNTAX OK`）、`pytest -q tests/test_futures_table_price_stream_fixes.py`（**13 passed in 43.77s**）。
+  - 實機台灣 IP `python scripts/update_taifex_snapshot.py --skip-unchanged`：4 個端點全數正常抓回（300 / 27 / 31 / 2170 筆）並輸出 `no data changes; keeping existing snapshot`。
+  - [PR #230](https://github.com/TsunaXX/Stock-app/pull/230) 已以 merge commit 合併至 `main` `7bcb499`；[CI](https://github.com/TsunaXX/Stock-app/actions/runs/53328027098) Python 3.12（`9m23s`）、Python 3.14（`8m18s`）與 [mirror](https://github.com/TsunaXX/Stock-app/actions/runs/53327994966/job/165151723017)（`6s`）全數通過。
+- **狀態**：已合併至 `main`（`7bcb499`）；待使用者依需要於 Windows 工作排程器註冊 `scripts/sync_taifex_snapshot_local.ps1`（或手動執行更新）。
+
+## 2027-01-03 新增 Google Cloud Run（`asia-east1`）期交所轉發代理（已合併／暫緩部署）
+
+- 功能程式基準 `af4ba1f`；基準 `main` `bf3cbd2`（PR #228 合併後狀態提交）；功能分支 `feat/taifex-cloud-run-proxy`（已合併刪除）。嚴格未更動 `app.py`、任何 `inspect.getsource` 策略指紋函式、`short_wave_v4.py`、`stock_day.py`、`futures_day.py`、`model_tracking.py`、`index_policy.json`、`google_apps_script.gs` 或歷史交易資料。
 - **背景**：Cloudflare Worker（`taifex-proxy.w7653059.workers.dev`）於海外節點呼叫 `openapi.taifex.com.tw` 時仍遭期交所 WAF 回傳 HTTP 403，僅台灣節點可回 200；改建立部署於 Google Cloud Run 台灣彰化機房（`asia-east1`）的極簡轉發代理。
 - **變更內容**：
   1. **`cloud-run/taifex-proxy/`**：新增 `main.py`、`requirements.txt`（鎖定 `flask==3.1.0`、`gunicorn==23.0.0`、`requests==2.34.2`、`curl_cffi==0.16.0`）、`Dockerfile`（`python:3.12-slim`、`gunicorn --bind 0.0.0.0:${PORT:-8080} --workers 1 --threads 4 --timeout 30 main:app`）、`.dockerignore` 與 `README.md`（含 `asia-east1` 部署指令、驗證與 Streamlit Secrets 設定說明）。
@@ -11,7 +26,8 @@
   2. **測試（`tests/test_taifex_cloud_run_proxy.py`）**：以 mock 驗證 `/healthz` 200、非 GET 405、非白名單 404、白名單首次 `MISS`／60 秒內 `HIT`／逾時重新抓取、`requests` 403／逾時自動切換 `curl_cffi` 且失敗不快取、空陣列或非 list 回應拒絕快取。
 - **驗證紀錄**：
   - 本機：`python -m py_compile cloud-run/taifex-proxy/main.py tests/test_taifex_cloud_run_proxy.py`、`ruff check cloud-run/taifex-proxy/main.py tests/test_taifex_cloud_run_proxy.py --select=E9,F63,F7,F82`（`All checks passed!`）、`pytest -q tests/test_taifex_cloud_run_proxy.py`（**13 passed in 0.30s**）。
-- **狀態**：待合併／待部署／待驗收（本機未安裝 `gcloud` CLI，停在 PR 建立完成；部署至 `asia-east1` 後須實測 4 個端點並更新 Streamlit Cloud Secrets `taifex_openapi_proxy_url`）。
+  - [PR #229](https://github.com/TsunaXX/Stock-app/pull/229) 已以 merge commit 合併至 `main` `de304ae`；[CI](https://github.com/TsunaXX/Stock-app/actions/runs/53324194808) Python 3.12（`11m12s`）、Python 3.14（`8m46s`）與 [mirror](https://github.com/TsunaXX/Stock-app/actions/runs/53324171329/job/165139565185)（`7s`）全數通過。
+- **狀態**：已合併至 `main`（`de304ae`）；本機已安裝 `gcloud` `596.0.2` 並建立空專案 `stock-app-taifex-proxy`（`951737317798`），但因使用者改採零費用本機快照更新方案，**暫緩連結帳單與部署**（未產生任何費用）。
 
 ## 2027-01-02 部署期交所 Cloudflare Worker 轉發代理、串接快取、統一抓取時間與修復 LOG 異常
 
