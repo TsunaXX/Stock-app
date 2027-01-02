@@ -5723,6 +5723,8 @@ def render_hourly_index_plan(hourly, live_price, fresh, daily_atr, quantity, mod
             status_prefix = f"訊號失效（{card_model.get('失效原因') or card_model.get('訊號失效原因') or '訊號失效'}）"
         elif card_model and card_model.get('模擬進場價') is not None:
             status_prefix = f"已鎖定進場（模擬進場 {card_model['模擬進場價']:,.0f}）"
+        elif plan_data.get('closed_reference'):
+            status_prefix = '休市參考（開盤後恢復即時追蹤）'
         else:
             hit = fresh and live_price is not None and (live_price >= entry_v if p_dir == '偏多' else live_price <= entry_v)
             status_prefix = '已觸及確切觸發價' if hit else ('等待觸價' if fresh else '等待最新串流')
@@ -5754,12 +5756,19 @@ def render_hourly_index_plan(hourly, live_price, fresh, daily_atr, quantity, mod
     direction = hourly['direction']
     color = {'偏多': '#ff4b4b', '偏空': '#00c853'}.get(direction, '#ffc107')
     is_forming = bool(hourly.get('forming'))
+    is_closed_ref = bool(hourly.get('closed_reference'))
     if is_forming:
         mins = int(hourly.get('forming_minutes') or 0)
         bar_end = hourly.get('bar_end') or hourly['source_time']
         st.markdown(
             f"<div style='font-size:14px;color:#cbd5e1'><strong style='color:{color}'>{direction}</strong>"
             f"｜進行中 60 分 K（已形成 {mins} 分，預計 {bar_end:%H:%M} 收 K）｜EMA5 {hourly['ema']:,.0f}</div>",
+            unsafe_allow_html=True,
+        )
+    elif is_closed_ref:
+        st.markdown(
+            f"<div style='font-size:14px;color:#cbd5e1'><strong style='color:{color}'>{direction}</strong>"
+            f"｜完成 K 棒 {hourly['source_time']:%Y/%m/%d %H:%M}（休市參考）｜EMA5 {hourly['ema']:,.0f}</div>",
             unsafe_allow_html=True,
         )
     else:
@@ -5786,7 +5795,8 @@ def render_hourly_index_plan(hourly, live_price, fresh, daily_atr, quantity, mod
             st.caption(line)
         return
     if 'entry' not in hourly:
-        st.info(hourly.get('wait_reason', '均線方向未一致，先觀察。'))
+        default_wait = '休市參考：最近完成 60 分 K 均線方向未一致，開盤後再觀察。' if is_closed_ref else '均線方向未一致，先觀察。'
+        st.info(hourly.get('wait_reason', default_wait))
         if preview and 'entry' in preview:
             p_dir = preview['direction']
             p_color = {'偏多': '#ff4b4b', '偏空': '#00c853'}.get(p_dir, '#ffc107')
@@ -5802,14 +5812,17 @@ def render_hourly_index_plan(hourly, live_price, fresh, daily_atr, quantity, mod
                 preview,
                 '｜盤中先行判讀（尚未收滿 60 分 K，依目前已形成高低點與完成 60 分 ATR 試算；60 分 K 模型待完整收 K 後追蹤）。',
             )
-        elif rt_info and callable(_strip):
+        elif rt_info and callable(_strip) and not is_closed_ref:
             _strip(rt_info)
         return
     caption_suffix = (
         '｜盤中先行判讀（尚未收滿 60 分 K，依目前已形成高低點與完成 60 分 ATR 試算；60 分 K 模型待完整收 K 後追蹤）。'
-        if is_forming else '｜綜合日線費波撐壓、最近完成 60 分 K 高低點及 ATR（1 小時窗口）。'
+        if is_forming else (
+            '｜休市期間沿用最近完成 60 分 K 判別趨勢與參考點位；開盤後自動切換即時追蹤。'
+            if is_closed_ref else '｜綜合日線費波撐壓、最近完成 60 分 K 高低點及 ATR（1 小時窗口）。'
+        )
     )
-    _render_cards(hourly, caption_suffix, card_model=model, show_rt_strip=not is_forming)
+    _render_cards(hourly, caption_suffix, card_model=model, show_rt_strip=not is_forming and not is_closed_ref)
     if preview:
         p_mins = int(preview.get('forming_minutes') or 0)
         line = f"進行中 60 分 K（已形成 {p_mins} 分）：{preview['direction']}｜EMA5 {preview['ema']:,.0f}"
@@ -6410,17 +6423,78 @@ def get_live_futures_snapshot(api, product='TMF', stream_only=False):
         return None
 
 
+def _fetch_taifex_openapi_json(endpoint, *, timeout=(5, 15)):
+    """Fetch one TAIFEX OpenAPI JSON list with clean headers and curl_cffi fallback."""
+    url = f'https://openapi.taifex.com.tw/v1/{endpoint}'
+    headers = {
+        'Accept': 'application/json, text/plain, */*',
+        'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'Referer': 'https://openapi.taifex.com.tw/',
+        'If-Modified-Since': 'Mon, 26 Jul 1997 05:00:00 GMT',
+        'Cache-Control': 'no-cache',
+    }
+    last_error = None
+    for attempt in range(2):
+        try:
+            response = requests.get(
+                url,
+                headers=headers,
+                params={'_': int(time.time())} if attempt else None,
+                timeout=timeout,
+            )
+            response.raise_for_status()
+            response.encoding = 'utf-8-sig'
+            payload = response.json()
+            if not isinstance(payload, list) or not payload:
+                raise ValueError('期交所回傳空白或非預期格式')
+            return payload
+        except (requests.RequestException, ValueError, json.JSONDecodeError) as exc:
+            last_error = exc
+            if attempt < 1:
+                time.sleep(0.5 * (attempt + 1))
+    try:
+        from curl_cffi import requests as cffi_requests
+        response = cffi_requests.get(
+            url,
+            headers=headers,
+            impersonate='chrome',
+            timeout=15,
+        )
+        if response.status_code != 200:
+            raise ValueError(f'HTTP {response.status_code}')
+        payload = response.json()
+        if not isinstance(payload, list) or not payload:
+            raise ValueError('期交所回傳空白或非預期格式')
+        return payload
+    except ImportError:
+        pass
+    except Exception as exc:
+        last_error = exc
+    raise RuntimeError(f'{endpoint} 連線失敗：{last_error}')
+
+
 @st.cache_data(ttl=300, max_entries=1, show_spinner=False)
 def fetch_taifex_index_margin_map():
     """Read current initial margin requirements from the TAIFEX OpenAPI."""
     margin_map = {}
     try:
-        response = requests.get(
-            'https://openapi.taifex.com.tw/v1/IndexFuturesAndOptionsMargining',
-            headers={'accept': 'application/json', 'If-Modified-Since': 'Mon, 26 Jul 1997 05:00:00 GMT'},
-            timeout=8,
-        )
-        for item in response.json() if response.status_code == 200 else []:
+        fetcher = globals().get('_fetch_taifex_openapi_json')
+        if callable(fetcher):
+            items = fetcher('IndexFuturesAndOptionsMargining')
+        else:
+            response = requests.get(
+                'https://openapi.taifex.com.tw/v1/IndexFuturesAndOptionsMargining',
+                headers={
+                    'Accept': 'application/json',
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+                    'Referer': 'https://openapi.taifex.com.tw/',
+                    'If-Modified-Since': 'Mon, 26 Jul 1997 05:00:00 GMT',
+                },
+                timeout=(5, 12),
+            )
+            items = response.json() if response.status_code == 200 else []
+        for item in items:
             raw_name = str(item.get('Contract', '')).replace(' ', '')
             raw_margin = str(item.get('InitialMargin', '0')).replace(',', '')
             try:
@@ -6431,7 +6505,7 @@ def fetch_taifex_index_margin_map():
                 margin_map['TMF'] = margin
             elif raw_name == 'TX' or '臺股期貨' in raw_name or '台指期貨' in raw_name:
                 margin_map['TX'] = margin
-    except (requests.RequestException, ValueError, TypeError):
+    except (requests.RequestException, ValueError, TypeError, RuntimeError):
         pass
     return margin_map
 
@@ -9145,6 +9219,8 @@ def calculate_operation_snapshot(seed_data, api, entry_profile, state, backgroun
     if state.get('include_hourly') and api is not None and time.monotonic() >= state.get('hourly_retry', 0):
         state['hourly_retry'] = time.monotonic() + 30
         now_tw = datetime.now(pytz.timezone('Asia/Taipei')).replace(tzinfo=None)
+        market_open_fn = globals().get('model_market_open')
+        is_market_open = bool(market_open_fn({'市場': '期貨', '交易時段': '日盤+夜盤'})) if callable(market_open_fn) else True
         def _is_fresh_hour(item):
             if not item or not item.get('source_time'):
                 return False
@@ -9157,6 +9233,19 @@ def calculate_operation_snapshot(seed_data, api, entry_profile, state, backgroun
             hourly = calculate_hourly_index_plan(get_cached_index_minutes(api, '60min', 'TMF'), plan)
         except (TypeError, ValueError, KeyError, AttributeError):
             hourly = None  # Never use an unverifiable bar to confirm a new trade.
+        if (not is_market_open and not hourly and state.get('hourly') is None
+                and not state.get('_closed_hourly_waited')):
+            state['_closed_hourly_waited'] = True
+            near_fn = globals().get('get_near_futures_contract')
+            hist_fn = globals().get('get_strategy_intraday_history')
+            if callable(near_fn) and callable(hist_fn):
+                try:
+                    tmf_contract = near_fn(api, 'TMF')
+                    if tmf_contract is not None:
+                        hist_fn(api, tmf_contract, 'futures', wait=True, copy_result=False)
+                        hourly = calculate_hourly_index_plan(get_cached_index_minutes(api, '60min', 'TMF'), plan)
+                except Exception:
+                    hourly = None
         extra = {}
         forming_fn = globals().get('calculate_forming_hourly_index_plan')
         if callable(forming_fn):
@@ -9176,12 +9265,15 @@ def calculate_operation_snapshot(seed_data, api, entry_profile, state, backgroun
             chosen = completed_alt
         elif fresh_forming is not None:
             chosen = fresh_forming
+        elif not is_market_open:
+            fallback_hour = hourly or completed_alt or forming_alt
+            chosen = {**fallback_hour, 'closed_reference': True, 'forming': False} if fallback_hour else None
         else:
             chosen = None
         if chosen is None:
             state.pop('hourly', None)
         else:
-            if not chosen.get('forming') and fresh_forming is not None:
+            if not chosen.get('forming') and not chosen.get('closed_reference') and fresh_forming is not None:
                 chosen = {**chosen, 'forming_preview': fresh_forming}
             state['hourly'] = chosen
     return {'plan': plan, 'thermometer_data': thermometer_data,
@@ -9292,7 +9384,7 @@ def index_timeframe_specs(snapshot, quantity, profile, costs, version):
                     })
                     specs.append(spec15)
         if (snapshot.get('fresh') and snapshot.get('plan') and hour.get('entry')
-                and not hour.get('forming')
+                and not hour.get('forming') and not hour.get('closed_reference')
                 and str(live.get('contract_code', '')).startswith('TMF')):
             baseline60 = index_rt.build_60m_locked_baseline(hour, snapshot['plan'], now_tw, cfg)
             if baseline60 is not None:
@@ -9338,7 +9430,7 @@ def index_timeframe_specs(snapshot, quantity, profile, costs, version):
                     specs.append(spec60)
         return specs
     if (not snapshot.get('fresh') or not snapshot.get('plan') or not hour.get('entry')
-            or hour.get('forming')
+            or hour.get('forming') or hour.get('closed_reference')
             or not str(live.get('contract_code', '')).startswith('TMF')):
         return specs
     # A fresh quote cannot make an expired completed candle valid.
@@ -19283,10 +19375,22 @@ def render_futures_strategy_explanation():
 def fetch_futures_list():
     errors = []
     try:
-        url = "https://openapi.taifex.com.tw/v1/SingleStockFuturesMargining"
-        r = requests.get(url, headers={'accept': 'application/json'}, timeout=5)
-        if r.status_code == 200:
-            data = r.json()
+        fetcher = globals().get('_fetch_taifex_openapi_json')
+        if callable(fetcher):
+            data = fetcher('SingleStockFuturesMargining')
+        else:
+            url = "https://openapi.taifex.com.tw/v1/SingleStockFuturesMargining"
+            r = requests.get(
+                url,
+                headers={
+                    'Accept': 'application/json',
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+                    'Referer': 'https://openapi.taifex.com.tw/',
+                },
+                timeout=(5, 12),
+            )
+            data = r.json() if r.status_code == 200 else []
+        if data:
             stock_contracts = {}
             for item in data:
                 code = str(item.get("UnderlyingSecurityCode", "")).strip()
@@ -19301,7 +19405,7 @@ def fetch_futures_list():
                 futures_dict[code] = "✅(有小型)" if len(contracts) > 1 else "✅"
             if futures_dict:
                 return futures_dict
-    except (requests.RequestException, ValueError, TypeError) as exc:
+    except (requests.RequestException, ValueError, TypeError, RuntimeError) as exc:
         errors.append(type(exc).__name__)
 
     try:
@@ -19767,13 +19871,17 @@ def fetch_futures_strategy_universe(rollover_key=None):
     }
     headers = {
         'Accept': 'application/json, text/plain, */*',
-        'User-Agent': 'Mozilla/5.0 (compatible; StockApp/1.0; +https://openapi.taifex.com.tw/)',
+        'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
         'Referer': 'https://openapi.taifex.com.tw/',
+        'If-Modified-Since': 'Mon, 26 Jul 1997 05:00:00 GMT',
         'Cache-Control': 'no-cache',
-        'Referer': 'https://www.tpex.org.tw/zh-tw/announce/market/disposal.html',
     }
 
     def fetch_endpoint(endpoint):
+        fetcher = globals().get('_fetch_taifex_openapi_json')
+        if callable(fetcher):
+            return fetcher(endpoint)
         url = f'https://openapi.taifex.com.tw/v1/{endpoint}'
         last_error = None
         for attempt in range(2):
@@ -28056,6 +28164,11 @@ def _model_display_value(value, column=''):
         return json.dumps(value, ensure_ascii=False, default=str)
     if isinstance(value, str) and value.strip().casefold() in {'', 'none', 'nan', 'nat', '<na>'}:
         return None
+    if column in ('計畫類型', '週期', '項目', '計畫') and isinstance(value, str):
+        tf_map = {'短波5分K': '5M', '日線／15分K': '15M', '日線／60分K': '60M'}
+        stripped = value.strip()
+        if stripped in tf_map:
+            return tf_map[stripped]
     try:
         if pd.isna(value):
             return None
@@ -28106,7 +28219,9 @@ def _model_history_overview(frame):
             str(code or '') + ((' ' + str(name)) if name else '')
             for code, name in zip(codes.fillna(''), names.fillna(''))
         ]
-    first = ['交易日', '商品', '計畫來源', '計畫類型', '週期', '盤別', '策略類型', '策略情境', '方向', '執行階段', '交易狀態', '狀態說明', '績效分類', '狀態', '進場次數', '觸發方式', '原始RR', '淨RR', '計畫可執行性', '新訊號觸發狀態', '預期整數觸發價', '模擬進場價', '紀錄成交價', '原始停損點數', '模擬出場價', '出場價', '實際R倍數', '保利價', '保利淨額', '保利狀態', '出場原因', '失效原因', '停損價', '停損淨損益', '交易成本', '模擬損益', '停損淨額差異', '資料缺口', '策略版本', '最後進場等待原因', '訊號失效原因', '未進場分類', '事件數']
+    if '計畫類型' in result.columns and '週期' in result.columns:
+        result = result.drop(columns=['週期'])
+    first = ['交易日', '商品', '計畫來源', '計畫類型', '盤別', '策略類型', '策略情境', '方向', '執行階段', '交易狀態', '狀態說明', '績效分類', '狀態', '進場次數', '觸發方式', '原始RR', '淨RR', '計畫可執行性', '新訊號觸發狀態', '預期整數觸發價', '模擬進場價', '紀錄成交價', '原始停損點數', '模擬出場價', '出場價', '實際R倍數', '保利價', '保利淨額', '保利狀態', '出場原因', '失效原因', '停損價', '停損淨損益', '交易成本', '模擬損益', '停損淨額差異', '資料缺口', '策略版本', '最後進場等待原因', '訊號失效原因', '未進場分類', '事件數']
     columns = [column for column in first if column in result.columns and (column != '狀態' or '交易狀態' not in result.columns)]
     return result[columns], result[columns + [column for column in result.columns if column not in columns]]
 
@@ -28237,7 +28352,7 @@ def _model_display_frame(frame, color=True):
             return neutral
         except (TypeError, ValueError):
             text = str(value or '')
-            if column == '週期':
+            if column in ('計畫類型', '週期', '項目', '計畫'):
                 tf_colors = globals().get('INDEX_TIMEFRAME_COLORS') or {'5M': '#38bdf8', '15M': '#c084fc', '60M': '#fb923c'}
                 tf_map = {'短波5分K': '5M', '日線／15分K': '15M', '日線／60分K': '60M'}
                 tf_key = tf_map.get(text.strip(), text.strip().upper())
@@ -34222,16 +34337,22 @@ with tab2:
             # ---------------- 回呼函數定義 ----------------
             def sync_taifex_margin():
                 try:
-                    url = 'https://openapi.taifex.com.tw/v1/IndexFuturesAndOptionsMargining'
-                    headers = {
-                        'accept': 'application/json',
-                        'If-Modified-Since': 'Mon, 26 Jul 1997 05:00:00 GMT',
-                        'Cache-Control': 'no-cache',
-                        'Pragma': 'no-cache'
-                    }
-                    r = requests.get(url, headers=headers, timeout=5)
-                    if r.status_code == 200:
-                        data = r.json()
+                    fetcher = globals().get('_fetch_taifex_openapi_json')
+                    if callable(fetcher):
+                        data = fetcher('IndexFuturesAndOptionsMargining')
+                    else:
+                        url = 'https://openapi.taifex.com.tw/v1/IndexFuturesAndOptionsMargining'
+                        headers = {
+                            'Accept': 'application/json',
+                            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+                            'Referer': 'https://openapi.taifex.com.tw/',
+                            'If-Modified-Since': 'Mon, 26 Jul 1997 05:00:00 GMT',
+                            'Cache-Control': 'no-cache',
+                            'Pragma': 'no-cache',
+                        }
+                        r = requests.get(url, headers=headers, timeout=(5, 12))
+                        data = r.json() if r.status_code == 200 else []
+                    if data:
                         res = {}
                         sync_date = ""
                         for item in data:
@@ -34277,10 +34398,23 @@ with tab2:
                 group_level_map = {}   # 新增
                 maint_map = {}         # 新增
                 try:
-                    url_pct = "https://openapi.taifex.com.tw/v1/SingleStockFuturesMargining"
-                    r_pct = requests.get(url_pct, headers={'accept': 'application/json', 'If-Modified-Since': 'Mon, 26 Jul 1997 05:00:00 GMT'}, timeout=5)
-                    if r_pct.status_code == 200:
-                        data = r_pct.json()
+                    fetcher = globals().get('_fetch_taifex_openapi_json')
+                    if callable(fetcher):
+                        data = fetcher('SingleStockFuturesMargining')
+                    else:
+                        url_pct = "https://openapi.taifex.com.tw/v1/SingleStockFuturesMargining"
+                        r_pct = requests.get(
+                            url_pct,
+                            headers={
+                                'Accept': 'application/json',
+                                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+                                'Referer': 'https://openapi.taifex.com.tw/',
+                                'If-Modified-Since': 'Mon, 26 Jul 1997 05:00:00 GMT',
+                            },
+                            timeout=(5, 12),
+                        )
+                        data = r_pct.json() if r_pct.status_code == 200 else []
+                    if data:
                         stock_contracts = {}
                         for item in data:
                             code = str(item.get("UnderlyingSecurityCode", "")).strip()
@@ -34310,7 +34444,7 @@ with tab2:
                         for code, contracts in stock_contracts.items():
                             if len(contracts) > 1:
                                 has_small_set.add(code)
-                except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
+                except (requests.RequestException, ValueError, TypeError, KeyError, RuntimeError) as exc:
                     logger.warning("個股期貨保證金暫時無法取得：%s", type(exc).__name__)
                 return margin_map, maint_map, group_level_map, has_small_set, sync_date
 

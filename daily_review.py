@@ -114,4 +114,17 @@ def render_review(st, records):
         if r['measured']:
             st.caption(f"平均浮盈回吐 {r['giveback']:.2f}R｜曾達 1R 後淨虧 {r['lost']} 筆（可計算 {r['measured']} 筆）")
         st.caption('沿用上方篩選與計畫交易日，按結案順序計算。浮盈使用標的點位，滑價已反映於成交價。各分類分別統計，請勿加總。')
-        st.dataframe(r['details'], hide_index=True, width='stretch')
+        import pandas as pd
+        tf_map = {'短波5分K': '5M', '日線／15分K': '15M', '日線／60分K': '60M'}
+        tf_colors = {'5M': '#38bdf8', '15M': '#c084fc', '60M': '#fb923c'}
+        detail_df = pd.DataFrame(r['details'])
+        if '項目' in detail_df.columns:
+            detail_df['項目'] = detail_df['項目'].map(lambda v: tf_map.get(str(v).strip(), v))
+            styled_details = detail_df.style.map(
+                lambda v: f'color: {tf_colors[str(v).strip().upper()]}; font-weight: 700'
+                if str(v).strip().upper() in tf_colors else '',
+                subset=['項目'],
+            )
+            st.dataframe(styled_details, hide_index=True, width='stretch')
+        else:
+            st.dataframe(detail_df, hide_index=True, width='stretch')

@@ -642,3 +642,54 @@ def test_collect_futures_quote_map_empty_clears_scope_and_bypasses_throttle_on_c
     # Empty target_keys clears the scope immediately.
     ns['_collect_futures_quote_map'](universe, set(), throttle_seconds=60.0, scope='stock_linked_futures')
     assert synced[-1] == ('stock_linked_futures', [])
+
+
+def test_taifex_openapi_helper_clean_headers_and_cffi_fallback(monkeypatch):
+    import json
+    import sys
+    import time as time_mod
+    import requests
+
+    source, tree = _load_app_tree()
+    univ_src = ast.get_source_segment(source, _func_node(tree, 'fetch_futures_strategy_universe'))
+    assert 'tpex.org.tw' not in univ_src
+    assert 'openapi.taifex.com.tw' in univ_src
+
+    ns = {'requests': requests, 'time': time_mod, 'json': json}
+    _exec_funcs(tree, ['_fetch_taifex_openapi_json'], ns)
+    seen_headers = []
+
+    class FakeResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+            self.encoding = None
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise requests.HTTPError(f'HTTP {self.status_code}')
+
+        def json(self):
+            return self._payload
+
+    def fail_requests_get(url, headers=None, params=None, timeout=None):
+        seen_headers.append(dict(headers or {}))
+        return FakeResp(403, [])
+
+    cffi_calls = []
+    fake_cffi_requests = SimpleNamespace(
+        get=lambda url, headers=None, impersonate=None, timeout=None: (
+            cffi_calls.append((url, impersonate, dict(headers or {})))
+            or FakeResp(200, [{'Contract': 'TX', 'InitialMargin': '701000'}])
+        )
+    )
+    monkeypatch.setattr(ns['requests'], 'get', fail_requests_get)
+    monkeypatch.setattr(ns['time'], 'sleep', lambda _s: None)
+    monkeypatch.setitem(sys.modules, 'curl_cffi', SimpleNamespace(requests=fake_cffi_requests))
+
+    data = ns['_fetch_taifex_openapi_json']('IndexFuturesAndOptionsMargining')
+    assert data == [{'Contract': 'TX', 'InitialMargin': '701000'}]
+    assert len(seen_headers) == 2
+    assert all('openapi.taifex.com.tw' in h.get('Referer', '') for h in seen_headers)
+    assert all('tpex.org.tw' not in h.get('Referer', '') for h in seen_headers)
+    assert len(cffi_calls) == 1 and cffi_calls[0][1] == 'chrome'

@@ -460,3 +460,82 @@ def test_2027_holidays_and_new_year_night_session_open():
     now_tw = pytz.timezone('Asia/Taipei').localize(datetime.datetime(2027, 1, 1, 1, 52))
     assert ns['model_market_open']({'市場': '期貨', '交易時段': '日盤+夜盤'}, now_tw) is True
     assert ns['get_futures_trading_date'](now_tw).date() == datetime.date(2027, 1, 4)
+
+
+def test_closed_market_shows_historical_60m_reference_without_model_spec():
+    import datetime, pytz, index_policy
+    ns = load_app_symbols(
+        'calculate_operation_snapshot', 'index_timeframe_specs', 'index_operation_model_specs',
+        'render_hourly_index_plan', 'get_stable_index_trade_plan', '_safe_number', '_format_compact_number', '_to_number',
+    )
+    old_end = pd.Timestamp('2027-01-01 05:00:00')
+    hist_60m = {
+        'direction': '偏多', 'source_time': old_end, 'ema': 22010.0,
+        'support': 21800.0, 'resistance': 22300.0,
+        'entry': 22050.0, 'stop': 21950.0, 'target': 22250.0,
+        'high': 22050.0, 'low': 21950.0,
+    }
+    waited = []
+    class FakeClock(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            dt = datetime.datetime(2027, 1, 2, 21, 30, 0)
+            return pytz.timezone('Asia/Taipei').localize(dt) if tz else dt
+    ns.update(
+        datetime=FakeClock,
+        _post_close_target_date=lambda: (None, datetime.date(2026, 12, 31)),
+        model_market_open=lambda *a: False,
+        merge_market_temperature_snapshot=lambda data, *a, **kw: data,
+        calculate_market_temperature=lambda data: {'score': 55.0, 'change': 50.0},
+        calculate_index_trade_plan=lambda *a: {
+            'direction': '偏多', 'latest': 22020.0, 'atr': 200.0, 'trigger': '突破',
+            'entry_level': 22000.0, 'invalidation': 21900.0, 'target': 22400.0,
+            'swing_low': 21600.0, 'swing_high': 22400.0,
+        },
+        get_live_futures_snapshot=lambda *a, **kw: None,
+        get_cached_futures_intraday_state=lambda *a, **kw: {'vwap': 22000.0},
+        evaluate_trade_entry_state=lambda *a, **kw: {'can_enter': False, 'permission': '休市'},
+        resolve_short_wave_direction=lambda *a: ('偏多', '休市'),
+        get_cached_short_wave_plan=lambda *a, **kw: None,
+        get_near_futures_contract=lambda api, product: SimpleNamespace(code='TMFA7'),
+        get_strategy_intraday_history=lambda api, contract, asset, wait=False, copy_result=False: (
+            waited.append(wait) or pd.DataFrame({'Close': [22000.0]})
+        ),
+        get_cached_index_minutes=lambda api, interval, product: (
+            pd.DataFrame({'Close': [22000.0]}) if waited else pd.DataFrame()
+        ),
+        calculate_hourly_index_plan=lambda data, plan: dict(hist_60m) if not data.empty else None,
+        operation_model_spec=lambda *a, **kw: {'計畫類型': a[1], '進場價': a[4], '進場許可': True, '條件快照': {}},
+        entry_economics=lambda *a: {'未建立原因': ''},
+    )
+    data = pd.DataFrame({'Close': [21900.0, 22020.0]}, index=pd.to_datetime(['2026-12-30', '2026-12-31']))
+    seed = [('加權', '^TWII', data, '快取', {'score': 55.0}), ('微台', 'TMF=F', data, '快取', {'score': 55.0})]
+    state = {'include_hourly': True}
+    snap = ns['calculate_operation_snapshot'](seed, object(), '積極（提早確認）', state, background=True)
+    assert snap['hourly'] is not None
+    assert snap['hourly'].get('closed_reference') is True
+    assert snap['hourly'].get('forming') is False
+    assert waited == [True]
+
+    # Must not emit any 60M model spec for a closed-market reference.
+    snap['index_policy'] = index_policy.current()
+    snap['live_snapshot'] = {'contract_code': 'TMFA7', 'price': 22020.0, 'updated': '2027-01-01T05:00:00+08:00'}
+    snap['fresh'] = True
+    specs = ns['index_timeframe_specs'](snap, 1, '積極（提早確認）', {}, 'V1.2')
+    assert not any(s.get('計畫類型') == '日線／60分K' for s in specs)
+
+    rendered = []
+    cards = []
+    ns['st'] = SimpleNamespace(
+        divider=lambda: None,
+        markdown=lambda text, **kw: rendered.append(str(text)),
+        caption=lambda text, **kw: rendered.append(str(text)),
+        info=lambda text, **kw: rendered.append(str(text)),
+    )
+    ns['render_index_plan_metric_cards'] = lambda items: cards.append(items)
+    ns['render_index_plan_risk_cards'] = lambda *a: None
+    ns['render_hourly_index_plan'](snap['hourly'], 22020.0, False, 200.0, 1)
+    output = '\n'.join(rendered)
+    assert '等待 60 分 K' not in output
+    assert '休市參考' in output
+    assert cards and len(cards[0]) == 4
