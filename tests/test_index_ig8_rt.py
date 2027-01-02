@@ -498,6 +498,8 @@ def test_apps_script_v21_plan_identity_compatibility():
 
 def test_timeframe_colors_and_uncapped_ui_contract():
     """Verify unified 5M/15M/60M timeframe colors in history table and removed risk-control expander."""
+    from decimal import Decimal, ROUND_HALF_UP
+    import numpy as np
     import pandas as pd
 
     src = (REPO_ROOT / 'app.py').read_text(encoding='utf8')
@@ -509,20 +511,33 @@ def test_timeframe_colors_and_uncapped_ui_contract():
         '_model_display_frame',
         '_model_time_text',
         '_model_number_text',
-        extra_globals={'pd': pd},
+        '_model_history_overview',
+        extra_globals={'pd': pd, 'np': np, 'Decimal': Decimal, 'ROUND_HALF_UP': ROUND_HALF_UP},
     )
+    overview, full = ns['_model_history_overview'](pd.DataFrame([
+        {'交易日': '2026-12-31', '代碼': 'TMFA7', '名稱': '微台', '計畫類型': '短波5分K', '週期': '5M', '方向': '偏多'},
+        {'交易日': '2026-12-31', '代碼': 'TMFA7', '名稱': '微台', '計畫類型': '日線／15分K', '週期': '15M', '方向': '偏空'},
+    ]))
+    assert '計畫類型' in overview.columns and '週期' not in overview.columns
+    assert '計畫類型' in full.columns and '週期' not in full.columns
+
     frame = pd.DataFrame([
-        {'週期': '5M', '方向': '偏多'},
-        {'週期': '15M', '方向': '偏空'},
-        {'週期': '60M', '方向': '偏多'},
+        {'週期': '5M', '計畫類型': '短波5分K', '項目': '短波5分K', '方向': '偏多'},
+        {'週期': '15M', '計畫類型': '日線／15分K', '項目': '日線／15分K', '方向': '偏空'},
+        {'週期': '60M', '計畫類型': '日線／60分K', '項目': '日線／60分K', '方向': '偏多'},
+        {'週期': '', '計畫類型': '股票當沖', '項目': '股票當沖', '方向': '偏多'},
     ])
     styled = ns['_model_display_frame'](frame)
     styled._compute()
+    assert styled.data['計畫類型'].tolist() == ['5M', '15M', '60M', '股票當沖']
+    assert styled.data['項目'].tolist() == ['5M', '15M', '60M', '股票當沖']
     cols = list(styled.data.columns)
-    tf_col = cols.index('週期')
-    assert '#38bdf8' in '; '.join(f'{k}: {v}' for k, v in styled.ctx[(0, tf_col)])
-    assert '#c084fc' in '; '.join(f'{k}: {v}' for k, v in styled.ctx[(1, tf_col)])
-    assert '#fb923c' in '; '.join(f'{k}: {v}' for k, v in styled.ctx[(2, tf_col)])
+    for col_name in ('週期', '計畫類型', '項目'):
+        col_idx = cols.index(col_name)
+        assert '#38bdf8' in '; '.join(f'{k}: {v}' for k, v in styled.ctx[(0, col_idx)])
+        assert '#c084fc' in '; '.join(f'{k}: {v}' for k, v in styled.ctx[(1, col_idx)])
+        assert '#fb923c' in '; '.join(f'{k}: {v}' for k, v in styled.ctx[(2, col_idx)])
+    assert '#38bdf8' not in '; '.join(f'{k}: {v}' for k, v in styled.ctx[(3, cols.index('計畫類型'))])
 
     # Check 60M card heading and 5M-aligned colors.
     rendered = []
