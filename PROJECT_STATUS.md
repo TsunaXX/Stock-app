@@ -1,5 +1,18 @@
 # Stock-app 專案狀態
 
+## 2027-01-03 新增 Google Cloud Run（`asia-east1`）期交所轉發代理（待部署／待驗收）
+
+- 基準 `main` `bf3cbd2`（PR #228 合併後狀態提交）；功能分支 `feat/taifex-cloud-run-proxy`（已建立 PR，待 CI／合併）。嚴格未更動 `app.py`、任何 `inspect.getsource` 策略指紋函式、`short_wave_v4.py`、`stock_day.py`、`futures_day.py`、`model_tracking.py`、`index_policy.json`、`google_apps_script.gs` 或歷史交易資料。
+- **背景**：Cloudflare Worker（`taifex-proxy.w7653059.workers.dev`）於海外節點呼叫 `openapi.taifex.com.tw` 時仍遭期交所 WAF 回傳 HTTP 403，僅台灣節點可回 200；改建立部署於 Google Cloud Run 台灣彰化機房（`asia-east1`）的極簡轉發代理。
+- **變更內容**：
+  1. **`cloud-run/taifex-proxy/`**：新增 `main.py`、`requirements.txt`（鎖定 `flask==3.1.0`、`gunicorn==23.0.0`、`requests==2.34.2`、`curl_cffi==0.16.0`）、`Dockerfile`（`python:3.12-slim`、`gunicorn --bind 0.0.0.0:${PORT:-8080} --workers 1 --threads 4 --timeout 30 main:app`）、`.dockerignore` 與 `README.md`（含 `asia-east1` 部署指令、驗證與 Streamlit Secrets 設定說明）。
+     - 僅允許 `GET`（其餘 `405`）；提供 `GET /healthz`（`200 {"status": "ok"}`）；白名單僅開放 `/v1/DailyMarketReportFut`、`/v1/SingleStockFuturesMargining`、`/v1/SingleStockFuturesETFMargining`、`/v1/IndexFuturesAndOptionsMargining`（其餘 `404`）。
+     - 先以 `requests` 抓取（精簡標頭 + `Referer: https://openapi.taifex.com.tw/`，`timeout=(5, 15)`），遇非 200 或例外自動 fallback 至 `curl_cffi`（`impersonate='chrome'`，僅帶精簡 `Accept`／`Accept-Language`，不覆寫 `User-Agent`）。驗證非空 JSON list 後才回傳 `application/json`，記憶體內快取 60 秒（僅快取 200 有效回應，不快取錯誤，附 `X-Cache: HIT/MISS`）。無 `flask` 環境（如根專案 CI）自動回退純標準庫 WSGI 共用相同路由邏輯。
+  2. **測試（`tests/test_taifex_cloud_run_proxy.py`）**：以 mock 驗證 `/healthz` 200、非 GET 405、非白名單 404、白名單首次 `MISS`／60 秒內 `HIT`／逾時重新抓取、`requests` 403／逾時自動切換 `curl_cffi` 且失敗不快取、空陣列或非 list 回應拒絕快取。
+- **驗證紀錄**：
+  - 本機：`python -m py_compile cloud-run/taifex-proxy/main.py tests/test_taifex_cloud_run_proxy.py`、`ruff check cloud-run/taifex-proxy/main.py tests/test_taifex_cloud_run_proxy.py --select=E9,F63,F7,F82`（`All checks passed!`）、`pytest -q tests/test_taifex_cloud_run_proxy.py`（**13 passed in 0.30s**）。
+- **狀態**：待合併／待部署／待驗收（本機未安裝 `gcloud` CLI，停在 PR 建立完成；部署至 `asia-east1` 後須實測 4 個端點並更新 Streamlit Cloud Secrets `taifex_openapi_proxy_url`）。
+
 ## 2027-01-02 部署期交所 Cloudflare Worker 轉發代理、串接快取、統一抓取時間與修復 LOG 異常
 
 - 功能程式基準 `2559bf6`；基準 `main` `886b03d`（PR #227 合併後狀態提交）；功能分支 `feat/taifex-worker-proxy-and-log-fixes`（已合併刪除）。未更動任何 `inspect.getsource` 策略指紋函式（`get_model_rules_version`、`get_operation_model_version`）、`short_wave_v4.py`、`stock_day.py`、`futures_day.py`、`model_tracking.py`、`index_policy.json`、`google_apps_script.gs` 或歷史交易資料。
