@@ -2,15 +2,16 @@
 
 ## 2027-01-02 修復期交所行情與保證金讀取異常、休市顯示 60 分 K 趨勢與計畫類型／週期去重配色
 
-- 基準 `main` `aeb3c80`（PR #225 合併後狀態提交）；功能分支 `fix/taifex-closed60m-and-plan-type-style`。未更動任何 `inspect.getsource` 策略指紋函式（`get_model_rules_version`、`get_operation_model_version`）、`index_policy.json` 或歷史交易資料。
+- 功能程式基準 `18529c5`；基準 `main` `aeb3c80`（PR #225 合併後狀態提交）；功能分支 `fix/taifex-closed60m-and-plan-type-style`（已合併刪除）。未更動任何 `inspect.getsource` 策略指紋函式（`get_model_rules_version`、`get_operation_model_version`）、`index_policy.json` 或歷史交易資料。
 - **變更內容**：
   1. **期交所 OpenAPI 行情與保證金讀取修正（`app.py`）**：新增共用 `_fetch_taifex_openapi_json(endpoint)`，統一使用正確 `https://openapi.taifex.com.tw/` `Referer`、瀏覽器 `User-Agent`、兩次重試與 `(5, 15)` 逾時，並在 `requests` 受阻（如 Cloudflare 403／逾時）時自動改用 `curl_cffi`（`impersonate='chrome'`）備援；移除 `fetch_futures_strategy_universe` 誤植之重複 `tpex.org.tw` `Referer`；`fetch_taifex_index_margin_map`、`fetch_futures_list`、`sync_taifex_margin`、`fetch_ssf_margin_info` 同步改用此共用 helper（保留 AST 隔離測試回退）。
   2. **指數操作計畫休市顯示 60 分 K 趨勢與參考點位（`app.py`）**：`calculate_operation_snapshot` 在休市時若尚無 60 分 K 快取，首輪以 `wait=True` 同步補載一次 `TMF` 歷史分 K，並將最近完成 60 分 K 標記 `closed_reference=True` 供畫面顯示（`index_timeframe_specs` 排除 `closed_reference`，絕不建立休市模型訊號或交易）；`render_hourly_index_plan` 改顯示 `完成 K 棒 ...（休市參考）`、`休市參考（開盤後恢復即時追蹤）` 及對應點位卡片與說明。
   3. **歷史明細去重與全站計畫類型／項目統一週期格式及配色（`app.py`、`daily_review.py`）**：`_model_history_overview` 在 `計畫類型` 存在時移除重複的 `週期` 欄（精簡與完整檢視同步）；`_model_display_value` 與 `_model_display_frame` 統一將 `計畫類型`／`週期`／`項目`／`計畫` 欄的 `短波5分K`→`5M`（`#38bdf8`）、`日線／15分K`→`15M`（`#c084fc`）、`日線／60分K`→`60M`（`#fb923c`）並加粗（非指數類型如 `股票當沖` 保持原樣）；`daily_review.py:render_review` 同步於明細顯示時轉換與上色 `項目` 欄（保留 `review()` 回傳資料不變）。
 - **測試與驗證**：
   - 新增／擴充：`tests/test_futures_table_price_stream_fixes.py`（`test_taifex_openapi_helper_clean_headers_and_cffi_fallback`）、`tests/test_index_background.py`（`test_closed_market_shows_historical_60m_reference_without_model_spec`）、`tests/test_index_ig8_rt.py`（擴充 `test_timeframe_colors_and_uncapped_ui_contract`）。
-  - 本機：`py_compile`、`ruff check --select=E9,F63,F7,F82`（`All checks passed!`）；`pytest` 相關套件既有 66 項通過，補齊測試 fixture 後 `test_timeframe_colors_and_uncapped_ui_contract`、`test_closed_market_shows_historical_60m_reference_without_model_spec` 與 `test_model_display_frame_keeps_blank_cells_arrow_compatible` 全數通過。
-- **狀態**：待 PR CI 通過後合併至 `main` 並於線上實機驗收。
+  - 本機：`py_compile`、`ruff check --select=E9,F63,F7,F82`（`All checks passed!`）；`pytest` 相關套件既有 66 項與 3 項新增／擴充回歸測試及 `test_model_display_frame_keeps_blank_cells_arrow_compatible` 全數通過。
+  - [PR #226](https://github.com/TsunaXX/Stock-app/pull/226) 已以 merge commit 合併至 `main` `e417d26`；[CI](https://github.com/TsunaXX/Stock-app/actions/runs/53304859761) Python 3.12（`9m22s`）、Python 3.14（`8m51s`）與 [mirror](https://github.com/TsunaXX/Stock-app/actions/runs/53304841145/job/165078614817)（`8s`）全數通過。
+- **狀態**：已合併至 `main`（`e417d26`）；正式部署與線上實機驗收：待部署／待驗收。
 
 ## 2027-01-01 修復開啟記錄新交易 `TypeError` 與股市行事曆 ISM 重複顯示
 
