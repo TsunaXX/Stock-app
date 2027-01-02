@@ -1,5 +1,20 @@
 # Stock-app 專案狀態
 
+## 2027-01-02 加入期交所 OpenAPI 官方備援快照與精簡 `curl_cffi` 標頭（解決雲端 HTTP 403）
+
+- 功能程式基準 `286db04`；基準 `main` `bd288a2`（PR #226 合併後狀態提交）；功能分支 `fix/taifex-openapi-snapshot-fallback`（已合併刪除）。未更動任何 `inspect.getsource` 策略指紋函式（`get_model_rules_version`、`get_operation_model_version`）、`short_wave_v4.py`、`stock_day.py`、`futures_day.py`、`model_tracking.py`、`index_policy.json`、`google_apps_script.gs` 或歷史交易資料。
+- **根因**：PR #226 部署後，Streamlit Cloud 美國機房 IP 仍遭 `openapi.taifex.com.tw` 的 Cloudflare 攔截，連同 `curl_cffi` 回傳 `HTTP 403`（且原實作對 `curl_cffi` 覆寫 `User-Agent`／`If-Modified-Since`，破壞其原生 TLS/HTTP2 指紋）。
+- **變更內容**：
+  1. **官方備援快照腳本與資料（`scripts/update_taifex_snapshot.py`、`data/taifex_openapi_snapshot.json.gz`）**：新增純標準庫抓取腳本（支援 `--allow-blocked` 遇封鎖時保留既有快照並正常結束）與壓縮快照（**62,619 bytes**，涵蓋 `SingleStockFuturesMargining` 300 筆、`SingleStockFuturesETFMargining` 27 筆、`IndexFuturesAndOptionsMargining` 31 筆、`DailyMarketReportFut` 2,170 筆）。
+  2. **期交所 OpenAPI 四層讀取機制（`app.py:_load_taifex_openapi_snapshot`、`_fetch_taifex_openapi_json`）**：① `requests` 移除 `If-Modified-Since`／`Cache-Control`／`_=` 查詢參數；② `curl_cffi` 僅帶精簡 `Accept`／`Accept-Language`（不覆寫 `User-Agent`），依序嘗試 `chrome`／`safari`；③ 支援選用 `TAIFEX_OPENAPI_PROXY_URL`（或 `st.secrets['taifex_openapi_proxy_url']`）；④ 若上述皆受阻，自動回退至 `data/taifex_openapi_snapshot.json.gz` 並透過 `status_out` 回報來源與 `fetched_at`。
+  3. **狀態透傳與畫面說明（`app.py:fetch_futures_strategy_universe`、`render_futures_strategy_room`）**：透傳 `snapshot_fallback`／`snapshot_fetched_at`／`snapshot_live_error`，啟用備援快照時於期貨戰略室顯示清晰說明（不含重複 403 警告）；既有的 `merge_futures_official_snapshot` 仍會保留 Google Sheet 上更新的 `saved_universe` 資料。
+  4. **自動同步工作流程（`.github/workflows/update-taifex-snapshot.yml`）**：排程週一至週五 `12:35 UTC`（台灣時間 `20:35`）及支援 `workflow_dispatch`，遇更新自動推送 `chore/auto-update-taifex-snapshot` 並建立／更新 PR（使用 `--allow-blocked`）。
+- **測試與驗證**：
+  - 擴充 `tests/test_futures_table_price_stream_fixes.py`（`test_taifex_openapi_helper_clean_headers_and_cffi_fallback`），驗證精簡 `curl_cffi` 標頭、雙重 403 自動回退備援快照與 4 個端點快照完整性。
+  - 本機：`python -m py_compile`、`ruff check --select=E9,F63,F7,F82`（`All checks passed!`）、`pytest` 相關套件（**27 passed in 60.46s**）。
+  - [PR #227](https://github.com/TsunaXX/Stock-app/pull/227) 已以 merge commit 合併至 `main` `239e82e`；[CI](https://github.com/TsunaXX/Stock-app/actions/runs/53308851242) Python 3.12（`9m33s`）、Python 3.14（`8m37s`）與 [mirror](https://github.com/TsunaXX/Stock-app/actions/runs/53308827058/job/165091132091)（`5s`）全數通過。
+- **狀態**：已合併至 `main`（`239e82e`）；正式部署與線上實機驗收：待部署／待驗收。
+
 ## 2027-01-02 修復期交所行情與保證金讀取異常、休市顯示 60 分 K 趨勢與計畫類型／週期去重配色
 
 - 功能程式基準 `18529c5`；基準 `main` `aeb3c80`（PR #225 合併後狀態提交）；功能分支 `fix/taifex-closed60m-and-plan-type-style`（已合併刪除）。未更動任何 `inspect.getsource` 策略指紋函式（`get_model_rules_version`、`get_operation_model_version`）、`index_policy.json` 或歷史交易資料。
