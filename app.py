@@ -6423,24 +6423,55 @@ def get_live_futures_snapshot(api, product='TMF', stream_only=False):
         return None
 
 
-def _fetch_taifex_openapi_json(endpoint, *, timeout=(5, 15)):
-    """Fetch one TAIFEX OpenAPI JSON list with clean headers and curl_cffi fallback."""
+def _load_taifex_openapi_snapshot(endpoint):
+    """Load one TAIFEX OpenAPI list from the bundled gzipped official snapshot."""
+    import gzip as _gzip
+    import json as _json
+    import os as _os
+
+    if '__file__' in globals():
+        snapshot_path = _os.path.join(
+            _os.path.dirname(_os.path.abspath(__file__)),
+            'data',
+            'taifex_openapi_snapshot.json.gz',
+        )
+    else:
+        snapshot_path = _os.path.join('data', 'taifex_openapi_snapshot.json.gz')
+    if not _os.path.exists(snapshot_path):
+        return None, None
+    try:
+        with _gzip.open(snapshot_path, 'rt', encoding='utf-8') as fh:
+            envelope = _json.load(fh)
+        if not isinstance(envelope, dict):
+            return None, None
+        endpoints = envelope.get('endpoints')
+        if not isinstance(endpoints, dict):
+            return None, None
+        payload = endpoints.get(endpoint)
+        if not isinstance(payload, list) or not payload:
+            return None, None
+        return payload, envelope.get('fetched_at')
+    except (OSError, ValueError, _json.JSONDecodeError):
+        return None, None
+
+
+def _fetch_taifex_openapi_json(endpoint, *, timeout=(5, 15), status_out=None):
+    """Fetch one TAIFEX OpenAPI JSON list with clean headers, curl_cffi, proxy, and snapshot fallbacks."""
+    import os as _os
+
     url = f'https://openapi.taifex.com.tw/v1/{endpoint}'
-    headers = {
+    req_headers = {
         'Accept': 'application/json, text/plain, */*',
         'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8',
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
         'Referer': 'https://openapi.taifex.com.tw/',
-        'If-Modified-Since': 'Mon, 26 Jul 1997 05:00:00 GMT',
-        'Cache-Control': 'no-cache',
     }
     last_error = None
     for attempt in range(2):
         try:
             response = requests.get(
                 url,
-                headers=headers,
-                params={'_': int(time.time())} if attempt else None,
+                headers=req_headers,
                 timeout=timeout,
             )
             response.raise_for_status()
@@ -6448,29 +6479,97 @@ def _fetch_taifex_openapi_json(endpoint, *, timeout=(5, 15)):
             payload = response.json()
             if not isinstance(payload, list) or not payload:
                 raise ValueError('期交所回傳空白或非預期格式')
+            if isinstance(status_out, dict):
+                status_out['source'] = 'live'
             return payload
         except (requests.RequestException, ValueError, json.JSONDecodeError) as exc:
             last_error = exc
             if attempt < 1:
                 time.sleep(0.5 * (attempt + 1))
+
+    # Keep curl_cffi headers minimal so native TLS/HTTP2/User-Agent fingerprint stays consistent.
+    cffi_headers = {
+        'Accept': 'application/json, text/plain, */*',
+        'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8',
+    }
     try:
         from curl_cffi import requests as cffi_requests
-        response = cffi_requests.get(
-            url,
-            headers=headers,
-            impersonate='chrome',
-            timeout=15,
-        )
-        if response.status_code != 200:
-            raise ValueError(f'HTTP {response.status_code}')
-        payload = response.json()
-        if not isinstance(payload, list) or not payload:
-            raise ValueError('期交所回傳空白或非預期格式')
-        return payload
+        for profile in ('chrome', 'safari'):
+            try:
+                response = cffi_requests.get(
+                    url,
+                    headers=cffi_headers,
+                    impersonate=profile,
+                    timeout=15,
+                )
+                if response.status_code != 200:
+                    raise ValueError(f'HTTP {response.status_code}')
+                payload = response.json()
+                if not isinstance(payload, list) or not payload:
+                    raise ValueError('期交所回傳空白或非預期格式')
+                if isinstance(status_out, dict):
+                    status_out['source'] = 'live_cffi'
+                return payload
+            except Exception as exc:
+                last_error = exc
     except ImportError:
         pass
-    except Exception as exc:
-        last_error = exc
+
+    # Optional user-configured proxy endpoint (e.g. Cloud Function / worker returning TAIFEX JSON).
+    proxy_base = ''
+    try:
+        proxy_base = str(_os.environ.get('TAIFEX_OPENAPI_PROXY_URL') or '').strip()
+        if not proxy_base:
+            st_mod = globals().get('st')
+            if st_mod is not None:
+                proxy_base = str(st_mod.secrets.get('taifex_openapi_proxy_url', '') or '').strip()
+    except Exception:
+        proxy_base = ''
+    if proxy_base:
+        try:
+            proxy_url = f"{proxy_base.rstrip('/')}/{endpoint}"
+            response = requests.get(proxy_url, headers={'Accept': 'application/json'}, timeout=timeout)
+            response.raise_for_status()
+            response.encoding = 'utf-8-sig'
+            payload = response.json()
+            if not isinstance(payload, list) or not payload:
+                raise ValueError('期交所代理回傳空白或非預期格式')
+            if isinstance(status_out, dict):
+                status_out['source'] = 'proxy'
+            return payload
+        except (requests.RequestException, ValueError, json.JSONDecodeError) as exc:
+            last_error = exc
+
+    # Official bundled snapshot fallback when Cloud datacenter IPs are blocked (HTTP 403).
+    snapshot_loader = globals().get('_load_taifex_openapi_snapshot')
+    if callable(snapshot_loader):
+        snap_payload, snap_fetched_at = snapshot_loader(endpoint)
+    else:
+        import gzip as _gzip
+        snap_payload, snap_fetched_at = None, None
+        snap_path = (
+            _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), 'data', 'taifex_openapi_snapshot.json.gz')
+            if '__file__' in globals()
+            else _os.path.join('data', 'taifex_openapi_snapshot.json.gz')
+        )
+        if _os.path.exists(snap_path):
+            try:
+                with _gzip.open(snap_path, 'rt', encoding='utf-8') as fh:
+                    envelope = json.load(fh)
+                if isinstance(envelope, dict) and isinstance(envelope.get('endpoints'), dict):
+                    candidate = envelope['endpoints'].get(endpoint)
+                    if isinstance(candidate, list) and candidate:
+                        snap_payload = candidate
+                        snap_fetched_at = envelope.get('fetched_at')
+            except (OSError, ValueError, json.JSONDecodeError):
+                snap_payload, snap_fetched_at = None, None
+    if snap_payload:
+        if isinstance(status_out, dict):
+            status_out['source'] = 'snapshot'
+            status_out['fetched_at'] = snap_fetched_at
+            status_out['live_error'] = str(last_error) if last_error is not None else ''
+        return snap_payload
+
     raise RuntimeError(f'{endpoint} 連線失敗：{last_error}')
 
 
@@ -19878,10 +19977,24 @@ def fetch_futures_strategy_universe(rollover_key=None):
         'Cache-Control': 'no-cache',
     }
 
+    snapshot_fallback = False
+    snapshot_fetched_at = None
+    snapshot_live_error = None
+
     def fetch_endpoint(endpoint):
+        nonlocal snapshot_fallback, snapshot_fetched_at, snapshot_live_error
         fetcher = globals().get('_fetch_taifex_openapi_json')
         if callable(fetcher):
-            return fetcher(endpoint)
+            ep_status = {}
+            try:
+                payload = fetcher(endpoint, status_out=ep_status)
+            except TypeError:
+                return fetcher(endpoint)
+            if ep_status.get('source') == 'snapshot':
+                snapshot_fallback = True
+                snapshot_fetched_at = ep_status.get('fetched_at') or snapshot_fetched_at
+                snapshot_live_error = ep_status.get('live_error') or snapshot_live_error
+            return payload
         url = f'https://openapi.taifex.com.tw/v1/{endpoint}'
         last_error = None
         for attempt in range(2):
@@ -19982,7 +20095,14 @@ def fetch_futures_strategy_universe(rollover_key=None):
     try:
         market_rows = fetch_endpoint('DailyMarketReportFut')
     except Exception as exc:
-        return pd.DataFrame(), {'updated': None, 'margin_date': max(sync_dates) if sync_dates else None, 'errors': errors + [f'每日行情：{exc}']}
+        return pd.DataFrame(), {
+            'updated': None,
+            'margin_date': max(sync_dates) if sync_dates else None,
+            'errors': errors + [f'每日行情：{exc}'],
+            'snapshot_fallback': snapshot_fallback,
+            'snapshot_fetched_at': snapshot_fetched_at,
+            'snapshot_live_error': snapshot_live_error,
+        }
 
     grouped = {}
     for item in market_rows:
@@ -20117,6 +20237,9 @@ def fetch_futures_strategy_universe(rollover_key=None):
         'errors': errors,
         'settled_contracts_removed': settled_contracts,
         'rollover_key': rollover_key or futures_rollover_cache_key(rollover_now),
+        'snapshot_fallback': snapshot_fallback,
+        'snapshot_fetched_at': snapshot_fetched_at,
+        'snapshot_live_error': snapshot_live_error,
     }
 
 SHIOAJI_FUTURES_ROOT_ALIASES = {
@@ -30399,6 +30522,13 @@ def render_futures_strategy_room():
         "『保證金』是該生效日的官方標準。夜盤或次一交易日官方檔尚未更新時，日期會維持上一個已完成日盤；"
         "盤中／夜盤請另按『即時更新成交量排行』或『即時更新報價與分析』。"
     )
+    if universe_meta.get('snapshot_fallback'):
+        live_error_text = str(universe_meta.get('snapshot_live_error') or '連線受限')
+        fetched_at_text = str(universe_meta.get('snapshot_fetched_at') or '—')
+        st.caption(
+            f"ℹ️ 期交所 OpenAPI 雲端連線暫時受限（{live_error_text}），已自動載入官方備援快照"
+            f"（抓取時間：{fetched_at_text}）；盤中／夜盤即時行情仍由永豐 API 更新。"
+        )
     if universe_meta.get('errors'):
         st.warning("部分官方資料未完整取得：" + "｜".join(universe_meta['errors']))
     auto_night = futures_auto_night_scope(futures_auto_enabled, datetime.now(pytz.timezone('Asia/Taipei')))

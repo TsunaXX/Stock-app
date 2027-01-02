@@ -1,0 +1,54 @@
+name: Update TAIFEX OpenAPI Snapshot
+
+on:
+  schedule:
+    # 週一至週五 12:35 UTC（台灣時間 20:35）嘗試更新期交所 OpenAPI 官方備援快照
+    - cron: '35 12 * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update-taifex-snapshot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 檢出原始碼
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: 設定 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 嘗試更新期交所 OpenAPI 快照
+        run: python3 scripts/update_taifex_snapshot.py --allow-blocked
+
+      - name: 如有異動則推送分支並建立／更新 PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git diff --quiet data/taifex_openapi_snapshot.json.gz; then
+            echo "taifex_openapi_snapshot.json.gz 無更新（可能無新資料或期交所暫時阻擋 runner IP）。"
+            exit 0
+          fi
+          BRANCH="chore/auto-update-taifex-snapshot"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add data/taifex_openapi_snapshot.json.gz
+          git commit -m "chore: 自動更新期交所 OpenAPI 官方備援快照"
+          git push --force-with-lease origin "$BRANCH"
+          EXISTING_PR=$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[0].number // empty')
+          if [ -z "$EXISTING_PR" ]; then
+            gh pr create \
+              --base main \
+              --head "$BRANCH" \
+              --title "chore: 自動更新期交所 OpenAPI 官方備援快照" \
+              --body "由 GitHub Actions 定期同步期交所 OpenAPI 官方保證金與每日行情備援快照；CI 通過後即可合併。"
+          else
+            echo "已更新現有 PR #$EXISTING_PR"
+          fi
