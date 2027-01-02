@@ -1,5 +1,21 @@
 # Stock-app 專案狀態
 
+## 2027-01-03 已部署 Google Cloud Run（`asia-east1`）期交所轉發代理並完成實測
+
+- GCP 專案：`stock-app-taifex-proxy`（`951737317798`）；Cloud Run 區域：`asia-east1`（台灣彰化機房）；服務名稱：`taifex-proxy`；Revision：`taifex-proxy-00001-5mc`（100% 流量）；規格：`--allow-unauthenticated --min-instances=0 --max-instances=2 --memory=256Mi --cpu=1 --timeout=30`。
+- 服務網址：`https://taifex-proxy-951737317798.asia-east1.run.app`
+- **實測結果（2027-01-03 台灣時間）**：
+  - `GET /v1/DailyMarketReportFut` 第 1 次：`HTTP 200`｜`X-Cache: MISS`｜**2,170 筆**（`1.62s`）
+  - `GET /v1/DailyMarketReportFut` 第 2 次：`HTTP 200`｜`X-Cache: HIT`｜**2,170 筆**（`0.42s`）
+  - `GET /v1/SingleStockFuturesMargining`：`HTTP 200`｜`X-Cache: MISS`｜**300 筆**（`0.44s`）
+  - `GET /v1/SingleStockFuturesETFMargining`：`HTTP 200`｜`X-Cache: MISS`｜**27 筆**（`0.43s`）
+  - `GET /v1/IndexFuturesAndOptionsMargining`：`HTTP 200`｜`X-Cache: MISS`｜**31 筆**（`0.39s`）
+  - `POST /v1/DailyMarketReportFut`：`HTTP 405`（`{"error": "Method Not Allowed"}`）
+  - `GET /v1/Unknown`：`HTTP 404`（`{"error": "Not Found"}`）
+  - 備註：Google Cloud Run 前端（GFE）預設保留 `/healthz` 路徑而直接回傳 Google 404 HTML（屬平台正常行為，不影響 4 個 `/v1/*` API 端點；容器內 `GET /healthz` 仍通過單元測試）。
+- **前置設定紀錄**：已依使用者明確授權連結帳單帳戶（使用 Google Cloud 抵免額）、啟用 `run.googleapis.com`／`cloudbuild.googleapis.com`／`artifactregistry.googleapis.com`，並授予預設建置服務帳號 `951737317798-compute@developer.gserviceaccount.com` 最小必要角色 `roles/cloudbuild.builds.builder`。
+- **狀態**：Cloud Run 正式上線並通過 4 端點與快取實測；待人工於 Streamlit Cloud 後台 Secrets 設定 `taifex_openapi_proxy_url = "https://taifex-proxy-951737317798.asia-east1.run.app"` 並驗收期貨戰略室（本機快照同步腳本保留作為零費用備援）。
+
 ## 2027-01-03 改採零費用本機台灣 IP 快照同步（`--skip-unchanged` 與 PowerShell 排程腳本）
 
 - 功能程式基準 `2e7c03c`；基準 `main` `de304ae`（PR #229 合併後）；功能分支 `feat/local-taifex-snapshot-sync`（已合併刪除）。未更動 `app.py`、任何 `inspect.getsource` 策略指紋函式、`short_wave_v4.py`、`stock_day.py`、`futures_day.py`、`model_tracking.py`、`index_policy.json`、`google_apps_script.gs` 或歷史交易資料。
