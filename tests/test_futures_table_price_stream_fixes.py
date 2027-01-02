@@ -645,6 +645,7 @@ def test_collect_futures_quote_map_empty_clears_scope_and_bypasses_throttle_on_c
 
 
 def test_taifex_openapi_helper_clean_headers_and_cffi_fallback(monkeypatch):
+    import gzip
     import json
     import sys
     import time as time_mod
@@ -656,7 +657,7 @@ def test_taifex_openapi_helper_clean_headers_and_cffi_fallback(monkeypatch):
     assert 'openapi.taifex.com.tw' in univ_src
 
     ns = {'requests': requests, 'time': time_mod, 'json': json}
-    _exec_funcs(tree, ['_fetch_taifex_openapi_json'], ns)
+    _exec_funcs(tree, ['_load_taifex_openapi_snapshot', '_fetch_taifex_openapi_json'], ns)
     seen_headers = []
 
     class FakeResp:
@@ -687,9 +688,40 @@ def test_taifex_openapi_helper_clean_headers_and_cffi_fallback(monkeypatch):
     monkeypatch.setattr(ns['time'], 'sleep', lambda _s: None)
     monkeypatch.setitem(sys.modules, 'curl_cffi', SimpleNamespace(requests=fake_cffi_requests))
 
-    data = ns['_fetch_taifex_openapi_json']('IndexFuturesAndOptionsMargining')
+    status_cffi = {}
+    data = ns['_fetch_taifex_openapi_json']('IndexFuturesAndOptionsMargining', status_out=status_cffi)
     assert data == [{'Contract': 'TX', 'InitialMargin': '701000'}]
+    assert status_cffi.get('source') == 'live_cffi'
     assert len(seen_headers) == 2
     assert all('openapi.taifex.com.tw' in h.get('Referer', '') for h in seen_headers)
     assert all('tpex.org.tw' not in h.get('Referer', '') for h in seen_headers)
     assert len(cffi_calls) == 1 and cffi_calls[0][1] == 'chrome'
+    assert 'User-Agent' not in cffi_calls[0][2]
+    assert 'If-Modified-Since' not in cffi_calls[0][2]
+
+    # When both requests and curl_cffi return HTTP 403, fall back to bundled official snapshot.
+    blocked_cffi = SimpleNamespace(
+        get=lambda url, headers=None, impersonate=None, timeout=None: FakeResp(403, [])
+    )
+    monkeypatch.setitem(sys.modules, 'curl_cffi', SimpleNamespace(requests=blocked_cffi))
+    status_snap = {}
+    snap_data = ns['_fetch_taifex_openapi_json']('IndexFuturesAndOptionsMargining', status_out=status_snap)
+    assert isinstance(snap_data, list) and len(snap_data) > 0
+    assert status_snap.get('source') == 'snapshot'
+    assert status_snap.get('fetched_at')
+    assert 'HTTP 403' in status_snap.get('live_error', '')
+
+    # Validate bundled snapshot integrity for all 4 required endpoints.
+    snap_path = ROOT / 'data' / 'taifex_openapi_snapshot.json.gz'
+    assert snap_path.exists()
+    with gzip.open(snap_path, 'rt', encoding='utf-8') as fh:
+        envelope = json.load(fh)
+    assert envelope.get('fetched_at')
+    endpoints = envelope.get('endpoints') or {}
+    for ep in (
+        'SingleStockFuturesMargining',
+        'SingleStockFuturesETFMargining',
+        'IndexFuturesAndOptionsMargining',
+        'DailyMarketReportFut',
+    ):
+        assert isinstance(endpoints.get(ep), list) and len(endpoints[ep]) > 0
